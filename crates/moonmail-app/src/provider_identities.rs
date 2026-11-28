@@ -39,15 +39,22 @@ impl Mail {
             .map(|provider| Account::preset(provider, "you@example.com"))
             .collect::<moonmail_network::Result<Vec<_>>>()?
         );
+        snapshot["from_accounts"] = json!(self.sender_choices(&accounts, self.draft.as_ref())?);
+        Ok(())
+    }
+
+    pub(super) fn sender_choices(
+        &self,
+        accounts: &[Account],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<serde_json::Value>> {
         let mut choices = Vec::new();
         for account in accounts {
-            let current = self
-                .draft
-                .as_ref()
+            let current = draft
                 .is_some_and(|draft| draft.account == account.email && draft.identity.is_none());
             choices.push(json!({"account":account.email,"identity":"","label":account.email,"current":current}));
             for identity in self.archive()?.identities(&account.email)? {
-                let current = self.draft.as_ref().is_some_and(|draft| {
+                let current = draft.is_some_and(|draft| {
                     draft.account == account.email
                         && draft.identity.as_ref().is_some_and(|saved| {
                             saved.id == identity.id
@@ -66,8 +73,7 @@ impl Mail {
                 choices.push(json!({"account":account.email,"identity":identity.id,"label":label,"current":current}));
             }
         }
-        snapshot["from_accounts"] = json!(choices);
-        Ok(())
+        Ok(choices)
     }
 
     pub(super) fn configured_account(&self) -> Result<String> {

@@ -120,6 +120,7 @@ impl Mail {
                     self.query.account = None;
                 }
                 self.query.before = None;
+                self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.checked.clear();
                 self.refresh()?;

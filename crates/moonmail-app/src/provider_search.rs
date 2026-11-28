@@ -28,11 +28,13 @@ impl Mail {
         self.prepared_search = Some(source.clone());
         self.search = source;
         if reset_scope {
+            self.query.unified_inbox = false;
             self.query.mailbox = None;
             self.query.account = None;
             self.query.filter = ViewFilter::All;
         }
         self.query.before = None;
+        self.collapsed_branches.clear();
         self.expanded.clear();
         self.checked.clear();
         self.refresh()

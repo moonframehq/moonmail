@@ -53,6 +53,7 @@ pub struct Preferences {
     pub sync_minutes: u16,
     pub sync_paused: bool,
     pub app_icon: crate::app_icon::AppIcon,
+    pub list_position: crate::layout::ListPosition,
     pub layout: crate::layout::Layout,
     pub columns: crate::columns::Columns,
 }
@@ -72,6 +73,7 @@ impl Default for Preferences {
             sync_minutes: 15,
             sync_paused: false,
             app_icon: crate::app_icon::AppIcon::default(),
+            list_position: Default::default(),
             layout: crate::layout::Layout::default(),
             columns: crate::columns::Columns::default(),
         }

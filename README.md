@@ -74,9 +74,9 @@ just ci
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/outbox.png" alt="The Outbox listing queued, failed, unknown, sent and cancelled messages with their actions">
+      <img src="docs/screenshots/outbox.png" alt="Outbox with the message list on the left and the selected outgoing message and its delivery actions on the right">
       <br>
-      <sub><b>Outbox.</b> An uncertain send stays visible and is never retried on its own.</sub>
+      <sub><b>Outbox.</b> Read outgoing mail in your preferred mailbox layout and see the delivery status of each message.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/operations.png" alt="Mail operations listing queued, failed and unknown moves with their actions">
@@ -124,7 +124,6 @@ just ci
 - INBOX supports IMAP IDLE. Folder reconciliation supports CONDSTORE and QRESYNC. Million-message account performance is unmeasured.
 - POP3, Exchange (EWS) and Microsoft Graph are unsupported. Gmail supports label edits and shared bodies across folders.
 - Composing is plain text. Sync exchanges drafts with the account’s mapped Drafts folder.
-- Only one composer window at a time.
 - Local mail is not encrypted by Moonmail, so rely on disk encryption.
 
 The [guide](docs/guide.md) covers every feature, account setup, limits and

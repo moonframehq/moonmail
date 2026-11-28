@@ -4,7 +4,7 @@ local function build(props)
 	local keyword, label = state.tag_keyword or "", state.tag_label or ""
 	local same = account == mail.move_account and #(mail.move_selection or {}) > 0
 	local function edit(value, wire, gmail)
-		return { action = if gmail then "gmail_label_set" else "keyword_set", account = account, messages = mail.move_selection, scope = mail.mailbox, keyword = wire or keyword, value = value }
+		return { action = if gmail then "gmail_label_set" else "keyword_set", account = account, messages = mail.move_selection, scope = mail.action_scope, keyword = wire or keyword, value = value }
 	end
 	local items = {
 		ui.text { "Tags & IMAP keywords", class = "title" },

@@ -11,6 +11,12 @@ pub enum MoveTarget {
     Role(MailboxRole),
 }
 
+#[derive(Clone, Copy)]
+enum TransferSource {
+    Folder(Option<i64>),
+    UnifiedInbox,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct MoveOperation {
     /// "move" removes the source after acknowledgment; "copy" always retains it.
@@ -44,7 +50,7 @@ impl Archive {
         source: Option<i64>,
         target: MoveTarget,
     ) -> Result<usize> {
-        self.queue_transfers(ids, source, target, false)
+        self.queue_transfers(ids, TransferSource::Folder(source), target, false)
     }
 
     /// Same source/account and durable-outcome rules as moves. Copies retain
@@ -55,13 +61,23 @@ impl Archive {
         source: Option<i64>,
         target: MoveTarget,
     ) -> Result<usize> {
-        self.queue_transfers(ids, source, target, true)
+        self.queue_transfers(ids, TransferSource::Folder(source), target, true)
+    }
+
+    /// File each selected message from its own Inbox, in one transaction.
+    pub fn queue_inbox_transfers(
+        &mut self,
+        ids: &[MessageId],
+        target: MoveTarget,
+        copy: bool,
+    ) -> Result<usize> {
+        self.queue_transfers(ids, TransferSource::UnifiedInbox, target, copy)
     }
 
     fn queue_transfers(
         &mut self,
         ids: &[MessageId],
-        source: Option<i64>,
+        source: TransferSource,
         target: MoveTarget,
         copy: bool,
     ) -> Result<usize> {
@@ -99,82 +115,38 @@ impl Archive {
         let transaction = self.connection.transaction()?;
         let mut count = 0;
         for (id, destination) in resolved {
+            let source = match source {
+                TransferSource::Folder(source) => source,
+                TransferSource::UnifiedInbox => {
+                    let sql = format!(
+                        "SELECT DISTINCT mailbox_id FROM occurrences WHERE message_id=? AND mailbox_id IN ({}) LIMIT 2",
+                        crate::queries::inbox_folders()
+                    );
+                    let mut statement = transaction.prepare_cached(&sql)?;
+                    let mut rows = statement.query([id.0 as i64])?;
+                    let folder = rows
+                        .next()?
+                        .ok_or(Error::Invalid("This message is no longer in the Inbox"))?
+                        .get(0)?;
+                    if rows.next()?.is_some() {
+                        return Err(Error::Invalid("Choose the source Inbox for this message"));
+                    }
+                    Some(folder)
+                },
+            };
             let Some(destination) = destination else {
                 crate::gmail::queue_label(&transaction, id, "\\Inbox", false)?;
                 count += 1;
                 continue;
             };
-            let mut statement = transaction.prepare("SELECT o.mailbox_id,o.epoch,o.uid,o.seen,o.flagged,b.account FROM occurrences o JOIN mailboxes b ON b.id=o.mailbox_id WHERE o.message_id=?1 AND b.active=1 AND b.selectable=1 AND (?2 IS NULL OR o.mailbox_id=?2) LIMIT 2")?;
-            let origins = statement
-                .query_map(params![id.0 as i64, source], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, u32>(1)?,
-                        row.get::<_, Option<u32>>(2)?,
-                        row.get::<_, bool>(3)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if origins.len() != 1 {
-                return Err(Error::Invalid(
-                    "Choose the message's source folder before moving it",
-                ));
-            }
-            let (source, epoch, uid, seen, flagged, account) = &origins[0];
-            let editing:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state IN ('queued','running','unknown'))",[account],|row|row.get(0))?;
-            if editing {
-                return Err(Error::Invalid(
-                    "Finish, cancel, or review the pending folder operation before moving messages",
-                ));
-            }
-            let valid: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=?1 AND account=?2 AND active=1 AND selectable=1)", params![destination,account], |row| row.get(0))?;
-            if !valid {
-                return Err(Error::Invalid(
-                    "Move destination must be an active folder in the same account",
-                ));
-            }
-            if *source == destination {
-                continue;
-            }
-            let pending: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM move_operations WHERE message_id=?1 AND state IN ('queued','running','unknown'))", [id.0 as i64], |row| row.get(0))?;
-            if pending {
-                return Err(Error::Invalid(
-                    "Message already has a pending or uncertain move; inspect Mail operations",
-                ));
-            }
-            if let Some(uid) = uid {
-                transaction.execute("INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,kind) VALUES (?1,?2,?3,?4,?5,'queued',?6)", params![id.0 as i64,source,destination,epoch,uid,if copy {"copy"}else{"move"}])?;
-            } else {
-                let present:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM occurrences WHERE mailbox_id=?1 AND message_id=?2)",params![destination,id.0 as i64],|r|r.get(0))?;
-                let conflict = if copy {
-                    "DO NOTHING"
-                } else {
-                    "DO UPDATE SET seen=excluded.seen,flagged=excluded.flagged"
-                };
-                let changed=transaction.execute(&format!("INSERT INTO occurrences(mailbox_id,message_id,epoch,uid,seen,flagged) VALUES (?1,?2,0,NULL,?3,?4) ON CONFLICT(mailbox_id,message_id) {conflict}"), params![destination,id.0 as i64,seen,flagged])?;
-                if changed > 0 {
-                    transaction.execute(
-                        "DELETE FROM occurrence_keywords WHERE mailbox_id=?1 AND message_id=?2",
-                        params![destination, id.0 as i64],
-                    )?;
-                    transaction.execute("INSERT INTO occurrence_keywords SELECT ?1,message_id,keyword FROM occurrence_keywords WHERE mailbox_id=?2 AND message_id=?3",params![destination,source,id.0 as i64])?;
-                }
-                if !copy {
-                    transaction.execute(
-                        "DELETE FROM occurrences WHERE mailbox_id=?1 AND message_id=?2",
-                        params![source, id.0 as i64],
-                    )?;
-                }
-                if !present {
-                    crate::rules::on_entry(&transaction, destination, id)?;
-                }
-            }
-            count += 1;
+            count += usize::from(transfer_one(&transaction, id, source, destination, copy)?);
         }
         transaction.commit()?;
         Ok(count)
+    }
+
+    pub fn has_queued_moves(&self, account: &str) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM move_operations m JOIN mailboxes b ON b.id=m.source_id WHERE b.account=?1 AND m.state='queued')",[account],|row|row.get(0))?)
     }
 
     pub fn has_pending_move(&self, id: MessageId) -> Result<bool> {
@@ -300,4 +272,86 @@ impl Archive {
         self.connection.execute("UPDATE move_operations SET state='unknown',detail=detail || 'Interrupted during move. Sync and inspect source/destination before dismissing.' WHERE state='running'", [])?;
         Ok(())
     }
+}
+
+pub(crate) fn transfer_one(
+    transaction: &rusqlite::Connection,
+    id: MessageId,
+    source: Option<i64>,
+    destination: i64,
+    copy: bool,
+) -> Result<bool> {
+    let mut statement = transaction.prepare("SELECT o.mailbox_id,o.epoch,o.uid,o.seen,o.flagged,b.account FROM occurrences o JOIN mailboxes b ON b.id=o.mailbox_id WHERE o.message_id=?1 AND b.active=1 AND b.selectable=1 AND (?2 IS NULL OR o.mailbox_id=?2) LIMIT 2")?;
+    let origins = statement
+        .query_map(params![id.0 as i64, source], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, Option<u32>>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if origins.len() != 1 {
+        return Err(Error::Invalid(
+            "Choose the message's source folder before moving it",
+        ));
+    }
+    let (source, epoch, uid, seen, flagged, account) = &origins[0];
+    crate::maildir::check_folder_editable(transaction, account)?;
+    let editing:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state IN ('queued','running','unknown'))",[account],|row|row.get(0))?;
+    if editing {
+        return Err(Error::Invalid(
+            "Finish, cancel, or review the pending folder operation before moving messages",
+        ));
+    }
+    let valid: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=?1 AND account=?2 AND active=1 AND selectable=1)", params![destination,account], |row| row.get(0))?;
+    if !valid {
+        return Err(Error::Invalid(
+            "Move destination must be an active folder in the same account",
+        ));
+    }
+    if *source == destination {
+        return Ok(false);
+    }
+    let pending: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM move_operations WHERE message_id=?1 AND state IN ('queued','running','unknown'))", [id.0 as i64], |row| row.get(0))?;
+    if pending {
+        return Err(Error::Invalid(
+            "Message already has a pending or uncertain move; inspect Mail operations",
+        ));
+    }
+    if let Some(uid) = uid {
+        transaction.execute("INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,kind) VALUES (?1,?2,?3,?4,?5,'queued',?6)", params![id.0 as i64,source,destination,epoch,uid,if copy {"copy"}else{"move"}])?;
+    } else {
+        let present: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM occurrences WHERE mailbox_id=?1 AND message_id=?2)",
+            params![destination, id.0 as i64],
+            |r| r.get(0),
+        )?;
+        let conflict = if copy {
+            "DO NOTHING"
+        } else {
+            "DO UPDATE SET seen=excluded.seen,flagged=excluded.flagged"
+        };
+        let changed=transaction.execute(&format!("INSERT INTO occurrences(mailbox_id,message_id,epoch,uid,seen,flagged) VALUES (?1,?2,0,NULL,?3,?4) ON CONFLICT(mailbox_id,message_id) {conflict}"), params![destination,id.0 as i64,seen,flagged])?;
+        if changed > 0 {
+            transaction.execute(
+                "DELETE FROM occurrence_keywords WHERE mailbox_id=?1 AND message_id=?2",
+                params![destination, id.0 as i64],
+            )?;
+            transaction.execute("INSERT INTO occurrence_keywords SELECT ?1,message_id,keyword FROM occurrence_keywords WHERE mailbox_id=?2 AND message_id=?3",params![destination,source,id.0 as i64])?;
+        }
+        if !copy {
+            transaction.execute(
+                "DELETE FROM occurrences WHERE mailbox_id=?1 AND message_id=?2",
+                params![source, id.0 as i64],
+            )?;
+        }
+        if !present {
+            crate::rules::on_entry(transaction, destination, id)?;
+        }
+    }
+    Ok(true)
 }

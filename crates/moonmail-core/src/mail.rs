@@ -132,6 +132,8 @@ pub enum SortField {
 
 #[derive(Clone, Debug, Default)]
 pub struct MailQuery {
+    /// Match occurrences in active, selectable Inbox folders across accounts.
+    pub unified_inbox: bool,
     pub mailbox: Option<i64>,
     /// Restrict to messages owned by one account, across all its mailboxes.
     /// With neither a mailbox nor an account, adapters may show a message

@@ -56,6 +56,7 @@ enum Source<'a> {
 }
 
 pub struct IndexWork {
+    pub blob: String,
     pub sequence: i64,
     pub id: MessageId,
     pub document: SearchDocument,
@@ -77,7 +78,7 @@ impl Archive {
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=30 => {},
+            1..=31 => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -196,6 +197,10 @@ impl Archive {
         }
         if version < 30 {
             transaction.execute_batch(include_str!("requests.sql"))?;
+        }
+        if version < 31 {
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS rule_destinations(rule_id INTEGER PRIMARY KEY REFERENCES keyword_rules(id) ON DELETE CASCADE, destination INTEGER NOT NULL REFERENCES mailboxes(id));
+                UPDATE projection SET cursor=0 WHERE name='search'; PRAGMA user_version=31;")?;
         }
         transaction.commit()?;
         connection.execute_batch(
@@ -459,12 +464,13 @@ impl Archive {
         let mut statement = self.connection.prepare_cached(
             "SELECT c.seq,m.id,m.subject,b.text,m.sender || ' ' || m.address,m.recipients,
              COALESCE((SELECT group_concat(address,' ') FROM
-                 (SELECT address FROM addresses WHERE message_id=m.id AND role='cc' ORDER BY address)), '')
+                 (SELECT address FROM addresses WHERE message_id=m.id AND role='cc' ORDER BY address)), ''), m.blob
              FROM changes c JOIN messages m ON m.id=c.message_id JOIN bodies b ON b.message_id=m.id
              WHERE c.seq>(SELECT cursor FROM projection WHERE name='search') ORDER BY c.seq LIMIT ?1"
         )?;
         let rows = statement.query_map([limit.min(500) as i64], |row| {
             Ok(IndexWork {
+                blob: row.get(7)?,
                 sequence: row.get(0)?,
                 id: MessageId(row.get::<_, i64>(1)? as u64),
                 document: SearchDocument {
@@ -473,6 +479,7 @@ impl Archive {
                     from: row.get(4)?,
                     to: row.get(5)?,
                     cc: row.get(6)?,
+                    filenames: String::new(),
                 },
             })
         })?;

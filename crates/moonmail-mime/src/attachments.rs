@@ -97,6 +97,17 @@ fn parse(raw: &[u8]) -> Result<ParsedMail<'_>, AttachmentError> {
     Ok(mailparse::parse_mail(raw)?)
 }
 
+/// Read filenames without decoding attachment payloads.
+pub fn attachment_filenames(raw: &[u8]) -> Result<Vec<String>, AttachmentError> {
+    let parsed = parse(raw)?;
+    let mut names = Vec::new();
+    visit(&parsed, "0", &mut 0, &mut |_, item| {
+        names.push(item.name);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
 impl MimeAttachments for MailparseParser {
     type Error = AttachmentError;
 

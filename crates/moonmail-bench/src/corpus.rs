@@ -43,6 +43,7 @@ pub fn documents(count: u64) -> Vec<(MessageId, SearchDocument)> {
                     from: "Alice alice@example.com".into(),
                     to: "Bob bob@example.org".into(),
                     cc: String::new(),
+                    filenames: String::new(),
                 },
             )
         })

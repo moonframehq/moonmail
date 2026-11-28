@@ -19,6 +19,20 @@ impl Mail {
                 ("value", Data::String(name.into())),
             ]))?;
         }
+        if view == "inbox" {
+            let account = "studio@example.net";
+            let mailbox = mail.archive()?.mailbox(account, "INBOX")?;
+            let id = mail.archive_mut()?.ingest(
+                &moonmail_mime::StalwartParser::default(), &FileBlobs::new(root),
+                moonmail_store::IncomingMessage {
+                    account, mailbox, origin: "studio-review", epoch: 0, uid: None,
+                    seen: false, starred: false, received_at: 0,
+                    raw: b"From: Mira Lane <mira@example.net>\r\nTo: studio@example.net\r\nSubject: Thursday studio review\r\nDate: Wed, 4 Nov 2026 10:15:00 +0000\r\n\r\nCan we review the revised drawings on Thursday morning?\r\n",
+                },
+            )?;
+            mail.handle(Data::map([("action", Data::from("inbox"))]))?;
+            mail.select(id, true)?;
+        }
         if view == "scrambled" {
             mail.handle(Data::map([("action", Data::from("toggle_scramble"))]))?;
         }
@@ -83,7 +97,8 @@ impl Mail {
                 mail.select(row.id, true)?;
             }
         }
-        if view == "outbox" {
+        if view.starts_with("outbox") {
+            mail.handle_outbox("outbox_open", &Data::Nil)?;
             mail.archive_mut()?.reconcile_sent("you@example.com")?;
         }
         if view == "unread-navigation" {
@@ -128,6 +143,7 @@ impl Mail {
                 mailbox: folder.id,
                 name: "Follow up on new mail".into(),
                 source: "NOT keyword:finished".into(),
+                destination: None,
                 predicate: moonmail_core::MailPredicate::Not(Box::new(
                     moonmail_core::MailPredicate::Keyword("finished".into()),
                 )),

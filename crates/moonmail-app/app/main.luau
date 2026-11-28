@@ -67,7 +67,14 @@ local function first_sync_prompt(mail)
 	}
 end
 
-local function rows(messages, selected_id, related, key, threaded, layout)
+local function thread_disclosure(mail)
+	if not mail.branch and (mail.thread_count or 1) <= 1 then return nil end
+	return ui.row { width = 20, height = ROW, align = "center", justify = "center", tooltip = if mail.expanded then "Collapse replies" else "Expand replies",
+		msg = { action = if mail.branch then "thread_branch" else "expand", group = mail.group, id = mail.id }, to = "provider:mail",
+		ui.icon { name = if mail.expanded then "chevron-down" else "chevron-right", size = "small" } }
+end
+
+local function rows(messages, selected_id, related, key, threaded, layout, outgoing)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -95,8 +102,8 @@ local function rows(messages, selected_id, related, key, threaded, layout)
 				if column.field == "subject" and threaded and (mail.thread_count or 1) > 1 then value ..= "  (" .. tostring(mail.thread_count) .. ")" end
 				if not related and threaded and column.field == disclosure then
 					table.insert(cells, ui.row { width = width, height = ROW, grow = width == nil, shrink = width == nil, align = "center", gap = "none",
-						ui.row { width = 20 + (mail.depth or 0) * 14, shrink = false, justify = "end", align = "center",
-							if (mail.thread_count or 1) > 1 then ui.row { width = 20, height = ROW, align = "center", justify = "center", msg = { action = "expand", id = mail.id }, ui.icon { name = if mail.expanded then "chevron-down" else "chevron-right", size = "small" } } else nil,
+						ui.row { width = 20 + math.min(mail.depth or 0, 5) * 14, shrink = false, justify = "end", align = "center",
+							thread_disclosure(mail),
 						}, cell(value, nil, false),
 					})
 				else table.insert(cells, cell(value, width, false)) end
@@ -105,17 +112,17 @@ local function rows(messages, selected_id, related, key, threaded, layout)
 				height = ROW, shrink = false, gap = "none", padding = "none", align = "center",
 				class = if i % 2 == 0 then "mail-table-row mail-table-row-even" else "mail-table-row",
 				selected = selected_id == mail.id,
-				msg = { action = if related then "related" else "select", id = mail.id },
-				if not related then ui.row { width = 24, height = ROW, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if mail.checked then "accent" else "muted" } } else nil,
-				if not related then cell(if mail.unread then "●" else "", 24, false, "accent") else nil,
-				if not related then cell(if mail.starred then "⚑" else "", 24, false) else nil,
+				msg = { action = if outgoing then "outbox_select" elseif related then "related" else "select", id = mail.id },
+				if not related and not outgoing then ui.row { width = 24, height = ROW, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if mail.checked then "accent" else "muted" } } else nil,
+				if not related and not outgoing then cell(if mail.unread then "●" else "", 24, false, "accent") else nil,
+				if not related and not outgoing then cell(if mail.starred then "⚑" else "", 24, false) else nil,
 				table.unpack(cells),
 			}
 		end,
 	}
 end
 
-local function mail_app_rows(messages, selected_id, key, threaded)
+local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -138,11 +145,13 @@ local function mail_app_rows(messages, selected_id, key, threaded)
 			if threaded and (mail.thread_count or 1) > 1 then subject ..= "  (" .. tostring(mail.thread_count) .. ")" end
 			local date = string.sub(mail.date_label or "", 6, 16)
 			return ui.column { height = 50, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
-				msg = { action = "select", id = mail.id },
+				msg = { action = if outgoing then "outbox_select" else "select", id = mail.id },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
+					if threaded then ui.row { width = 20 + math.min(mail.depth or 0, 5) * 12, justify = "end", thread_disclosure(mail) } else nil,
 					if mail.unread then ui.row { width = 7, height = 7, shrink = false, style = { background = "accent", radius = 999 } } else ui.row { width = 7, shrink = false },
 					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = 13, weight = if mail.unread then "bold" else "semibold" } } },
 					if mail.starred then ui.icon { name = "flag", style = { font_size = 11, color = "#f59e0b" } } else nil,
+					if outgoing then ui.text { mail.delivery, size = "small", tone = "muted" } else nil,
 					ui.text { date, style = { font_size = 11, color = "muted-foreground" } },
 				},
 				ui.row { align = "center", shrink = false, style = { gap = 6, padding = { 0, 0, 0, 13 } },
@@ -268,8 +277,8 @@ local function folder_nodes(layout, row_height, children, nodes, state, mail, de
 				ui.icon { name = icon, style = { font_size = if layout == "mailmate" then 14 else 15, color = icon_color } },
 			}
 		end
-		local selected = state.pane == "mail" and ((node.id ~= nil and mail.mailbox == node.id) or (node.account ~= nil and mail.account == node.account and not mail.mailbox))
-		local msg = if node.id then { action = "folder", id = node.id } elseif node.account then { action = "account", account = node.account } elseif branch then { folder_toggle = node.key } else nil
+		local selected = state.pane == "mail" and ((node.unified_inbox and mail.unified_inbox) or (node.id ~= nil and mail.mailbox == node.id) or (node.account ~= nil and mail.account == node.account and not mail.mailbox))
+		local msg = if node.unified_inbox then { action = "inbox" } elseif node.id then { action = "folder", id = node.id } elseif node.account then { action = "account", account = node.account } elseif branch then { folder_toggle = node.key } else nil
 		table.insert(children, ui.row { height = row_height, shrink = false, align = "center", gap = "none", class = row_class, selected = selected, msg = msg,
 			if depth > 0 or branch then ui.row { width = depth * 14 + 14, shrink = false, justify = "end", align = "center",
 				if branch then ui.row { width = 14, height = row_height, align = "center", msg = { folder_toggle = node.key }, ui.icon { name = if closed then "chevron-right" else "chevron-down", style = { font_size = 11, color = "muted-foreground" } } } else nil,
@@ -282,9 +291,13 @@ local function folder_nodes(layout, row_height, children, nodes, state, mail, de
 	end
 end
 
-local function header_field(label, value)
+local function delivery_label(state)
+	return ({ queued = "Queued", sending = "Sending", sent = "Sent", failed = "Failed", unknown = "Delivery unknown", cancelled = "Cancelled" })[state] or state
+end
+
+local function header_field(label, value, width)
 	return ui.row { height = 19, shrink = false, gap = "small",
-		ui.row { width = 52, shrink = false, justify = "end", ui.text { label .. ":", tone = "muted" } },
+		ui.row { width = width or 52, shrink = false, justify = "end", ui.text { label .. ":", tone = "muted" } },
 		ui.column { grow = true, ui.text { value, truncate = true, copy = value } },
 	}
 end
@@ -351,27 +364,30 @@ return mod {
 			{ label = "Import mail file…", msg = "import-file" },
 			{ label = "Import mail folder…", msg = "import-folder" },
 			{ label = "Export selected originals…", msg = "export-selected" },
-			{ label = "Archive selected", msg = { action = "archive_messages" }, to = "provider:mail", shortcut = "secondary-shift-a" },
-			{ label = "Mark unread", msg = { action = "unread" }, to = "provider:mail", shortcut = "secondary-shift-u" },
+			{ label = "Archive selected", msg = { action = "archive_messages" }, shortcut = "secondary-shift-a" },
+			{ label = "Mark unread", msg = { action = "unread" }, shortcut = "secondary-shift-u" },
 			{ label = "Sync", msg = { action = "sync" }, to = "provider:mail", shortcut = "secondary-r" },
 			{ label = "Stop Sync", msg = { action = "cancel_sync" }, to = "provider:mail" },
-			{ label = "Next Message", msg = { action = "move", value = "down" }, to = "provider:mail", shortcut = "secondary-down" },
-			{ label = "Previous Message", msg = { action = "move", value = "up" }, to = "provider:mail", shortcut = "secondary-up" },
-			{ label = "Next unread", msg = { action = "seek_unread", value = "down" }, to = "provider:mail", shortcut = "secondary-alt-down" },
-			{ label = "Previous unread", msg = { action = "seek_unread", value = "up" }, to = "provider:mail", shortcut = "secondary-alt-up" },
-			{ label = "Next thread", msg = { action = "seek_thread", value = "down" }, to = "provider:mail", shortcut = "secondary-shift-down" },
-			{ label = "Previous thread", msg = { action = "seek_thread", value = "up" }, to = "provider:mail", shortcut = "secondary-shift-up" },
-			{ label = "Mark entire thread read", msg = { action = "thread_read" }, to = "provider:mail" },
-			{ label = "Mark entire thread unread", msg = { action = "thread_unread" }, to = "provider:mail" },
+			{ label = "Next Message", msg = { action = "move", value = "down" }, shortcut = "secondary-down" },
+			{ label = "Previous Message", msg = { action = "move", value = "up" }, shortcut = "secondary-up" },
+			{ label = "Next unread", msg = { action = "seek_unread", value = "down" }, shortcut = "secondary-alt-down" },
+			{ label = "Previous unread", msg = { action = "seek_unread", value = "up" }, shortcut = "secondary-alt-up" },
+			{ label = "Next thread", msg = { action = "seek_thread", value = "down" }, shortcut = "secondary-shift-down" },
+			{ label = "Previous thread", msg = { action = "seek_thread", value = "up" }, shortcut = "secondary-shift-up" },
+			{ label = "Mark entire thread read", msg = { action = "thread_read" } },
+			{ label = "Mark entire thread unread", msg = { action = "thread_unread" } },
 		} },
 		{ title = "View", items = {
+			{ label = "Message List on Top", msg = { action = "list_position", value = "top" }, to = "provider:mail" },
+			{ label = "Message List on Left", msg = { action = "list_position", value = "left" }, to = "provider:mail" },
+			{ label = "Use Layout’s List Position", msg = { action = "list_position", value = "automatic" }, to = "provider:mail" },
 			{ label = "MailMate Layout", msg = { action = "layout", value = "mailmate" }, to = "provider:mail", shortcut = "secondary-1" },
 			{ label = "Mail.app Layout", msg = { action = "layout", value = "mail" }, to = "provider:mail", shortcut = "secondary-2" },
 			{ label = "Moonmail Layout", msg = { action = "layout", value = "moonmail" }, to = "provider:mail", shortcut = "secondary-3" },
 			"-",
-			{ label = "First Message Page", msg = { action = "first" }, to = "provider:mail" },
-			{ label = "Previous Message Page", msg = { action = "previous" }, to = "provider:mail" },
-			{ label = "Next Message Page", msg = { action = "next" }, to = "provider:mail" },
+			{ label = "First Message Page", msg = { action = "first" } },
+			{ label = "Previous Message Page", msg = { action = "previous" } },
+			{ label = "Next Message Page", msg = { action = "next" } },
 			"-",
 			{ label = "Toggle Scramble Mode", msg = { action = "toggle_scramble" }, to = "provider:mail" },
 			{ label = "Toggle Sidebar", msg = "toggle-sidebar", shortcut = "secondary-alt-s" },
@@ -380,12 +396,22 @@ return mod {
 	},
 	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false } end,
 	update = function(state, msg)
+		if state.pane == "outbox" then
+			if type(msg) == "table" and msg.action then
+				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
+				if mapped then return state, { { to = "provider:mail", msg = { action = mapped, value = msg.value } } } end
+				if ({ archive_messages = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true })[msg.action] then return state end
+			elseif msg == "reply" or msg == "reply_all" or msg == "forward" or msg == "forward_text" or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
+		end
 		if msg == "compose" or msg == "reply" or msg == "reply_all" or msg == "forward" or msg == "forward_text" then
 			return state, { { to = "provider:mail", msg = { action = msg } } }
 		elseif msg == "settings" then return state, { { to = "settings", msg = "open" } }
 		elseif msg == "toggle-sidebar" then state.sidebar_hidden = not state.sidebar_hidden
 		elseif msg == "toggle-agent" then state.agent_open = not state.agent_open
-		elseif msg == "mail" or msg == "outbox" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "searches" or msg == "folders" then
+		elseif msg == "outbox" then
+			state.pane = "outbox"
+			return state, { { to = "provider:mail", msg = { action = "outbox_open" } } }
+		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "searches" or msg == "folders" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } } }
 		elseif msg == "people" then
@@ -418,7 +444,8 @@ return mod {
 				request.action = if request.message then "confirm_delete_message" else "confirm_empty_folder"
 				return state, { { to = "provider:mail", msg = request } }
 			elseif msg.rule_edit then state.rule_edit = table.clone(msg.rule_edit)
-			elseif msg.rule_folder and state.rule_edit then state.rule_edit.mailbox = msg.rule_folder
+			elseif msg.rule_folder and state.rule_edit then state.rule_edit.mailbox = msg.rule_folder; state.rule_edit.destination = nil
+			elseif msg.rule_destination and state.rule_edit then state.rule_edit.destination = if msg.rule_destination > 0 then msg.rule_destination else nil
 			elseif msg.rule_field and state.rule_edit then state.rule_edit[msg.rule_field] = msg.value
 			elseif msg.rule_toggle and state.rule_edit then state.rule_edit[msg.rule_toggle] = not state.rule_edit[msg.rule_toggle]
 			elseif msg.msg == "tag-keyword" then state.tag_keyword = msg.value
@@ -461,9 +488,9 @@ return mod {
 				if msg.action == "reader_images" or msg.action == "reader_remote_images" then state.rich = true end
 				if msg.action == "attachments" then state.pane = "attachments" end
 				if msg.action == "draft_discard" then state.pane = "drafts" end
-				if msg.action == "folder" then state.query = "" end
+				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" then state.query = "" end
 				if msg.action == "search" and msg.person then state.query = msg.value end
-				if msg.action == "folder" or msg.action == "filter" or msg.action == "select" or msg.action == "related" or msg.action == "search" then state.pane = "mail" end
+				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" or msg.action == "filter" or msg.action == "select" or msg.action == "related" or msg.action == "search" then state.pane = "mail" end
 				return state, { { to = "provider:mail", msg = msg } }
 			elseif msg.msg == "query" then state.query = msg.value
 			elseif msg.msg == "email" then state.email = msg.value end
@@ -472,23 +499,26 @@ return mod {
 	view = function(state, app)
 		local mail = app.mail or {}
 		ROW = math.max(22, ((mail.preferences or {}).font_size or 12) + 10)
-		local selected = mail.selected
+		local outgoing = state.pane == "outbox"
+		local selected = if outgoing then nil else mail.selected
 		local title = "All Messages"
 		local total_unread = 0
 		for _, folder in mail.mailboxes or {} do
 			total_unread += folder.unread
 			if mail.mailbox == folder.id then title = if folder.name == "INBOX" then "Inbox" else folder.name end
 		end
+		if mail.unified_inbox then title = "Inbox" end
 		if mail.account and not mail.mailbox then title = account_label(mail.account) end
 		for _, saved in mail.saved_searches or {} do
 			if saved.id == mail.active_saved_search then title = saved.name .. (if mail.partition_value then " · " .. mail.partition_value else "") end
 		end
+		if outgoing then title = "Outbox" end
 		local layout = (mail.preferences or {}).layout or "mail"
 		local row_height = (mail.preferences or {}).folder_row_height or 20
 		local label_class = if layout == "mailmate" then "sidebar-label" else "sidebar-label-mail"
 		local sidebar = {
 			ui.text { if layout == "mail" then "Favorites" else "Mailboxes", class = label_class },
-			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", total_unread, not mail.mailbox and not mail.account and state.pane == "mail" and mail.filter == "all", { action = "folder", id = 0 }),
+			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", total_unread, not mail.unified_inbox and not mail.mailbox and not mail.account and state.pane == "mail" and mail.filter == "all", { action = "folder", id = 0 }),
 		}
 		for _, name in { "INBOX", "Archive", "Sent", "Junk", "Trash" } do
 			local children = {}
@@ -499,8 +529,9 @@ return mod {
 					unread += folder.unread
 				end
 			end
-			if #children > 0 then
-				folder_nodes(layout, row_height, sidebar, { { key = "role:" .. name, name = name, id = if #children == 1 then children[1].id else nil, unread = unread, children = children } }, state, mail, 0, layout == "moonmail")
+			local inbox = name == "INBOX"
+			if inbox or #children > 0 then
+				folder_nodes(layout, row_height, sidebar, { { key = "role:" .. name, name = name, unified_inbox = inbox, id = if not inbox and #children == 1 then children[1].id else nil, unread = if inbox then mail.inbox_unread or 0 else unread, children = children } }, state, mail, 0, layout == "moonmail")
 			end
 		end
 		table.insert(sidebar, mailbox_row(layout, row_height, "Drafts", "file-text", "muted-foreground", "#8b929b", mail.draft_count or 0, state.pane == "drafts", "drafts"))
@@ -509,8 +540,8 @@ return mod {
 			table.insert(sidebar, mailbox_row(layout, row_height, "People", "users", "muted-foreground", "#8b5cf6", nil, state.pane == "people", "people"))
 		end
 		table.insert(sidebar, ui.text { "Views", class = label_class })
-		table.insert(sidebar, mailbox_row(layout, row_height, "Unread", "mail", "accent", nil, nil, mail.filter == "unread", { action = "filter", value = "unread" }))
-		table.insert(sidebar, mailbox_row(layout, row_height, "Flagged", "flag", "#f59e0b", "#f28b35", nil, mail.filter == "starred", { action = "filter", value = "starred" }))
+		table.insert(sidebar, mailbox_row(layout, row_height, "Unread", "mail", "accent", nil, nil, state.pane == "mail" and mail.filter == "unread", { action = "filter", value = "unread" }))
+		table.insert(sidebar, mailbox_row(layout, row_height, "Flagged", "flag", "#f59e0b", "#f28b35", nil, state.pane == "mail" and mail.filter == "starred", { action = "filter", value = "starred" }))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Saved Searches", "search", "muted-foreground", nil, #(mail.saved_searches or {}), state.pane == "searches", "searches"))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Mail Operations", "list-checks", "muted-foreground", nil, mail.unresolved_operations or 0, state.pane == "operations", "operations"))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Move & Folders", "folder-open", "muted-foreground", nil, nil, state.pane == "organize", "organize"))
@@ -541,7 +572,7 @@ return mod {
 				ui.text { tostring(#(mail.move_selection or {})) .. " selected messages", weight = "semibold" },
 				ui.text { "Choose a destination folder. Moonmail creates a new private subfolder containing exact, hash-verified .eml files and a completion manifest. Existing files are preserved.", tone = "muted" },
 				ui.text { "Exports include the selected message on each checked row, not hidden replies. Import the resulting folder to recover message contents. Folder membership, flags, drafts, settings and credentials are not part of this export.", tone = "muted" },
-				ui.row { ui.button { label = "Choose destination…", disabled = #(mail.move_selection or {}) == 0, msg = { export_messages = mail.move_selection, scope = mail.mailbox } }, ui.button { label = "Back to mail", msg = "mail" } },
+				ui.row { ui.button { label = "Choose destination…", disabled = #(mail.move_selection or {}) == 0, msg = { export_messages = mail.move_selection, scope = mail.action_scope } }, ui.button { label = "Back to mail", msg = "mail" } },
 			}
 		elseif state.pane == "confirm-expunge" and state.expunge then
 			local item = state.expunge
@@ -557,10 +588,10 @@ return mod {
 				ui.text { "Archive and Trash use server folder roles. Assign an override below if a role is missing or ambiguous.", class = "muted" },
 				ui.row { action("Archive", "archive_messages"), action("Trash", "trash_messages"), ui.button { label = "Manage folders…", msg = "folders", small = true }, ui.button { label = "Mail operations", msg = "operations", small = true }, ui.button { label = "Back to mail", msg = "mail", small = true } },
 				ui.row {
-					action("Mark selected read", "selection_flag", { messages = mail.move_selection, scope = mail.mailbox, kind = "seen", value = true }),
-					action("Mark selected unread", "selection_flag", { messages = mail.move_selection, scope = mail.mailbox, kind = "seen", value = false }),
-					action("Flag selected", "selection_flag", { messages = mail.move_selection, scope = mail.mailbox, kind = "flagged", value = true }),
-					action("Unflag selected", "selection_flag", { messages = mail.move_selection, scope = mail.mailbox, kind = "flagged", value = false }),
+					action("Mark selected read", "selection_flag", { messages = mail.move_selection, scope = mail.action_scope, kind = "seen", value = true }),
+					action("Mark selected unread", "selection_flag", { messages = mail.move_selection, scope = mail.action_scope, kind = "seen", value = false }),
+					action("Flag selected", "selection_flag", { messages = mail.move_selection, scope = mail.action_scope, kind = "flagged", value = true }),
+					action("Unflag selected", "selection_flag", { messages = mail.move_selection, scope = mail.action_scope, kind = "flagged", value = false }),
 				},
 				ui.button { label = "Tags & keywords…", small = true, msg = "tags" },
 			}
@@ -618,29 +649,40 @@ return mod {
 			end
 			if #(mail.remote_operations or {}) == 0 and #(mail.move_operations or {}) == 0 and #(mail.folder_operations or {}) == 0 then table.insert(items, ui.text { "No transfer or folder operations yet. Keyword edits are shown in Tags.", tone = "muted" }) end
 			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
-		elseif state.pane == "outbox" then
-			local items = { ui.text { "Outbox", class = "title" }, ui.text { "Unknown delivery cannot be retried here. Check Sent before composing a replacement.", class = "muted" },
-				ui.row { align = "center", ui.text { tostring(mail.outbox_count or 0) .. " records · newest first", tone = "muted" }, action("First", "outbox_first"), ui.button { label = "Next", small = true, disabled = not mail.outbox_more, msg = { action = "outbox_next" }, to = "provider:mail" } },
-			}
-			for _, item in mail.outbox or {} do
-				table.insert(items, ui.column { gap = "small", padding = "normal",
-					ui.text { if item.subject ~= "" then item.subject else "(No subject)", weight = "bold", truncate = true },
-					ui.text { item.account .. " · " .. tostring(#item.recipients) .. " recipient(s)", tone = "muted", truncate = true },
-					ui.text { item.state .. " · " .. item.detail },
-					if item.sent_copy_state and item.sent_copy_state ~= "server" then ui.text { "IMAP Sent copy: " .. item.sent_copy_state .. (if item.sent_copy_detail ~= "" then " · " .. item.sent_copy_detail else " · Sync to finish saving"), tone = if item.sent_copy_state == "unknown" then "accent" else "muted" } else nil,
-					if item.state == "sent" or item.state == "unknown" then ui.text { ({ visible = "Sent copy: matching Message-ID visible in synced Sent", missing = "Sent copy: not found in synced Sent; this does not prove non-delivery", ambiguous = "Sent copy: multiple matches; inspect Sent", unavailable = "Sent copy: configure an unambiguous Sent folder role", pending = "Sent copy: awaiting Sync", untracked = "Sent copy: older entry has no tracked Message-ID" })[item.sent_status or "untracked"], tone = "muted" } else nil,
-					if (item.state == "queued" or item.state == "failed") and not item.editable then ui.text { "Older entry: no saved draft snapshot available for editing.", tone = "muted" } else nil,
-					ui.row {
-						if item.sent_message then ui.button { label = "Show Sent copy", small = true, msg = { action = "outbox_sent", id = item.id } } else nil,
-						if item.state == "queued" then ui.button { label = "Send queued message", small = true, disabled = mail.demo or mail.busy, msg = { action = "send", id = item.id }, to = "provider:mail" } else nil,
-						if item.state == "failed" then ui.button { label = "Retry submission", small = true, disabled = mail.demo or mail.busy, msg = { action = "outbox_retry", id = item.id }, to = "provider:mail" } else nil,
-						if item.editable then ui.button { label = "Return to drafts", small = true, msg = { action = "outbox_edit", id = item.id } } else nil,
-						if item.state == "queued" or item.state == "failed" then action("Cancel", "outbox_cancel", { id = item.id }) else nil,
+		elseif outgoing then
+			local preview = mail.outbox_reader or {}
+			local item
+			for _, row in mail.outbox or {} do if row.id == preview.id then item = row; break end end
+			if item then
+				reader = ui.column { grow = true, gap = "none",
+					ui.column { class = "reader-head", gap = "none", shrink = false,
+						header_field("From", item.sender, 68),
+						header_field("Subject", if item.subject == "" then "(No subject)" else item.subject, 68),
+						header_field("Queued", item.date_label, 68),
+						header_field("Recipients", table.concat(item.recipients, ", "), 68),
 					},
-				})
+					ui.column { class = "reader-notice", padding = "small", gap = "small", shrink = false,
+						ui.text { delivery_label(item.state) .. (if item.detail ~= "" then " · " .. item.detail else ""), weight = "medium" },
+						if item.state == "unknown" and item.detail == "" then ui.text { "Check Sent before composing a replacement.", tone = "muted" } else nil,
+						if item.sent_copy_state and item.sent_copy_state ~= "server" then ui.text { "IMAP Sent copy: " .. item.sent_copy_state .. (if item.sent_copy_detail ~= "" then " · " .. item.sent_copy_detail else " · Sync to finish saving"), tone = if item.sent_copy_state == "unknown" then "accent" else "muted" } else nil,
+						if item.state == "sent" or item.state == "unknown" then ui.text { ({ visible = "Sent copy: matching Message-ID visible in synced Sent", missing = "Sent copy: not found in synced Sent; this does not prove non-delivery", ambiguous = "Sent copy: multiple matches; inspect Sent", unavailable = "Sent copy: configure an unambiguous Sent folder role", pending = "Sent copy: awaiting Sync", untracked = "Sent copy: older entry has no tracked Message-ID" })[item.sent_status or "untracked"], tone = "muted" } else nil,
+						if (item.state == "queued" or item.state == "failed") and not item.editable then ui.text { "Older entry: no saved draft snapshot available for editing.", tone = "muted" } else nil,
+						ui.row {
+							if item.sent_message then ui.button { label = "Show Sent copy", small = true, msg = { action = "outbox_sent", id = item.id } } else nil,
+							if item.state == "queued" then ui.button { label = "Send queued message", small = true, disabled = mail.demo or mail.busy, msg = { action = "send", id = item.id }, to = "provider:mail" } else nil,
+							if item.state == "failed" then ui.button { label = "Retry submission", small = true, disabled = mail.demo or mail.busy, msg = { action = "outbox_retry", id = item.id }, to = "provider:mail" } else nil,
+							if item.editable then ui.button { label = "Return to drafts", small = true, msg = { action = "outbox_edit", id = item.id } } else nil,
+							if item.state == "queued" or item.state == "failed" then action("Cancel", "outbox_cancel", { id = item.id }) else nil,
+						},
+					},
+					if preview.unavailable then ui.column { grow = true, padding = "normal", ui.text { "Message content unavailable", tone = "muted" } }
+					elseif (mail.preferences or {}).reader_renderer == "native" then
+						ui.column { grow = true, ui.view { name = "outbox-reader", id = "outbox-native", props = { revision = preview.revision } } }
+					else ui.column { grow = true, ui.browser { id = "outbox-body", url = preview.url } },
+				}
+			else
+				reader = ui.column { grow = true, justify = "center", align = "center", ui.text { if #(mail.outbox or {}) == 0 then "Outbox is empty" else "Select a message", tone = "muted" } }
 			end
-			if #(mail.outbox or {}) == 0 then table.insert(items, ui.text { "No outbox records on this page.", tone = "muted" }) end
-			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 		elseif state.pane == "links" then
 			local links = mail.reader_links or { items = {} }
 			local items = { ui.text { "Message links", class = "title" }, ui.text { "Open an HTTP(S) link in your system browser. The email reader stays local.", tone = "muted" }, ui.row { ui.button { label = "Back to mail", small = true, msg = "mail" } } }
@@ -659,6 +701,7 @@ return mod {
 			for _, item in mail.attachments or {} do
 				table.insert(items, ui.row { padding = "normal", align = "center", shrink = false,
 					ui.column { grow = true, gap = "small", ui.text { item.name, weight = "semibold", truncate = true }, ui.text { item.media_type .. " · " .. file_size(item.bytes) .. (if item.inline then " · inline" else ""), tone = "muted", truncate = true } },
+					ui.button { label = "Quick Look", small = true, msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
 					ui.button { label = "Save As…", small = true, msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } },
 				})
 			end
@@ -759,17 +802,37 @@ return mod {
 			} else ui.column { class = "form", ui.text { "No message selected", tone = "muted" } }
 		end
 		local no_action = not selected or mail.selected_moving
-		local no_bulk = not selected and (mail.checked_count or 0) == 0
-		local count_summary = tostring(mail.page_count or 0) .. (if mail.threaded then " threads" else " messages") .. (if total_unread > 0 then " · " .. tostring(total_unread) .. " unread" else "")
+		local no_bulk = outgoing or not selected and (mail.checked_count or 0) == 0
+		local count = if outgoing then mail.outbox_count or 0 else mail.page_count or 0
+		local scope_unread = if mail.unified_inbox then mail.inbox_unread or 0 else total_unread
+		local count_summary = if outgoing then tostring(count) .. (if count == 1 then " message" else " messages") else tostring(mail.page_count or 0) .. (if mail.threaded then " threads" else " messages") .. (if scope_unread > 0 then " · " .. tostring(scope_unread) .. " unread" else "")
+		local items, anchor, key, threaded = mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded
+		local list_columns = columns(mail, false)
+		local list_header = table_header(false, state, mail)
+		if outgoing then
+			items = {}
+			for _, entry in mail.outbox or {} do
+				table.insert(items, { id = entry.id, sender = table.concat(entry.recipients, ", "), subject = if entry.subject == "" then "(No subject)" else entry.subject,
+					date_label = entry.date_label, delivery = delivery_label(entry.state) })
+			end
+			anchor = (mail.outbox_reader or {}).id
+			key = "outbox-" .. tostring(if items[1] then items[1].id else 0)
+			threaded = false
+			list_columns = { { field = "sender", width = 200 }, { field = "subject", width = 0 }, { field = "delivery", width = 145 }, { field = "date", width = 156 } }
+			list_header = ui.row { height = 25, shrink = false, gap = "none", class = "mail-table-heading",
+				cell("Recipients", 200, true), cell("Subject", nil, true), cell("Delivery", 145, true), cell("Queued", 156, true, nil, true) }
+		end
+		local shown = if outgoing then #items else mail.page_count or 0
+		local list_footer = ui.row { height = 26, class = "mail-table-footer", shrink = false, align = "center",
+			ui.text { tostring(shown) .. (if threaded then " threads" elseif shown == 1 then " message" else " messages") .. " shown", class = "muted" },
+			ui.spacer {}, action("First", if outgoing then "outbox_first" else "first"),
+			ui.button { label = "Previous", small = true, disabled = not (if outgoing then mail.outbox_previous else mail.previous), msg = { action = if outgoing then "outbox_previous" else "previous" }, to = "provider:mail" },
+			ui.button { label = "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_next" else "next" }, to = "provider:mail" },
+		}
 		local message_list_pane = ui.column { grow = true, gap = "none",
-			table_header(false, state, mail),
-			first_sync_prompt(mail) or rows(mail.rows, mail.anchor, false, mail.list_key or "initial", mail.threaded, columns(mail, false)),
-			ui.row { height = 26, class = "mail-table-footer", shrink = false, align = "center",
-				ui.text { tostring(mail.page_count or 0) .. (if mail.threaded then " threads" else " messages") .. " shown", class = "muted" },
-				ui.spacer {}, action("First", "first"),
-				ui.button { label = "Previous", small = true, disabled = not mail.previous, msg = { action = "previous" }, to = "provider:mail" },
-				ui.button { label = "Next", small = true, disabled = not mail.more, msg = { action = "next" }, to = "provider:mail" },
-			},
+			list_header,
+			(not outgoing and first_sync_prompt(mail)) or rows(items, anchor, false, key, threaded, list_columns, outgoing),
+			list_footer,
 		}
 		local correspondence_pane = ui.column { grow = true, gap = "none",
 			ui.row { height = 27, class = "correspondence-title", shrink = false, align = "center",
@@ -782,17 +845,19 @@ return mod {
 			ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
 		}
 		local mail_app_list_pane = ui.column { grow = true, gap = "none",
-			first_sync_prompt(mail) or mail_app_rows(mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded),
+			(not outgoing and first_sync_prompt(mail)) or mail_app_rows(items, anchor, key, threaded, outgoing),
+			list_footer,
 		}
 		-- Panes own one inset border each. Split handles still resize, but
 		-- their overlay hairlines would double borders and disappear behind WebKit.
+		local position = (mail.preferences or {}).list_position or "automatic"
 		local mail_body
-		if state.pane ~= "mail" then
+		if state.pane ~= "mail" and not outgoing then
 			mail_body = reader
-		elseif layout == "mail" then
+		elseif position == "left" or (position == "automatic" and layout == "mail") then
 			mail_body = ui.hsplit { id = "mail-app-columns-v1", divider = false,
 				ui.pane { size = 390, min = 280, max = 640, fixed = true, class = "mail-pane-right",
-					ui.vsplit { id = "mail-app-list-and-correspondence", divider = false,
+					if outgoing then mail_app_list_pane else ui.vsplit { id = "mail-app-list-and-correspondence", divider = false,
 						ui.pane { size = 500, min = 200, fixed = true, class = "mail-pane-bottom", mail_app_list_pane },
 						ui.pane { min = 180, correspondence_pane },
 					},
@@ -803,7 +868,7 @@ return mod {
 			mail_body = ui.vsplit { id = "message-table-and-preview", divider = false,
 				ui.pane { size = 380, min = 160, fixed = true, class = "mail-pane-bottom", message_list_pane },
 				ui.pane { min = 220,
-					ui.hsplit { id = "correspondence-and-reader", divider = false,
+					if outgoing then reader else ui.hsplit { id = "correspondence-and-reader", divider = false,
 						ui.pane { size = 390, min = 260, max = 650, fixed = true, class = "mail-pane-right", correspondence_pane },
 						ui.pane { min = 320, reader },
 					},
@@ -821,7 +886,7 @@ return mod {
 		end
 		local alerts = ui.column { gap = "none", shrink = false,
 			if mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } else nil,
-			if (mail.checked_count or 0) > 0 then ui.row { height = 30, shrink = false, padding = "small", align = "center",
+			if not outgoing and (mail.checked_count or 0) > 0 then ui.row { height = 30, shrink = false, padding = "small", align = "center",
 				ui.text { tostring(mail.checked_count) .. " message(s) checked · thread rows select only their representative", tone = "accent" },
 				ui.spacer {}, action("Clear selection", "clear_selection"),
 			} else nil,
@@ -834,8 +899,8 @@ return mod {
 				ui.row { class = "toolbar-mailmate", height = 46, shrink = false, align = "center", drag = true,
 					ui.row { width = 76, shrink = false },
 					flat_tool("panel-left", "Toggle sidebar · ⌥⌘S", "toggle-sidebar", nil, false, not state.sidebar_hidden, "muted-foreground"),
-					flat_tool("chevron-up", "Previous message · ⌘↑", { action = "move", value = "up" }, "provider:mail", false, false, "muted-foreground"),
-					flat_tool("chevron-down", "Next message · ⌘↓", { action = "move", value = "down" }, "provider:mail", false, false, "muted-foreground"),
+					flat_tool("chevron-up", "Previous message · ⌘↑", { action = "move", value = "up" }, nil, false, false, "muted-foreground"),
+					flat_tool("chevron-down", "Next message · ⌘↓", { action = "move", value = "down" }, nil, false, false, "muted-foreground"),
 					tool_divider(),
 					flat_tool("square-pen", "Compose · ⌘N", "compose"),
 					tool_divider(),
@@ -845,19 +910,19 @@ return mod {
 					tool_divider(),
 					flat_tool("archive", "Archive selected or checked messages", { action = "archive_messages" }, "provider:mail", no_bulk),
 					flat_tool("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
-					flat_tool("folder-open", "Move to folder / configure folder roles", "organize"),
+					flat_tool("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing),
 					tool_divider(),
 					flat_tool("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
 					flat_tool("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action),
 					ui.spacer {},
-					ui.row { align = "center", shrink = false, style = { gap = 6 }, msg = "mail",
+					ui.row { align = "center", shrink = false, style = { gap = 6 }, msg = if outgoing then "outbox" else "mail",
 						ui.text { title, style = { font_size = 13, weight = "semibold" } },
-						ui.text { "· " .. tostring(mail.page_count or 0), style = { font_size = 12, color = "muted-foreground" } },
+						ui.text { "· " .. tostring(count), style = { font_size = 12, color = "muted-foreground" } },
 						if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 					},
 					ui.spacer {},
 					if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
-					flat_tool("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", false, mail.threaded),
+					flat_tool("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
 					flat_tool("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo, false, "muted-foreground"),
 					search_field("mail-search-box", 210, 28, "Search messages", state),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
@@ -902,8 +967,8 @@ return mod {
 							ui.row { class = "toolbar-moonmail", height = 52, shrink = false, align = "center", drag = true,
 								if state.sidebar_hidden then ui.row { width = 72, shrink = false } else nil,
 								if state.sidebar_hidden then sq_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar", nil, false, false, "muted-foreground") else nil,
-								ui.row { shrink = false, align = "center", msg = "mail", ui.text { title, style = { font_size = 15, weight = "bold" } } },
-								if total_unread > 0 then ui.text { tostring(total_unread) .. " unread", class = "mailbox-pill-badge" } else nil,
+								ui.row { shrink = false, align = "center", msg = if outgoing then "outbox" else "mail", ui.text { title, style = { font_size = 15, weight = "bold" } } },
+								if outgoing then ui.text { count_summary, class = "mailbox-pill-badge" } elseif scope_unread > 0 then ui.text { tostring(scope_unread) .. " unread", class = "mailbox-pill-badge" } else nil,
 								if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 								ui.spacer {},
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
@@ -919,12 +984,12 @@ return mod {
 								sq_group(
 									sq_btn("archive", "Archive selected or checked messages", { action = "archive_messages" }, "provider:mail", no_bulk),
 									sq_btn("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
-									sq_btn("folder-open", "Move to folder / configure folder roles", "organize")
+									sq_btn("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing)
 								),
 								sq_group(
 									sq_btn("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
 									sq_btn("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action),
-									sq_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", false, mail.threaded),
+									sq_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
 									sq_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
 								),
 								search_field("mail-search-sq", 185, 30, "Search", state),
@@ -973,7 +1038,7 @@ return mod {
 							ui.row { class = "toolbar-mail", height = 52, shrink = false, align = "center", drag = true,
 								if state.sidebar_hidden then ui.row { width = 76, shrink = false } else nil,
 								if state.sidebar_hidden then circle_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar") else nil,
-								ui.column { gap = "none", shrink = false, msg = "mail",
+								ui.column { gap = "none", shrink = false, msg = if outgoing then "outbox" else "mail",
 									ui.text { title, style = { font_size = 14, weight = "semibold" } },
 									ui.text { count_summary .. (if mail.demo then " · Demo" else ""), style = { font_size = 11, color = "muted-foreground" } },
 								},
@@ -992,7 +1057,7 @@ return mod {
 									capsule_sep(),
 									capsule_btn("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
 									capsule_sep(),
-									capsule_btn("folder-open", "Move to folder / configure folder roles", "organize")
+									capsule_btn("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing)
 								),
 								capsule(
 									capsule_btn("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
@@ -1000,7 +1065,7 @@ return mod {
 									capsule_btn("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action)
 								),
 								capsule(
-									capsule_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", false, mail.threaded),
+									capsule_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
 									capsule_sep(),
 									capsule_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
 								),

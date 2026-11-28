@@ -302,7 +302,9 @@ impl Control {
             // Reconcile INBOX once when entering IDLE to cover arrivals during that work.
             imap.session.take_all_unsolicited().for_each(drop);
             let mut changed = true;
-            if archive.has_queued_keywords(&account.email)? {
+            if archive.has_queued_keywords(&account.email)?
+                || archive.has_queued_moves(&account.email)?
+            {
                 continue;
             }
             *failures = 0;
@@ -335,7 +337,9 @@ impl Control {
                             Err(e) => return Err(e.into()),
                         }
                         changed = imap.session.take_all_unsolicited().any(mailbox_changed);
-                        if archive.has_queued_keywords(&account.email)? {
+                        if archive.has_queued_keywords(&account.email)?
+                            || archive.has_queued_moves(&account.email)?
+                        {
                             break;
                         }
                         continue;

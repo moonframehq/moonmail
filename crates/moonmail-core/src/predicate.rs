@@ -9,6 +9,7 @@ pub enum TextField {
     From,
     To,
     Cc,
+    Filename,
 }
 
 /// A literal token phrase in one indexed field; backend query syntax is never

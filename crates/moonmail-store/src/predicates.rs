@@ -11,13 +11,17 @@ pub(crate) struct CompiledPredicate {
 }
 
 pub(crate) fn compile(predicate: &MailPredicate) -> Result<CompiledPredicate> {
+    compile_for(predicate, false)
+}
+
+pub(crate) fn compile_for(predicate: &MailPredicate, rule: bool) -> Result<CompiledPredicate> {
     let mut compiled = CompiledPredicate {
         sql: String::new(),
         arguments: Vec::new(),
         terms: Vec::new(),
     };
     let mut nodes = 0;
-    compiled.sql = expression(predicate, &mut compiled, 0, &mut nodes)?;
+    compiled.sql = expression(predicate, &mut compiled, 0, &mut nodes, rule)?;
     Ok(compiled)
 }
 
@@ -26,6 +30,7 @@ fn expression(
     out: &mut CompiledPredicate,
     depth: usize,
     nodes: &mut usize,
+    rule: bool,
 ) -> Result<String> {
     *nodes += 1;
     if depth > 16 || *nodes > 64 {
@@ -43,6 +48,19 @@ fn expression(
     Ok(match predicate {
         MailPredicate::Text(term) => {
             text(&term.value)?;
+            if rule {
+                if term.field != moonmail_core::TextField::Subject {
+                    return Err(Error::Invalid(
+                        "Entry rules support subject and metadata conditions",
+                    ));
+                }
+                out.arguments
+                    .push(format!("\"{}\"", term.value.trim().replace('"', "\"\"")).into());
+                out.terms.push(term.clone());
+                return Ok(
+                    "m.id IN (SELECT rowid FROM rule_subject WHERE rule_subject MATCH ?)".into(),
+                );
+            }
             out.arguments.push((out.terms.len() as i64).into());
             out.terms.push(term.clone());
             "m.id IN (SELECT id FROM search_terms WHERE term=?)".into()
@@ -96,14 +114,16 @@ fn expression(
             out.arguments.push((*value).into());
             "m.date<?".into()
         },
-        MailPredicate::Not(child) => format!("NOT ({})", expression(child, out, depth + 1, nodes)?),
+        MailPredicate::Not(child) => {
+            format!("NOT ({})", expression(child, out, depth + 1, nodes, rule)?)
+        },
         MailPredicate::All(children) | MailPredicate::Any(children) => {
             if children.is_empty() || children.len() > 64 {
                 return Err(Error::Invalid("Empty or oversized Boolean search group"));
             }
             let parts = children
                 .iter()
-                .map(|child| expression(child, out, depth + 1, nodes))
+                .map(|child| expression(child, out, depth + 1, nodes, rule))
                 .collect::<Result<Vec<_>>>()?;
             format!(
                 "({})",

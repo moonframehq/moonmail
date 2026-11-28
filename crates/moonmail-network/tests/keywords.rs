@@ -27,6 +27,7 @@ fn downloaded_entry_rules_queue_once_and_following_sync_uploads_their_keyword_in
         mailbox: inbox,
         name: "New entry".into(),
         source: "keyword:remote".into(),
+        destination: None,
         predicate: moonmail_core::MailPredicate::Keyword("remote".into()),
         keyword: "work".into(),
         value: true,

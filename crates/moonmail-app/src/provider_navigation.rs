@@ -61,6 +61,7 @@ impl Mail {
         self.query.threaded = scope.threaded;
         self.query.before = before;
         self.checked.clear();
+        self.collapsed_branches.clear();
         self.expanded.clear();
         self.refresh()?;
         if selected != group {
@@ -81,6 +82,7 @@ impl Mail {
             return Ok(false);
         };
         self.query.before = Some(next);
+        self.collapsed_branches.clear();
         self.expanded.clear();
         self.checked.clear();
         self.refresh()?;
@@ -105,6 +107,7 @@ impl Mail {
         } else {
             None
         };
+        self.collapsed_branches.clear();
         self.expanded.clear();
         self.checked.clear();
         self.refresh()?;
@@ -159,6 +162,16 @@ impl Mail {
         Ok(account)
     }
 
+    /// Positive values identify physical folders. Reserve a distinct token for the
+    /// merged Inbox so a dialog opened there cannot act on an All Messages selection.
+    pub(super) fn action_scope(&self) -> Option<i64> {
+        if self.query.unified_inbox {
+            Some(-1)
+        } else {
+            self.query.mailbox
+        }
+    }
+
     pub(super) fn validate_move_choice(&self, message: &Data, ids: &[MessageId]) -> Result<()> {
         let Some(Data::List(expected)) = message.get("messages") else {
             bail!("Reopen the selection action");
@@ -175,7 +188,7 @@ impl Mail {
         anyhow::ensure!(
             expected == ids
                 && !ids.is_empty()
-                && message.get("scope").and_then(Data::as_i64) == self.query.mailbox,
+                && message.get("scope").and_then(Data::as_i64) == self.action_scope(),
             "Selection changed; reopen the selection action"
         );
         Ok(())

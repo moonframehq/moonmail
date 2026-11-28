@@ -184,3 +184,59 @@ fn related_navigation_keeps_anchor_and_resets_cursors_on_query_changes() -> Resu
     assert!(mail.related_before.is_none());
     Ok(())
 }
+
+#[test]
+fn reply_branches_collapse_independently_and_restore_their_descendants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("me@example.com", "Inbox")?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut ids = Vec::new();
+    for (n, parent) in [None, Some(0), Some(0), Some(1)].into_iter().enumerate() {
+        let reference = parent.map_or_else(String::new, |p| {
+            format!("In-Reply-To: <m{p}@example.test>\r\n")
+        });
+        let raw = format!(
+            "From: peer@example.test\r\nTo: me@example.com\r\nMessage-ID: <m{n}@example.test>\r\n{reference}Subject: Review {n}\r\n\r\nHello"
+        );
+        ids.push(archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &blobs,
+            moonmail_store::IncomingMessage {
+                account: "me@example.com",
+                mailbox: inbox,
+                origin: &n.to_string(),
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: n as i64,
+                raw: raw.as_bytes(),
+            },
+        )?);
+    }
+    drop(archive);
+    let mut mail = Mail::new(dir.path().into(), false);
+    mail.initialize()?;
+    mail.query.threaded = true;
+    mail.refresh()?;
+    let group = mail.page.rows[0].id;
+    mail.handle(data(json!({"action":"expand","id":group})))?;
+    let rows = mail.listing()?;
+    assert_eq!(
+        rows.iter().map(|r| r["id"].as_u64()).collect::<Vec<_>>(),
+        [
+            Some(ids[0].0),
+            Some(ids[1].0),
+            Some(ids[3].0),
+            Some(ids[2].0)
+        ]
+    );
+    assert_eq!(rows[2]["depth"], 2);
+    let toggle = json!({"action":"thread_branch","id":ids[1],"group":group});
+    mail.handle(data(toggle.clone()))?;
+    assert_eq!(mail.listing()?.len(), 3);
+    mail.handle(data(toggle))?;
+    assert_eq!(mail.listing()?, rows);
+    Ok(())
+}

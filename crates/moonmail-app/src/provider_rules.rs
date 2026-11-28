@@ -2,6 +2,7 @@ use super::*;
 
 impl Mail {
     pub(super) fn rule_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+        snapshot["rule_preview"] = json!(self.rule_preview);
         let runs = self.archive()?.keyword_rule_runs(self.rule_before)?;
         snapshot["rule_next"] = json!(runs.last().filter(|_| runs.len() == 100).map(|r| r.id));
         snapshot["rule_before"] = json!(self.rule_before);
@@ -19,6 +20,22 @@ impl Mail {
                 .context("Missing rule identity")
         };
         match action {
+            "rule_preview" => {
+                self.rule_preview = None;
+                let mailbox = integer("mailbox")?;
+                let source = text("source");
+                let predicate = if source.trim().is_empty() {
+                    None
+                } else {
+                    Some(moonmail_search::parse_query(source)?)
+                };
+                let (rows, more) =
+                    self.archive()?
+                        .preview_entry_rule(mailbox, predicate.as_ref(), 10)?;
+                self.rule_preview = Some(
+                    json!({"mailbox":mailbox,"source":source,"subjects":rows.into_iter().map(|row|row.subject).collect::<Vec<_>>(),"more":more}),
+                );
+            },
             "rule_save" => {
                 let mailbox = integer("mailbox")?;
                 let folder = self
@@ -46,6 +63,7 @@ impl Mail {
                     name: text("name").into(),
                     source: source.into(),
                     predicate,
+                    destination: message.get("destination").and_then(Data::as_i64),
                     keyword: text("keyword").into(),
                     value: message
                         .get("value")
@@ -115,7 +133,7 @@ mod tests {
             .context("inbox")?;
         let request = json!({"action":"rule_save","id":0,"revision":0,"mailbox":folder.id,"account":folder.account,"folder":folder.name,"epoch":folder.epoch,"name":"Follow up","source":"","keyword":"followup","value":true,"enabled":true});
         let mut invalid = request.clone();
-        invalid["source"] = json!("subject:Review");
+        invalid["source"] = json!("body:Review");
         assert!(mail.handle(data(invalid)).is_err());
         let mut invalid = request.clone();
         invalid["account"] = json!("other@example.org");

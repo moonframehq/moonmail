@@ -35,6 +35,7 @@ Development builds on a branch also show Moonframe’s checkout label below the 
 
 The MailMate-style layout has a full-height mailbox sidebar, a dense message table
 across the top, **Correspondence below-left**, and the message reader below-right.
+Choose **View → Message List on Top** or **Message List on Left** to set the reading direction independently of the toolbar and sidebar preset. **Settings → Appearance → Message list position** has the same choices. **Preset** restores the preset’s default. Moonmail remembers the choice when reopened.
 Drag the dividers to resize the panes. Tables use compact, striped rows; the reader
 has a small From/Subject/Date/To header and follows the system light/dark appearance.
 Select a related message without losing the original correspondence anchor.
@@ -54,8 +55,9 @@ ID links; identical-byte copies can share a conversation. Explicit reference lin
 remain. Thread processing retains at most 256 references (oldest plus nearest 255)
 and reports omitted/malformed links in the reader; original headers stay intact.
 Existing archives migrate metadata in resumable 100-message transactions on open;
-opening waits for completion. Expanded presentation remains a flat chronological
-list, rather than a recursive parent/child tree.
+opening waits for completion. Each expanded page nests replies under their nearest visible parent. A branch’s disclosure folds its descendants independently. Missing or ambiguous parents start separate branches on the page.
+
+Click **Inbox** at the top of the sidebar to read incoming mail from all accounts together. Expand its arrow and select an account to read just that inbox. **All Messages** also includes mail filed in other folders.
 
 The sidebar has collapsible mailbox shortcuts and per-account **Sources** trees.
 Server folder delimiters and non-selectable structural parents are preserved.
@@ -99,12 +101,11 @@ to 128 keywords per occurrence. Transfers wait for earlier keyword intent; block
 edits fail a queued transfer before dispatch. Cancel that failed transfer and queue
 it again after resolving the keyword operation.
 
-**Mail → Folder-entry rules…** configures up to 100 ordered keyword rules for
+**Mail → Folder-entry rules…** configures up to 100 ordered filing rules for
 physical folders. New rules start disabled in the editor. Conditions accept
 metadata fields (`account:`, `in:`, `is:`, `keyword:`, `tag:`, `sender-address:`,
 `recipient-address:`, `after:`, `before:`)
-and Boolean operators; an empty condition matches every new entry. Text/body
-conditions, smart-mailbox entry triggers, and move actions remain unfinished.
+and Boolean operators. Use a subject phrase such as `subject:"quarterly invoice"`, or leave the condition empty to match every entry. **Preview matches** checks current messages using the same condition as automatic filing. Choose a keyword action or a destination in the same account. Destination chains must be acyclic. Body conditions and smart-mailbox triggers remain unsupported.
 
 An enabled rule runs when a new folder occurrence is ingested or created by a local
 copy/move. Rules run in creation order; later rules see earlier keyword changes.
@@ -113,8 +114,7 @@ entry. Restart, reindex, repeated sync, and copying to an existing occurrence do
 not replay rules. Actual exit/reentry and a replacement UIDVALIDITY namespace are
 new entries. Saving, enabling, or editing a rule leaves existing members alone.
 **Apply to selected** explicitly evaluates the current version against up to 100
-selected source-folder members, including disabled rules. Actions affect every live
-occurrence of each matching message, just like manual keyword edits. Pending
+selected source-folder members, including disabled rules. Keywords affect every live occurrence. A move files the occurrence from the rule’s source folder. Pending
 transfers or keyword limits produce blocked history entries; resolve the cause and
 apply explicitly. Storage failures roll back entry and action together. History
 pages 100 matching runs at a time and retains old names/revisions after rule deletion.
@@ -191,7 +191,7 @@ Search is submitted with Enter or the Search button; clear the field and submit
 to restore the current folder. Drafts save locally as you type.
 
 Search accepts literal words/quoted phrases, fields (`subject:`, `body:`, `from:`,
-`to:`, `cc:`), exact `account:` and `in:` mailbox names, `is:unread`, `is:read`,
+`to:`, `cc:`, `filename:`), exact `account:` and `in:` mailbox names, `is:unread`, `is:read`,
 `is:starred`, `keyword:` wire names, exact account-local `tag:` labels, and
 `after:` / `before:` calendar dates. Uppercase `NOT`, `AND`, `OR`
 and parentheses compose conditions; adjacent terms mean AND. Precedence is NOT,
@@ -267,15 +267,13 @@ a separate, resizable native composer window. The mailbox remains usable: read,
 search, or navigate other messages while writing. The focused composer has compact
 address rows, optional Cc/Bcc fields, a borderless writing surface, and Send at the
 top. **Save & close** retains the draft; sending or discarding closes its window
-only after the operation succeeds. The pinned window API provides one reusable
-composer window; opening another draft replaces its contents after earlier edits
-have been saved. **Drafts** uses the same dense message-table styling as the inbox,
+only after the operation succeeds. Each draft has its own window. Reopening an already open draft raises that window. **Drafts** uses the same dense message-table styling as the inbox,
 paging 50 metadata rows at a time, newest edits first. Click a row to reopen it;
 discard is available in the composer. Opening loads its body and private recipients.
 Failed saves leave the last saved version active and report an error.
 
 Use **Attachments…** above the reader to inspect files on demand, including inline
-images and attached messages. **Save As…** opens the native save panel and writes
+images and attached messages. **Quick Look** previews a temporary copy on macOS. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
 the transfer-decoded bytes unchanged. Suggested filenames are reduced to safe
 basenames. Choose a new destination: existing files are never overwritten.
 
@@ -411,8 +409,7 @@ INBOX changes wake the worker through IDLE. Full folder checks run every 15 minu
 by default and provide polling for servers without IDLE. Local flag, keyword,
 transfer and folder edits wake the owning worker after the local commit.
 
-Compose opens an independent window so you can keep reading other mail. One
-reusable composer is supported; opening another draft replaces its saved contents.
+Compose opens a window for each draft so you can edit several replies alongside the mailbox.
 Drafts appear as compact message-style rows. **Save & close** keeps the draft;
 successful queueing or discarding closes the composer.
 
@@ -438,6 +435,7 @@ by exact local part and case-insensitive domain. Bcc-only messages are supported
 Bcc recipients live in the local draft and delivery envelope, never delivered MIME.
 **Send message** freezes the MIME
 bytes and envelope in the durable outbox before making one submission attempt.
+Outbox uses the same top or left message-list position as Inbox. Select a recipient and subject to read the frozen message and see its delivery actions.
 Outbox shows queued, sending, sent (accepted by SMTP), failed, or unknown. An
 interrupted/ambiguous attempt becomes **unknown**, and is never automatically
 resent. Check your server's Sent folder before composing a replacement. SMTP
@@ -770,6 +768,24 @@ just reindex
 MOONMAIL_DATA_DIR=/path/to/archive just run
 ```
 
+Back up the complete local archive while Moonmail is closed. The command refuses
+an existing destination and writes a SHA-256 manifest last; an incomplete backup
+without that manifest cannot be restored. Restore into a **new** directory so an
+existing archive is never overwritten:
+
+```sh
+cargo run --locked -p moonmail-app -- backup /path/to/new-backup
+cargo run --locked -p moonmail-app -- restore /path/to/new-backup /path/to/restored-archive
+MOONMAIL_DATA_DIR=/path/to/restored-archive just run
+```
+
+The backup includes archive metadata, message and attachment blobs, account
+settings, preferences, and the rebuildable search index. It does not contain
+Keychain credentials, which must be reconnected on the restored machine. Originals
+still held by a linked msgvault database remain in that external database and must
+be backed up separately. Backups are not encrypted by Moonmail; use encrypted
+storage or a separate encryption tool to protect them.
+
 Use **Mail → Import mail file…** or **Import mail folder…** to copy a snapshot
 in the background. Choose a destination archive outside the source tree. Import
 commits one message at a time, up to 64 MiB each. After an error, fix the source
@@ -865,7 +881,7 @@ live views; original bytes remain in the archive.
   work for both Correspondence and Reply Thread; selecting a related message
   retains the original anchor. Restart at First to include newer arrivals.
   Reply threading uses account-scoped reference components. The main threaded
-  listing uses the same graph, with a flat chronological expansion and
+  listing groups visible parent/child branches on each page with
   First / Next 100 controls for complete matching history. Folder, flag and search
   scopes apply to every child page. Grouped
   queries compute ranks over matching metadata; they are not yet benchmarked on

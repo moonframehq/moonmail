@@ -75,7 +75,7 @@ impl Mail {
                 )?;
                 self.status = format!("Saved original message to {}", path.display());
             },
-            "attachment_save" => {
+            "attachment_save" | "attachment_preview" => {
                 let id = MessageId(
                     message
                         .get("message")
@@ -87,14 +87,36 @@ impl Mail {
                         && self.attachments.iter().any(|item| item.id == text("part")),
                     "This attachment view is stale; reopen the message attachments"
                 );
+                let blob = self.archive()?.message_blob(id)?;
+                let raw = FileBlobs::new(&self.root).get(&blob)?;
+                let bytes = moonmail_mime::MailparseParser.attachment(&raw, text("part"))?;
+                if action == "attachment_preview" {
+                    let item = self
+                        .attachments
+                        .iter()
+                        .find(|item| item.id == text("part"))
+                        .context("Attachment disappeared")?;
+                    let directory = tempfile::tempdir()?;
+                    let path = directory
+                        .path()
+                        .join(moonmail_mime::attachment_name(&item.name));
+                    crate::file_export::save_new(&path, &bytes)?;
+                    let mut preview = std::process::Command::new("/usr/bin/qlmanage")
+                        .arg("-p")
+                        .arg(path)
+                        .spawn()
+                        .context("Could not open Quick Look")?;
+                    std::thread::spawn(move || {
+                        let _ = preview.wait();
+                        drop(directory);
+                    });
+                    return Ok(());
+                }
                 let path = PathBuf::from(text("path"));
                 anyhow::ensure!(
                     path.is_absolute(),
                     "Choose an absolute destination with Save As"
                 );
-                let blob = self.archive()?.message_blob(id)?;
-                let raw = FileBlobs::new(&self.root).get(&blob)?;
-                let bytes = moonmail_mime::MailparseParser.attachment(&raw, text("part"))?;
                 crate::file_export::save_new(&path, &bytes)?;
                 self.status = format!("Saved attachment to {}", path.display());
             },

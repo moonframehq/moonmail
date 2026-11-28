@@ -1,6 +1,45 @@
 use super::*;
 
 impl Mail {
+    pub(super) fn outline_rows(
+        &self,
+        group: MessageId,
+        page: &[moonmail_core::MailSummary],
+        rows: &mut Vec<serde_json::Value>,
+    ) -> Result<()> {
+        let mut ids: Vec<_> = page.iter().map(|m| m.id).collect();
+        if !ids.contains(&group) {
+            ids.push(group);
+        }
+        let parents = self.archive()?.visible_reply_parents(&ids)?;
+        let mut branches = HashMap::<Option<MessageId>, Vec<_>>::new();
+        for item in page.iter().filter(|m| m.id != group) {
+            let parent = parents.get(&item.id).copied().filter(|id| *id != group);
+            branches.entry(parent).or_default().push(item);
+        }
+        let mut stack: Vec<_> = branches
+            .remove(&None)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .map(|m| (m, 1))
+            .collect();
+        while let Some((item, depth)) = stack.pop() {
+            let children = branches.remove(&Some(item.id)).unwrap_or_default();
+            let open = !self.collapsed_branches.contains(&(group, item.id));
+            let mut row = serde_json::to_value(item)?;
+            row["depth"] = json!(depth);
+            row["group"] = json!(group);
+            row["branch"] = json!(!children.is_empty());
+            row["expanded"] = json!(open);
+            rows.push(row);
+            if open {
+                stack.extend(children.into_iter().rev().map(|m| (m, depth + 1)));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn expanded_query(&self, id: MessageId) -> MailQuery {
         let mut query = self.query.clone();
         query.threaded = false;

@@ -81,18 +81,17 @@ pub fn call(root: &Path, name: &str, args: &Args<'_>) -> Result<Value> {
         }),
         "rules" => json!({ "rules": archive.keyword_rules()? }),
         "rule_preview" => {
-            let query = MailQuery {
-                mailbox: Some(args.required_integer("mailbox")?),
-                ..MailQuery::default()
-            };
-            let page = page(
-                root,
-                &mut archive,
-                args.text("query").unwrap_or_default(),
-                query,
+            let predicate = args
+                .text("query")
+                .filter(|q| !q.trim().is_empty())
+                .map(moonmail_search::parse_query)
+                .transpose()?;
+            let (matches, more) = archive.preview_entry_rule(
+                args.required_integer("mailbox")?,
+                predicate.as_ref(),
                 args.limit(20, 100)?,
             )?;
-            json!({ "matches": page.rows, "more": page.next.is_some() })
+            json!({"matches":matches,"more":more})
         },
         "saved_searches" => json!({ "saved_searches": archive.saved_searches()? }),
         "drafts" => json!({ "drafts": archive.drafts(None, args.limit(20, 50)?)?.rows }),

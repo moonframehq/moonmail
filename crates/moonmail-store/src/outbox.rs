@@ -7,6 +7,7 @@ use {
 #[derive(Clone, Debug, Serialize)]
 pub struct OutboxItem {
     pub id: i64,
+    pub created: i64,
     pub account: String,
     pub blob: String,
     pub sender: String,
@@ -26,12 +27,13 @@ pub struct OutboxPage {
     pub next: Option<i64>,
 }
 
-const SELECT: &str = "SELECT id,account,blob,sender,recipients,subject,state,detail,draft_json IS NOT NULL,sent_status,sent_message,sent_copy_state,sent_copy_detail FROM outbox";
+const SELECT: &str = "SELECT id,account,blob,sender,recipients,subject,state,detail,draft_json IS NOT NULL,sent_status,sent_message,sent_copy_state,sent_copy_detail,created FROM outbox";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(OutboxItem, String)> {
     Ok((
         OutboxItem {
             id: row.get(0)?,
+            created: row.get(13)?,
             account: row.get(1)?,
             blob: row.get(2)?,
             sender: row.get(3)?,

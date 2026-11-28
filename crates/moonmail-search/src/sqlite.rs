@@ -33,7 +33,19 @@ impl SqliteIndex {
         let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1 => {},
+            1 => {
+                transaction.execute_batch(
+                    "DROP TRIGGER documents_insert; DROP TRIGGER documents_update;
+                    DROP TRIGGER documents_delete; DROP TABLE documents_fts;
+                    ALTER TABLE search_documents RENAME TO old_documents;",
+                )?;
+                transaction.execute_batch(include_str!("schema.sql"))?;
+                transaction.execute_batch(
+                    "INSERT INTO search_documents SELECT *, '' FROM old_documents;
+                    DROP TABLE old_documents;",
+                )?;
+            },
+            2 => {},
             version => return Err(Error::SchemaVersion(version)),
         }
         transaction.commit()?;
@@ -66,6 +78,7 @@ impl SearchIndex for SqliteIndex {
                     TextField::From => Some("from_addr"),
                     TextField::To => Some("to_addr"),
                     TextField::Cc => Some("cc_addr"),
+                    TextField::Filename => Some("filenames"),
                 };
                 let expression =
                     field.map_or_else(|| phrase.clone(), |field| format!("{field} : {phrase}"));
@@ -92,10 +105,10 @@ impl SearchIndex for SqliteIndex {
         let transaction = self.connection.transaction()?;
         {
             let mut upsert = transaction.prepare_cached(
-                "INSERT INTO search_documents(id, subject, body, from_addr, to_addr, cc_addr)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO search_documents(id, subject, body, from_addr, to_addr, cc_addr, filenames)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET subject=excluded.subject, body=excluded.body,
-                 from_addr=excluded.from_addr, to_addr=excluded.to_addr, cc_addr=excluded.cc_addr",
+                 from_addr=excluded.from_addr, to_addr=excluded.to_addr, cc_addr=excluded.cc_addr, filenames=excluded.filenames",
             )?;
             let mut delete =
                 transaction.prepare_cached("DELETE FROM search_documents WHERE id=?1")?;
@@ -109,6 +122,7 @@ impl SearchIndex for SqliteIndex {
                             document.from,
                             document.to,
                             document.cc,
+                            document.filenames,
                         ])?;
                     },
                     IndexChange::Delete(id) => {

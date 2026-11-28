@@ -1,8 +1,10 @@
 mod account_setup;
 mod agent;
 mod app_icon;
+mod archive_backup;
 mod cli;
 mod columns;
+mod composer_windows;
 mod file_export;
 mod fonts;
 mod forward;
@@ -55,6 +57,17 @@ impl AssetSource for AppAssets {
 
 fn run() -> Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Restore has an explicit new destination and must not initialize or lock
+    // the currently selected archive before validating that destination.
+    if args.first().is_some_and(|arg| arg == "restore") {
+        anyhow::ensure!(
+            args.len() == 3,
+            "Usage: moonmail restore BACKUP NEW_ARCHIVE_DIRECTORY"
+        );
+        archive_backup::restore(args[1].as_ref(), args[2].as_ref())?;
+        println!("Restored archive to {}.", args[2]);
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(all(feature = "capture", target_os = "macos"))]
     if let [command, output, helper] = args.as_slice()
         && command == "reader-bench"
@@ -167,14 +180,22 @@ fn run() -> Result<ExitCode> {
         });
     let documents = reader_backend::DocumentSlot::default();
     let view_documents = documents.clone();
+    let outbox_documents = reader_backend::DocumentSlot::default();
+    let view_outbox = outbox_documents.clone();
+    let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
         .view("mail-reader", move |init, _, _| {
             native_reader::ReaderView::new(view_documents.clone(), init.props())
         })
+        .view("outbox-reader", move |init, _, _| {
+            native_reader::ReaderView::new(view_outbox.clone(), init.props())
+        })
         .native("mail", move || {
             provider::Mail::new(root.clone(), demo)
+                .with_composers(windows.clone())
                 .with_font_config(font_config.clone())
                 .with_documents(documents.clone())
+                .with_outbox_documents(outbox_documents.clone())
         })
         .run())
 }

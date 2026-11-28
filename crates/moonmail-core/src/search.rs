@@ -14,6 +14,7 @@ pub struct SearchDocument {
     pub from: String,
     pub to: String,
     pub cc: String,
+    pub filenames: String,
 }
 
 #[derive(Clone, Copy, Debug)]

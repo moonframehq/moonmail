@@ -1,5 +1,14 @@
 //! Main window layout presets selectable from the macOS View menu and Settings.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListPosition {
+    #[default]
+    Automatic,
+    Top,
+    Left,
+}
+
 /// One of Moonmail's main window layouts, stored in `preferences.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -35,6 +35,7 @@ local function mail_view(mail)
 		table.insert(parts, `{tool} pane pinned to message {mail.related.anchor.id} (use {tool} with this ID for history, or app_state for the displayed page)`)
 	end
 	if #checked > 0 then table.insert(parts, "checked messages " .. table.concat(checked, ", ")) end
+	if mail.unified_inbox then table.insert(parts, "Inbox across all accounts") end
 	for _, mailbox in mail.mailboxes or {} do
 		if mailbox.id == mail.mailbox then
 			table.insert(parts, `folder {mailbox.name} (id {mailbox.id}, {mailbox.account})`)

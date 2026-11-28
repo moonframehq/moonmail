@@ -449,11 +449,36 @@ fn views_across_accounts_show_a_mirrored_message_once() -> Result<()> {
             ("Synced twice".into(), "ada@example.test".into()),
         ]
     );
+    let merged = MailQuery {
+        unified_inbox: true,
+        ..MailQuery::default()
+    };
+    assert_eq!(subjects(merged.clone())?, subjects(MailQuery::default())?);
+    assert_eq!(archive.unified_inbox_unread()?, 2);
     let mirror = MailQuery {
         account: Some(ADA.into()),
         ..MailQuery::default()
     };
     assert_eq!(subjects(mirror)?.len(), 2);
+    let primary = archive
+        .page(&merged, 50)?
+        .rows
+        .into_iter()
+        .find(|row| row.subject == "Synced twice")
+        .context("primary message")?
+        .id;
+    let filed = archive.mailbox("ada@example.test", "Archive")?;
+    archive.queue_moves(
+        &[primary],
+        Some(inbox),
+        moonmail_store::MoveTarget::Folder(filed),
+    )?;
+    let rows = archive.page(&merged, 50)?.rows;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(archive.message_account(row.id)?, ADA);
+    }
+    assert_eq!(archive.unified_inbox_unread()?, 2);
     Ok(())
 }
 

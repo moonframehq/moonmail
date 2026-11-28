@@ -3,7 +3,7 @@
 - **Research date:** 2026-11-03
 - **MailMate:** 2.0, build 6272 (bundled release notes identify it as a beta)
 - **Moonmail baseline:** `93da79348d9b81031af23fd0cb06b8d8d358b63a`
-- **Status:** local research document; intentionally uncommitted.
+- **Status:** research and roadmap; implementation follow-ups are updated as work ships.
 
 ### Implementation follow-up — first correctness batch
 
@@ -783,6 +783,24 @@ and no OAuth, SEARCH/IDLE, or folder-management implementation. See
 Gmail credentials and live verification remain deferred. Development and this
 report remain uncommitted/unpushed.
 
+### Implementation follow-up — verified archive backup and restore (2026-11-28)
+
+The CLI can now create a private directory backup while Moonmail is closed and
+restore it into a new directory. Backup records every regular file and directory
+except the live `app.lock`, publishes a SHA-256 manifest last, and checks SQLite
+integrity before publication. Restore rejects missing, extra, symlinked, or
+modified contents, validates manifest paths and SQLite integrity, and refuses an
+existing destination. Archive symlinks and non-portable paths are rejected rather
+than followed or silently omitted.
+
+The copy includes account settings, preferences, the rebuildable search index,
+immutable message blobs, and draft attachments. Keychain credentials and originals
+still held by a linked msgvault database remain external and must be handled
+separately. Backups are cleartext, so protect them with encrypted storage.
+
+Validation passed: five backup/restore behavior tests, `just ci`,
+`just bench-check`, and `git diff --check`.
+
 ### Ghidra setup and verification
 
 Homebrew Ghidra **12.1.4** and OpenJDK **21.0.12.1** were already installed. REA
@@ -971,24 +989,24 @@ Help explicitly says mailbox rules run when messages are **added to the mailbox*
 
 | Capability | MailMate evidence | Moonmail implementation (updated through follow-ups) | Next useful increment |
 | --- | --- | --- | --- |
-| Local archive | Local message files, indexes, staged saves [D05/D11, R05] | **Present:** SHA-256 immutable MIME, transactional metadata, separate search journal [S01] | Integrity/repair, backup/restore verification, crash-boundary tests |
+| Local archive | Local message files, indexes, staged saves [D05/D11, R05] | **Present:** SHA-256 immutable MIME, transactional metadata, separate search journal [S01]; verified directory backup/restore | Integrity/repair and crash-boundary tests |
 | Accounts/auth | Multiple IMAP accounts, shared SMTP, aliases, manual settings [R05] | **Partial:** 32-account registry; provider presets/custom TLS IMAP/SMTP; Google/Microsoft desktop OAuth import, Fastmail OAuth, app passwords; explicit account-aware identities | Live interoperability, bundled OAuth clients, stable account IDs, shared SMTP configuration |
 | Sync | Per-mailbox schedules, IDLE, account actions and connection states [D06–D09, R05] | **Partial:** staged UID-range scans, UIDVALIDITY/expunge handling, INTERNALDATE, cancellation, account-wide intervals and reconnect | Per-mailbox policy, IDLE/incremental sync, live interoperability |
 | Mail/folder operations | Universal destinations, move chooser; create/delete conditions in native sync [D06, R03/R05] | **Partial:** durable flags, bulk move/copy/archive/trash, folder CRUD, role overrides, uncertainty recovery and verified UIDPLUS move fallback | Subscription policy, cross-account transfers, live interoperability |
-| Threading | Parent/child graph and cycle removal [D02–D04/D10] | **Partial:** account-scoped reference components, missing/late parents, cycle termination, conflicting-ID isolation, retained headers and paged flat expansion | Recursive parent/child presentation, migration progress, large-component performance measurements |
+| Threading | Parent/child graph and cycle removal [D02–D04/D10] | **Partial:** account-scoped reference components, missing/late parents, cycle termination, conflicting-ID isolation, retained headers and collapsible reply branches within each page | Cross-page parent context, migration progress, large-component performance measurements |
 | Correspondence | Bidirectional From ↔ To/Cc/Bcc; explicit selection union [D01, R01] | **Partial:** From ↔ To/Cc; pinned anchor, keyset history, role-based junk/trash exclusions | Define broader account/multiselect/Bcc behavior |
-| Search | Fields, Boolean expressions, parsed headers, quoted/unquoted text, filename/date scopes [R02] | **Partial:** field/Boolean/UTC-date parser, uncapped scoped paging, Cc/name projection, atomic query preparation | Arbitrary headers, attachment fields, quoted/unquoted scopes, relative dates |
+| Search | Fields, Boolean expressions, parsed headers, quoted/unquoted text, filename/date scopes [R02] | **Partial:** field/Boolean/UTC-date parser, uncapped scoped paging, Cc/name and attachment filename indexing, atomic query preparation | Arbitrary headers, attachment types, quoted/unquoted scopes, relative dates |
 | Smart mailboxes | Nested source/condition sets, cross-mailbox membership, automatic partitions [R03] | **Partial:** durable named predicates and nested source unions, cycle/complexity validation, live refresh, persisted sender/recipient/keyword partition fields and complete paged groups | Incremental membership and automatic sidebar submailbox hierarchy |
-| Tags/rules/muting | IMAP keyword mapping, mailbox-entry rules, inherited mute behavior [R03] | **Partial:** occurrence-scoped keywords, account-local labels, durable bulk edits/recovery, live keyword/tag search, atomic physical-folder metadata/keyword rules | Indexed conditions, smart-mailbox entry transitions, other actions and bounded cascades; inherited muting |
-| Composer | Plain-text-first, Markdown HTML alternative, original HTML reply preservation [R04] | **Partial:** independent paged drafts, To/Cc/Bcc, Reply-To/Reply-All, quoting, forwarding, attachments | Rich HTML/Markdown reply preservation, broader compose editing |
+| Tags/rules/muting | IMAP keyword mapping, mailbox-entry rules, inherited mute behavior [R03] | **Partial:** occurrence-scoped keywords, account-local labels, durable bulk edits/recovery, live keyword/tag search, subject and metadata rule previews, keyword actions and acyclic same-account filing rules | Body conditions, smart-mailbox entry transitions, additional actions and inherited muting |
+| Composer | Plain-text-first, Markdown HTML alternative, original HTML reply preservation [R04] | **Partial:** independent native draft windows, paged drafts, To/Cc/Bcc, Reply-To/Reply-All, quoting, forwarding, attachments | Rich HTML/Markdown reply preservation, broader compose editing |
 | Identity/signature | Context/history/pattern matching and signature preferences [D14, R04] | **Partial:** explicit account-bound identities/signatures and alias-aware replies; drafts freeze identity | History/pattern suggestions and multiple-account UI |
 | Delivery | Scheduled send documented; native duplicate-send guard [D12, R04] | **Partial:** frozen MIME/envelope, durable claims, safe retry/edit/cancel, independent Sent observation | Recipient-level outcomes, Sent append, Send Later |
-| Attachments | MIME-part views, Quick Look, attach/save, CID handling [D15, R06] | **Partial:** bounded part inventory/extraction, native save/add, immutable attachments and forwarding | Quick Look/open workflow, richer part presentation |
+| Attachments | MIME-part views, Quick Look, attach/save, CID handling [D15, R06] | **Partial:** bounded part inventory/extraction, macOS Quick Look, native save/add, immutable attachments and forwarding | Richer part presentation |
 | HTML reader | WKWebView, blocked-resource model, cached/embedded resources [D15/D16, R06] | **Partial:** sanitized HTML, explicit HTTP(S) links, bounded validated CID rasters | Broader resource policy/feedback and MIME alternatives |
 | Crypto | S/MIME via Apple; OpenPGP through external gpg [R06] | **Missing** | Verification/status first if needed; signing/decryption after MIME model |
 | Navigation | Thread/message/unread commands, mailbox/move chooser, multistroke bindings [R07] | **Partial:** sorting, folder tree, bulk selection, choosers, bidirectional pages, unread/thread seek and atomic thread read/unread | Configurable multistroke bindings and automatic list scroll-to-selection |
-| Appearance/layout | Declarative layouts/columns, fonts/CSS and overrides [R01/R07] | **Present foundation:** resizable panes, settings/fonts, durable main-list column order/visibility/widths [S07] | Per-mailbox profiles, arbitrary columns, persisted sort choices |
-| Automation/export | Bundles/filters, selected AppleScript commands, emate, folder/mbox export [R08/R09] | **Partial:** CLI tools, exact single-message and bounded selection .eml exports with completion manifests | Whole-mailbox/mbox export, backup/restore, stable command/extension API |
+| Appearance/layout | Declarative layouts/columns, fonts/CSS and overrides [R01/R07] | **Present foundation:** resizable panes, persistent top or left message list, settings/fonts, durable main-list column order/visibility/widths [S07] | Per-mailbox profiles, arbitrary columns, persisted sort choices |
+| Automation/export | Bundles/filters, selected AppleScript commands, emate, folder/mbox export [R08/R09] | **Partial:** CLI tools, exact single-message and bounded selection .eml exports, verified archive backup/restore | Whole-mailbox/mbox export, stable command/extension API |
 | Scale | No comparative runtime measurements in this study | **Unproven at large-account scale:** bounded UID ranges and disk staging; metadata grouping/final reconciliation can still be large | Synthetic 100k/1M query and concurrent-work benchmarks; later disposable live accounts |
 
 ### Search and smart-mailbox semantics worth retaining

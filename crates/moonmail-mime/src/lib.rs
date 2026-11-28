@@ -6,7 +6,7 @@ mod normalize;
 mod stalwart;
 
 pub use {
-    attachments::{AttachmentError, attachment_name},
+    attachments::{AttachmentError, attachment_filenames, attachment_name},
     mailparse_adapter::{MailparseError, MailparseParser},
     stalwart::{StalwartError, StalwartParser},
 };

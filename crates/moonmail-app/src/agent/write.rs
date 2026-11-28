@@ -71,7 +71,8 @@ pub fn call(root: &Path, source: &str, name: &str, args: &Args<'_>) -> Result<(V
                 name: args.required("name")?.trim().into(),
                 source: source.into(),
                 predicate,
-                keyword: args.required("keyword")?.into(),
+                destination: args.integer("destination")?,
+                keyword: args.text("keyword").unwrap_or_default().into(),
                 value: args.boolean("value")?.unwrap_or(true),
                 enabled: args.boolean("enabled")?.unwrap_or(true),
             };

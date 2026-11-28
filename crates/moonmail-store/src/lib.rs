@@ -33,6 +33,7 @@ mod sent;
 mod sent_copy;
 mod sync_inventory;
 mod thread_graph;
+mod thread_outline;
 
 pub use {
     activity::{Activity, Call},

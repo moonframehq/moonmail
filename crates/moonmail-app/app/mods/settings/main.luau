@@ -55,10 +55,10 @@ local function switch(on, msg)
 	return ui.row { class = "mm-switch", selected = on, width = 38, height = 22, shrink = false, align = "center", justify = if on then "end" else "start", msg = msg,
 		ui.row { class = "mm-switch-knob", width = 18, height = 18, shrink = false } }
 end
-local function segmented(options, current, to, width)
+local function segmented(options, current, to, width, field)
 	local segments = {}
 	for _, option in options do
-		table.insert(segments, ui.row { class = "mm-segment", selected = current == option[1], width = width or 62, height = 24, align = "center", justify = "center", msg = if to then option[1] else { layout = option[1] }, to = to, ui.text { option[2] } })
+		table.insert(segments, ui.row { class = "mm-segment", selected = current == option[1], width = width or 62, height = 24, align = "center", justify = "center", msg = if to then option[1] else { [field or "layout"] = option[1] }, to = to, ui.text { option[2] } })
 	end
 	return ui.row { class = "mm-segments", gap = "none", shrink = false, table.unpack(segments) }
 end
@@ -176,6 +176,7 @@ return mod {
 			elseif msg.provider then choose_provider(state, msg.provider); state.manual_provider = true; state.provider_list = false; state.lookup_note = nil; state.lookup_pending = false
 			elseif msg.field then state.values[msg.field] = msg.value; return save(state)
 			elseif msg.app_icon then state.values.app_icon = msg.app_icon; return save(state)
+			elseif msg.list_position then return state, { { to = "provider:mail", msg = { action = "list_position", value = msg.list_position } } }
 			elseif msg.layout then state.values.layout = msg.layout; return save(state)
 			elseif msg.sync_minutes then state.values.sync_minutes = msg.sync_minutes; return save(state)
 			elseif msg.toggle then state.values[msg.toggle] = not state.values[msg.toggle]; return save(state)
@@ -221,6 +222,8 @@ return mod {
 					row("Color scheme", nil, segmented({ { "system", "Auto" }, { "light", "Light" }, { "dark", "Dark" } }, mode, "app:appearance")),
 					hairline(),
 					row("Window layout", "Also switchable from the View menu (⌘1, ⌘2, ⌘3).", segmented({ { "mailmate", "MailMate" }, { "mail", "Mail.app" }, { "moonmail", "Moonmail" } }, v.layout, nil, 76)),
+					hairline(),
+					row("Message list position", nil, segmented({ { "automatic", "Preset" }, { "top", "Top" }, { "left", "Left" } }, ((app.mail or {}).preferences or {}).list_position or "automatic", nil, 62, "list_position")),
 					hairline(),
 					row("Folder row height", nil, ui.row { align = "center", gap = "small",
 						ui.button { label = "−", small = true, tooltip = "Decrease folder row height", disabled = height <= 20, msg = { action = "folder_spacing", step = -2 }, to = "provider:mail" },

@@ -3,9 +3,9 @@ local function build(props)
 	local folders = {}
 	for _, folder in mail.mailboxes or {} do folders[folder.id] = folder end
 	local items = {
-		ui.text { "Folder-entry keyword rules", class = "title" },
+		ui.text { "Folder-entry rules", class = "title" },
 		ui.text { "Run once when a message enters a physical folder. Saving or enabling a rule leaves existing messages alone. Rules run in creation order; later rules see earlier changes.", tone = "muted" },
-		ui.text { "Conditions support account:, in:, is:, keyword:, tag:, sender-address:, recipient-address:, after:, before: and Boolean operators. Text/body conditions and smart-mailbox triggers are not available yet.", tone = "muted" },
+		ui.text { "Conditions support subject:, account:, in:, is:, keyword:, tag:, sender-address:, recipient-address:, after:, before: and Boolean operators. Use subject:invoice to match invoices.", tone = "muted" },
 		ui.row { ui.button { label = "Back to mail", small = true, msg = "mail" }, ui.button { label = "Tags & recovery", small = true, msg = "tags" }, ui.button { label = "New rule", small = true, msg = { rule_edit = { id = 0, revision = 0, name = "", source = "", keyword = "", value = true, enabled = false, mailbox = mail.mailbox } } } },
 	}
 	local edit = state.rule_edit
@@ -16,25 +16,40 @@ local function build(props)
 			if folder.selectable then table.insert(choices, ui.button { label = folder.account .. " · " .. folder.name, small = true, variant = if edit.mailbox == folder.id then "primary" else "ghost", msg = { rule_folder = folder.id } }) end
 		end
 		table.insert(items, ui.column { height = 96, scroll = true, gap = "small", table.unpack(choices) })
-		for _, field in { { "name", "Rule name" }, { "source", "Metadata condition (empty matches every entry)" }, { "keyword", "Wire keyword to add or remove" } } do
-			table.insert(items, ui.input { id = "rule-" .. tostring(edit.id) .. "-" .. field[1], value = edit[field[1]] or "", placeholder = field[2], change = { rule_field = field[1] } })
+		for _, field in { { "name", "Rule name" }, { "source", "Condition (empty matches every entry)" }, { "keyword", "Wire keyword to add or remove" } } do
+			if field[1] ~= "keyword" or not edit.destination then table.insert(items, ui.input { id = "rule-" .. tostring(edit.id) .. "-" .. field[1], value = edit[field[1]] or "", placeholder = field[2], change = { rule_field = field[1] } }) end
 		end
 		table.insert(items, ui.row {
-			ui.button { label = if edit.value then "Action: Add keyword" else "Action: Remove keyword", small = true, msg = { rule_toggle = "value" } },
 			ui.button { label = if edit.enabled then "Automatic: Enabled" else "Automatic: Disabled", small = true, msg = { rule_toggle = "enabled" } },
+			if not edit.destination then ui.button { label = if edit.value then "Action: Add keyword" else "Action: Remove keyword", small = true, msg = { rule_toggle = "value" } } else nil,
 		})
 		local folder = folders[edit.mailbox]
-		if folder then table.insert(items, ui.button { label = "Save rule", small = true, msg = { action = "rule_save", id = edit.id, revision = edit.revision, mailbox = folder.id, account = folder.account, folder = folder.name, epoch = folder.epoch, name = edit.name, source = edit.source, keyword = edit.keyword, value = edit.value, enabled = edit.enabled } }) end
+		if folder then
+			local targets = { ui.button { label = "Edit keywords", small = true, variant = if not edit.destination then "primary" else "ghost", msg = { rule_destination = 0 } } }
+			for _, target in mail.mailboxes or {} do
+				if target.selectable and target.account == folder.account and target.id ~= folder.id then
+					table.insert(targets, ui.button { label = "Move to " .. target.name, small = true, variant = if edit.destination == target.id then "primary" else "ghost", msg = { rule_destination = target.id } })
+				end
+			end
+			table.insert(items, ui.column { height = 90, scroll = true, table.unpack(targets) })
+			table.insert(items, ui.button { label = "Preview matches", small = true, msg = { action = "rule_preview", mailbox = folder.id, source = edit.source } })
+			local preview = mail.rule_preview
+			if preview and preview.mailbox == folder.id and preview.source == edit.source then
+				table.insert(items, ui.text { tostring(#preview.subjects) .. (if preview.more then "+ matches" else " matches"), weight = "semibold" })
+				for _, subject in preview.subjects do table.insert(items, ui.text { subject, truncate = true }) end
+			end
+			table.insert(items, ui.button { label = "Save rule", small = true, msg = { action = "rule_save", id = edit.id, revision = edit.revision, mailbox = folder.id, account = folder.account, folder = folder.name, epoch = folder.epoch, name = edit.name, source = edit.source, destination = edit.destination, keyword = edit.keyword, value = edit.value, enabled = edit.enabled } })
+		end
 	end
 	for _, rule in mail.keyword_rules or {} do
 		local folder = folders[rule.mailbox]
 		table.insert(items, ui.column { gap = "small", padding = "small", shrink = false,
 			ui.text { rule.name .. " · " .. (if rule.enabled then "enabled" else "disabled"), weight = "semibold" },
-			ui.text { (if folder then folder.account .. " · " .. folder.name else "Unavailable source folder") .. " · " .. (if rule.value then "add " else "remove ") .. rule.keyword, tone = "muted" },
+			ui.text { (if folder then folder.account .. " · " .. folder.name else "Unavailable source folder") .. " · " .. (if rule.destination then "move to " .. (if folders[rule.destination] then folders[rule.destination].name else "unavailable folder") else (if rule.value then "add " else "remove ") .. rule.keyword), tone = "muted" },
 			ui.text { if rule.source ~= "" then rule.source else "All new folder entries", tone = "muted" },
 			ui.row {
 				ui.button { label = "Edit", small = true, msg = { rule_edit = rule } },
-				ui.button { label = "Apply to selected", small = true, disabled = #(mail.move_selection or {}) == 0 or not folder, msg = { action = "rule_apply", id = rule.id, revision = rule.revision, messages = mail.move_selection, scope = mail.mailbox } },
+				ui.button { label = "Apply to selected", small = true, disabled = #(mail.move_selection or {}) == 0 or not folder, msg = { action = "rule_apply", id = rule.id, revision = rule.revision, messages = mail.move_selection, scope = mail.action_scope } },
 				ui.button { label = "Delete rule", small = true, msg = { action = "rule_delete", id = rule.id, revision = rule.revision } },
 			},
 		})
@@ -44,7 +59,7 @@ local function build(props)
 	for _, run in mail.rule_runs or {} do
 		table.insert(items, ui.column { gap = "small", shrink = false,
 			ui.text { run.name .. " · revision " .. tostring(run.revision) .. " · message " .. tostring(run.message) .. " · " .. run.mode .. " · " .. run.state },
-			ui.text { (if run.value then "Add " else "Remove ") .. run.keyword .. " · " .. run.detail, tone = "muted" },
+			ui.text { (if run.keyword == "" then "" else (if run.value then "Add " else "Remove ") .. run.keyword .. " · ") .. run.detail, tone = "muted" },
 		})
 	end
 	table.insert(items, ui.row { ui.button { label = "First page", small = true, disabled = not mail.rule_before, msg = { action = "rule_first" } }, ui.button { label = "Next page", small = true, disabled = not mail.rule_next, msg = { action = "rule_next", id = mail.rule_next } } })

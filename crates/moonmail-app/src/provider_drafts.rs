@@ -9,7 +9,11 @@ impl Mail {
             | "outbox_edit" => Some("open"),
             "draft_close" | "queue" | "queue_only" => Some("close"),
             "draft_discard"
-                if self.draft.as_ref().is_some_and(|draft| {
+                if message.get("id").and_then(Data::as_str).is_some_and(|id| {
+                    self.composers
+                        .as_ref()
+                        .is_some_and(|windows| windows.contains(id))
+                }) || self.draft.as_ref().is_some_and(|draft| {
                     message.get("id").and_then(Data::as_str) == Some(draft.id.as_str())
                 }) =>
             {
@@ -17,6 +21,74 @@ impl Mail {
             },
             _ => None,
         }
+    }
+
+    pub(super) fn composer_event(
+        &mut self,
+        host: &Handle,
+        event: &str,
+        id: Option<&str>,
+    ) -> Result<()> {
+        let Some(windows) = self.composers.as_mut() else {
+            host.send("mail-composer", event.into());
+            return Ok(());
+        };
+        match event {
+            "open" => {
+                let id = self.draft.as_ref().context("No draft to open")?.id.clone();
+                if let Some(name) = windows.open(&id)? {
+                    self.send_composer(host, &id, &name, true)?;
+                }
+            },
+            "close" => {
+                if let Some(id) = id {
+                    windows.close(id, host);
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    fn send_composer(&self, host: &Handle, id: &str, name: &str, open: bool) -> Result<()> {
+        let Some(draft) = self.archive()?.draft(id)? else {
+            return Ok(());
+        };
+        let choices = self.sender_choices(&self.sending_accounts()?, Some(&draft))?;
+        let data = outside::data_from_json(
+            json!({"window_name":name,"bound_draft":draft,"choices":choices,"raise":open,"can_send":!self.demo && self.job.is_none()}),
+        );
+        host.send(name, data);
+        Ok(())
+    }
+
+    pub(super) fn refresh_composers(&mut self, host: &Handle, outside: bool) -> Result<()> {
+        let Some(windows) = self.composers.as_mut() else {
+            return Ok(());
+        };
+        let ready = windows.ready();
+        for (id, name, status) in ready {
+            if let Err(error) = status {
+                if let Some(windows) = self.composers.as_mut() {
+                    windows.close(&id, host);
+                }
+                bail!("{error}");
+            }
+            self.send_composer(host, &id, &name, true)?;
+        }
+        if outside {
+            let ids = self.composers.as_ref().map(|w| w.ids()).unwrap_or_default();
+            for id in ids {
+                if self.archive()?.draft(&id)?.is_none() {
+                    if let Some(windows) = self.composers.as_mut() {
+                        windows.close(&id, host);
+                    }
+                } else if let Some(name) = self.composers.as_ref().and_then(|w| w.name(&id)) {
+                    self.send_composer(host, &id, name, false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn handle_draft(&mut self, action: &str, message: &Data) -> Result<()> {

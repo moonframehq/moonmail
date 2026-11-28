@@ -73,10 +73,10 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "scrambled", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "outbox", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
-    binary = repo / "target/debug/moonmail"
+    binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     # The app's history writer can still be finishing as the folder goes.
@@ -88,6 +88,10 @@ def main():
                    XDG_STATE_HOME=str(root / "state"))
         env.pop("MOONFRAME_CAPTURE", None)
         subprocess.run([binary, "seed-demo"], env=env, check=True, timeout=30)
+        if args.view == "inbox":
+            (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native"}))
+        if args.view in ("list-top", "list-left"):
+            (root / "preferences.json").write_text(json.dumps({"layout": "mailmate", "list_position": args.view[5:], "reader_renderer": "native"}))
         if args.view == "thread-warning":
             references = " ".join(f"<ancestor-{n}@example.org>" for n in range(300))
             fixture = sources / "thread-warning.eml"
@@ -158,11 +162,18 @@ def main():
                 db.execute("UPDATE occurrences SET epoch=7,uid=1 WHERE message_id=? AND mailbox_id=?", (message, mailbox))
                 db.execute("INSERT INTO keyword_operations(mailbox_id,epoch,uid,keyword,value,state,detail) VALUES (?,7,1,'$label1',1,'blocked','Server does not permit this permanent keyword')", (mailbox,))
                 db.execute("INSERT INTO occurrence_keywords VALUES (?,?,'$label1')", (mailbox, message))
-        if args.view == "outbox":
+        if args.view in ("outbox", "outbox-top"):
+            (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native", "list_position": "top" if args.view == "outbox-top" else "left"}))
             with sqlite3.connect(root / "archive.sqlite3") as db:
                 for number, (state, detail) in enumerate((("cancelled", "Returned to drafts"), ("sent", "Accepted by SMTP server"), ("unknown", "Connection lost after submission began. Check Sent before composing a replacement."), ("failed", "Connection failed before submission; an explicit retry is available."), ("queued", "Waiting for an explicit Send"))):
-                    draft = {"id": f"outbox-capture-{number}", "account": "you@example.com", "recipients": "Clara <clara@example.org>", "subject": f"Synthetic {state} message", "body": "Synthetic saved body", "attachments": []}
-                    db.execute("INSERT INTO outbox(draft_id,account,blob,sender,recipients,subject,state,detail,created,draft_json) VALUES (?,?,?,?,?,?,?,?,?,?)", (draft["id"], draft["account"], "synthetic-unused", draft["account"], json.dumps(["clara@example.org"]), draft["subject"], state, detail, number, json.dumps(draft)))
+                    subjects = ["Revised timeline", "Lunch on Friday", "Travel receipts", "Workshop materials", "Thursday design review"]
+                    draft = {"id": f"outbox-capture-{number}", "account": "you@example.com", "recipients": "Clara <clara@example.org>", "subject": subjects[number], "body": "Hi Clara,\n\nThursday works for me. I’ll bring the revised drawings to our design review.\n\nSee you then,\nAlex", "attachments": []}
+                    raw = (f"From: Alex <you@example.com>\r\nTo: {draft['recipients']}\r\nSubject: {draft['subject']}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + draft["body"]).encode()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    blob = root / "messages" / digest[:2] / f"{digest}.eml"
+                    blob.parent.mkdir(exist_ok=True, parents=True)
+                    blob.write_bytes(raw)
+                    db.execute("INSERT INTO outbox(draft_id,account,blob,sender,recipients,subject,state,detail,created,draft_json) VALUES (?,?,?,?,?,?,?,?,?,?)", (draft["id"], draft["account"], digest, draft["account"], json.dumps(["clara@example.org"]), draft["subject"], state, detail, 1793700000 + number * 900, json.dumps(draft)))
                 message, mailbox, rfc_id = db.execute("SELECT m.id,b.id,m.rfc_id FROM messages m JOIN occurrences o ON o.message_id=m.id JOIN mailboxes b ON b.id=o.mailbox_id WHERE b.account='you@example.com' AND b.name='Sent' LIMIT 1").fetchone()
                 db.execute("UPDATE occurrences SET uid=1,epoch=7 WHERE message_id=? AND mailbox_id=?", (message, mailbox))
                 db.execute("UPDATE outbox SET rfc_id=? WHERE state='sent'", (rfc_id,))
@@ -178,7 +189,21 @@ def main():
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
         settings_views = ("settings", "fonts", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup")
-        pane = "settings" if args.view in settings_views else "mail" if args.view in ("feedback", "assistant", "scrambled", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        if args.view == "inbox":
+            subprocess.run([binary, "capture-snapshot", "inbox"], env=env, check=True, stdout=subprocess.DEVNULL)
+        if args.view in ("inbox", "outbox", "outbox-top"):
+            pane = "mail" if args.view == "inbox" else "outbox"
+            open_action = "inbox" if args.view == "inbox" else "outbox_open"
+            ready = "msg.value.rows" if args.view == "inbox" else "msg.value.outbox"
+            # Drive the same open action as the sidebar so the native reader
+            # gets its document in the process that renders the capture.
+            source = source.replace("return mod {", 'return mod { subscribe = { "provider/mail" },', 1)
+            source = source.replace("update = function(state, msg)", """update = function(state, msg)
+                if type(msg) == "table" and msg.topic == "provider/mail" and not state.opened_mailbox and #(READY or {}) > 0 then
+                    state.opened_mailbox = true
+                    return state, { { to = "provider:mail", msg = { action = "OPEN_ACTION" } } }
+                end""".replace("READY", ready).replace("OPEN_ACTION", open_action), 1)
         if args.view in settings_views:
             source = source.replace("width = 1500, height = 940", "width = 980, height = 740")
             source = source.replace("local mail = app.mail or {}", 'local mail = app.mail or {}\n\t\tif state.pane == "settings" then return ui.mount "settings" end', 1)
@@ -211,7 +236,7 @@ def main():
             mod.mkdir(parents=True)
             (mod / "main.luau").write_text(settings)
             shutil.copytree(repo / "crates/moonmail-app/app/mods/settings/icons", mod / "icons")
-        if args.view not in settings_views and args.view != "feedback":
+        if args.view not in settings_views and args.view not in ("feedback", "inbox", "outbox", "outbox-top"):
             snapshot = json.loads(subprocess.check_output([binary, "capture-snapshot", args.view], env=env, text=True, timeout=30))
             if args.view == "assistant":
                 snapshot.setdefault("agent", {})["approvals"] = [{

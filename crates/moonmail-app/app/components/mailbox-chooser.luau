@@ -27,7 +27,7 @@ local function build(props)
 	local folders, total = matches(mail, state.chooser_query or "", moving)
 	local index = math.clamp(state.chooser_index or 1, 1, math.max(#folders, 1))
 	local function choice(folder)
-		return if folder then { action = if copying then "choose_copy" elseif moving then "choose_move" else "folder", id = folder.id, messages = mail.move_selection, scope = mail.mailbox } else "chooser-empty"
+		return if folder then { action = if copying then "choose_copy" elseif moving then "choose_move" else "folder", id = folder.id, messages = mail.move_selection, scope = mail.action_scope } else "chooser-empty"
 	end
 	local items = {
 		ui.text { if copying then "Copy to mailbox" elseif moving then "Move to mailbox" else "Go to mailbox", class = "title" },

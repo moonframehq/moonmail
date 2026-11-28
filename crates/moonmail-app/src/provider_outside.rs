@@ -27,9 +27,11 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     "filter",
     "first",
     "folder",
+    "inbox",
     "keyword_first",
     "keyword_next",
     "layout",
+    "list_position",
     "move",
     "next",
     "outbox_first",
@@ -58,6 +60,7 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     "select",
     "sort",
     "thread_first",
+    "thread_branch",
     "thread_next",
     "threaded",
     "toggle_selection",
@@ -129,6 +132,7 @@ pub(super) struct Outside {
     pub(super) recent: Vec<moonmail_store::Activity>,
     /// What the composer window should do on the next tick: `open` or `close`.
     pub(super) composer: Option<&'static str>,
+    pub(super) composer_id: Option<String>,
     /// Each pending send's one-time key, kept only in this window's memory
     /// and given only to its card: an agent can compute a draft's digest,
     /// but not this, so it cannot answer its own request.
@@ -264,11 +268,13 @@ impl Mail {
                 );
                 let message = data_from_json(message);
                 let composer = self.composer_window_event(&message);
+                let composer_id = message.get("id").and_then(Data::as_str).map(str::to_owned);
                 self.error.clear();
                 self.handle(message)?;
                 anyhow::ensure!(self.error.is_empty(), "{}", self.error);
                 if composer.is_some() {
                     self.outside.composer = composer;
+                    self.outside.composer_id = composer_id;
                 }
                 self.refresh()?;
                 return Ok(Some(self.window_state()?));
@@ -309,6 +315,7 @@ impl Mail {
         };
         Ok(json!({
             "folder": folder,
+            "unified_inbox": self.query.unified_inbox,
             "account": self.query.account,
             "filter": match self.query.filter { ViewFilter::All => "all", ViewFilter::Unread => "unread", ViewFilter::Starred => "starred" },
             "search": self.search,
@@ -323,6 +330,7 @@ impl Mail {
             "checked": self.checked.iter().collect::<Vec<_>>(),
             "draft": self.draft,
             "layout": self.preferences.layout,
+            "list_position": self.preferences.list_position,
             "busy": self.job.is_some(),
             "status": self.status,
             "error": self.error,

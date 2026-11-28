@@ -94,6 +94,7 @@ pub struct Mail {
     people: Vec<moonmail_store::Correspondent>,
     prepared_search: Option<String>,
     page: MailPage,
+    collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
     checked: HashSet<MessageId>,
     selected: Option<MailDetail>,
@@ -104,12 +105,16 @@ pub struct Mail {
     related_sort: SortField,
     related_ascending: bool,
     relationship: Relationship,
+    composers: Option<crate::composer_windows::Windows>,
     draft: Option<Draft>,
     draft_before: Option<DraftCursor>,
     outbox_before: Option<i64>,
+    outbox_history: Vec<Option<i64>>,
+    outbox_reader: outbox::OutboxReader,
     keyword_account: Option<String>,
     keyword_after: i64,
     rule_before: Option<i64>,
+    rule_preview: Option<serde_json::Value>,
     identity_new_id: String,
     identity_account: Option<String>,
     job: Option<Receiver<Event>>,
@@ -161,6 +166,7 @@ impl Mail {
                 last: None,
             },
             expanded: HashMap::new(),
+            collapsed_branches: Default::default(),
             checked: HashSet::new(),
             selected: None,
             attachments: Vec::new(),
@@ -170,12 +176,16 @@ impl Mail {
             related_sort: SortField::Date,
             related_ascending: false,
             relationship: Relationship::Correspondence,
+            composers: None,
             draft: None,
             draft_before: None,
             outbox_before: None,
+            outbox_history: Vec::new(),
+            outbox_reader: Default::default(),
             keyword_account: None,
             keyword_after: 0,
             rule_before: None,
+            rule_preview: None,
             identity_new_id: uuid::Uuid::new_v4().to_string(),
             identity_account: None,
             job: None,
@@ -203,6 +213,11 @@ impl Mail {
             outside: outside::Outside::default(),
         }
     }
+    pub fn with_composers(mut self, windows: crate::composer_windows::Windows) -> Self {
+        self.composers = Some(windows);
+        self
+    }
+
     pub fn with_font_config(mut self, path: PathBuf) -> Self {
         self.font_config = path;
         self
@@ -266,7 +281,7 @@ impl Mail {
         };
         // A failed journal acknowledgment can still follow a successful index
         // commit, so discard the cached match set on errors as well.
-        let result = crate::local::index_batch(archive, index);
+        let result = crate::local::index_batch(&self.root, archive, index);
         if !matches!(result, Ok(false)) {
             self.prepared_search = None;
         }
@@ -303,6 +318,18 @@ impl Mail {
         self.refresh()
     }
 
+    fn clear_reader(&mut self) {
+        self.selected = None;
+        self.image_state.reset();
+        self.attachments.clear();
+        self.attachment_message = None;
+        self.reader_links = Default::default();
+        self.reader_images.clear();
+        self.documents.replace(Default::default());
+        self.html_url.clear();
+        self.plain_url.clear();
+    }
+
     fn snapshot(&self) -> Result<serde_json::Value> {
         let archive = self.archive()?;
         let outbox = archive.outbox_page(self.outbox_before, 50)?;
@@ -319,6 +346,7 @@ impl Mail {
             .collect();
         expanded.sort_unstable();
         expanded.hash(&mut list_hash);
+        self.collapsed_branches.hash(&mut list_hash);
         let mut snapshot = json!({
             "rows":self.listing()?,"more":self.page.next.is_some(),"previous":self.query.before.is_some(),"mailboxes":mailboxes,
             "folder_tree":crate::navigation::folders(&mailboxes),
@@ -342,6 +370,9 @@ impl Mail {
             "font_families":self.font_families,"font_preview_url":self.font_preview_url,
             "discovery":self.discovery,"discovering":self.discovery_job.is_some(),"discovery_error":self.discovery_error,
         });
+        snapshot["action_scope"] = json!(self.action_scope());
+        snapshot["unified_inbox"] = json!(self.query.unified_inbox);
+        snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
         snapshot["scrambled"] = json!(self.scrambled);
         snapshot["account"] = json!(self.query.account);
         snapshot["msgvault_accounts"] =
@@ -350,6 +381,13 @@ impl Mail {
             .into_iter()
             .map(|account| json!({"account":account.account,"importing":account.backfill != 0}))
             .collect::<Vec<_>>());
+        snapshot["outbox_reader"] = json!(self.outbox_reader);
+        snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
+        if let Some(rows) = snapshot["outbox"].as_array_mut() {
+            for row in rows {
+                row["date_label"] = json!(reader::date_label(row["created"].as_i64()));
+            }
+        }
         snapshot["outbox_more"] = json!(outbox.next.is_some());
         self.outside_snapshot(&mut snapshot)?;
         self.sender_snapshot(&mut snapshot)?;
@@ -454,15 +492,7 @@ impl Mail {
                 if children.next.is_some() || query.before.is_some() {
                     rows.push(json!({"id":summary.id,"thread_pager":true,"thread_more":children.next.is_some(),"thread_cursor":query.before.as_ref().map_or(0, |cursor|cursor.id.0),"depth":1}));
                 }
-                for child in children
-                    .rows
-                    .into_iter()
-                    .filter(|child| child.id != summary.id)
-                {
-                    let mut row = serde_json::to_value(child)?;
-                    row["depth"] = json!(1);
-                    rows.push(row);
-                }
+                self.outline_rows(summary.id, &children.rows, &mut rows)?;
             }
         }
         for row in &mut rows {
@@ -536,6 +566,7 @@ impl Mail {
             self.draft = None;
         }
         self.outbox_before = None;
+        self.outbox_history.clear();
         if send {
             self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
         } else {
@@ -555,6 +586,28 @@ impl Mail {
         let action = text("action");
         if matches!(
             action.as_str(),
+            "draft"
+                | "draft_close"
+                | "draft_detach"
+                | "draft_attach"
+                | "draft_identity"
+                | "draft_account"
+                | "draft_signature"
+                | "queue"
+                | "queue_only"
+        ) {
+            let id = text("id");
+            if self.draft.as_ref().is_none_or(|draft| draft.id != id)
+                && self
+                    .composers
+                    .as_ref()
+                    .is_some_and(|windows| windows.contains(&id))
+            {
+                self.draft = self.archive()?.draft(&id)?;
+            }
+        }
+        if matches!(
+            action.as_str(),
             "folder" | "filter" | "next" | "previous" | "first" | "sort" | "threaded" | "expand"
         ) {
             self.checked.clear();
@@ -566,9 +619,8 @@ impl Mail {
             "partition_open" | "partition_field" | "partition_first" | "partition_next"
             | "partition_choose" => self.handle_partition(&action, &message)?,
             "agent_request" => self.handle_agent_request(&message)?,
-            "rule_save" | "rule_delete" | "rule_apply" | "rule_first" | "rule_next" => {
-                self.handle_rule(&action, &message)?
-            },
+            "rule_preview" | "rule_save" | "rule_delete" | "rule_apply" | "rule_first"
+            | "rule_next" => self.handle_rule(&action, &message)?,
             "gmail_label_set" | "keyword_set" | "keyword_label" | "keyword_account"
             | "keyword_next" | "keyword_first" | "keyword_retry" | "keyword_discard" => {
                 self.handle_keyword(&action, &message)?
@@ -690,7 +742,10 @@ impl Mail {
                 };
                 let source = self.query.mailbox;
                 let copying = action == "choose_copy" || action == "copy_messages";
-                let count = if copying {
+                let count = if self.query.unified_inbox {
+                    self.archive_mut()?
+                        .queue_inbox_transfers(&ids, target, copying)?
+                } else if copying {
                     self.archive_mut()?.queue_copies(&ids, source, target)?
                 } else {
                     self.archive_mut()?.queue_moves(&ids, source, target)?
@@ -803,12 +858,13 @@ impl Mail {
                     })?;
                 self.discovery_job = Some(receiver);
             },
-            "folder" => {
-                if let Some(id) = message
-                    .get("id")
-                    .and_then(Data::as_i64)
-                    .filter(|id| *id > 0)
-                {
+            "folder" | "account" | "inbox" => {
+                let mailbox = (action == "folder")
+                    .then(|| message.get("id").and_then(Data::as_i64))
+                    .flatten()
+                    .filter(|id| *id > 0);
+                let account = (action == "account").then(|| text("account"));
+                if let Some(id) = mailbox {
                     anyhow::ensure!(
                         self.archive()?
                             .mailboxes()?
@@ -817,39 +873,35 @@ impl Mail {
                         "This folder is no longer available"
                     );
                 }
-                self.active_saved_search = None;
-                self.saved_predicate = None;
-                self.query.before = None;
+                if let Some(account) = &account {
+                    anyhow::ensure!(
+                        self.archive()?
+                            .mailboxes()?
+                            .iter()
+                            .any(|folder| &folder.account == account),
+                        "This account is no longer available"
+                    );
+                }
+                self.query.unified_inbox = action == "inbox";
+                self.query.mailbox = mailbox;
+                self.query.account = account;
                 self.query.filter = ViewFilter::All;
-                self.expanded.clear();
-                self.search.clear();
-                self.query.mailbox = message
-                    .get("id")
-                    .and_then(Data::as_i64)
-                    .filter(|id| *id > 0);
-                self.query.account = None;
-                self.refresh()?;
-            },
-            "account" => {
-                let account = text("account");
-                anyhow::ensure!(
-                    self.archive()?
-                        .mailboxes()?
-                        .iter()
-                        .any(|folder| folder.account == account),
-                    "This account is no longer available"
-                );
-                self.active_saved_search = None;
-                self.saved_predicate = None;
-                self.query.before = None;
-                self.query.filter = ViewFilter::All;
-                self.expanded.clear();
-                self.search.clear();
-                self.query.mailbox = None;
-                self.query.account = Some(account);
-                self.refresh()?;
+                self.set_search(String::new(), None, false)?;
+                if self.selected.as_ref().is_some_and(|detail| {
+                    !self.page.rows.iter().any(|row| row.id == detail.summary.id)
+                }) {
+                    self.clear_reader();
+                }
+                if self
+                    .anchor
+                    .is_some_and(|id| !self.page.rows.iter().any(|row| row.id == id))
+                {
+                    self.anchor = None;
+                    self.related_before = None;
+                }
             },
             "filter" => {
+                self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.query.before = None;
                 self.query.filter = match text("value").as_str() {
@@ -872,6 +924,7 @@ impl Mail {
                 self.previous_page()?;
             },
             "first" => {
+                self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.query.before = None;
                 self.refresh()?;
@@ -896,6 +949,7 @@ impl Mail {
                 self.preferences.threaded = self.query.threaded;
                 self.preferences.save(&self.root)?;
                 self.query.before = None;
+                self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.refresh()?;
             },
@@ -916,6 +970,30 @@ impl Mail {
                         self.expanded.insert(id, None);
                     }
                 }
+            },
+            "thread_branch" => {
+                let group = MessageId(
+                    message
+                        .get("group")
+                        .and_then(Data::as_i64)
+                        .context("Missing thread")? as u64,
+                );
+                let id = MessageId(
+                    message
+                        .get("id")
+                        .and_then(Data::as_i64)
+                        .context("Missing branch")? as u64,
+                );
+                anyhow::ensure!(
+                    self.listing()?.iter().any(|row| row["group"] == group.0
+                        && row["id"] == id.0
+                        && row["branch"] == true),
+                    "This thread branch is no longer visible"
+                );
+                if !self.collapsed_branches.remove(&(group, id)) {
+                    self.collapsed_branches.insert((group, id));
+                }
+                self.checked.clear();
             },
             "thread_first" | "thread_next" => self.handle_thread_page(&action, &message)?,
             "columns_edit" => {
@@ -944,6 +1022,12 @@ impl Mail {
                     .folder_row_height
                     .saturating_add_signed(step)
                     .clamp(20, 32);
+                settings.save(&self.root)?;
+                self.preferences = settings;
+            },
+            "list_position" => {
+                let mut settings = self.preferences.clone();
+                settings.list_position = serde_json::from_value(json!(text("value")))?;
                 settings.save(&self.root)?;
                 self.preferences = settings;
             },
@@ -1005,6 +1089,7 @@ impl Mail {
                         "" => self.preferences.app_icon,
                         name => crate::app_icon::AppIcon::parse(name)?,
                     },
+                    list_position: self.preferences.list_position,
                     layout: match text("layout").as_str() {
                         "" => self.preferences.layout,
                         name => crate::layout::Layout::parse(name)?,
@@ -1020,6 +1105,7 @@ impl Mail {
                 }
                 self.query.threaded = settings.threaded;
                 self.query.before = None;
+                self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.preferences = settings;
                 self.configure_workers()?;
@@ -1032,6 +1118,9 @@ impl Mail {
                     result?;
                 } else {
                     self.refresh()?;
+                }
+                if let Some(id) = self.outbox_reader.id {
+                    self.select_outbox(id)?;
                 }
                 self.status = "Settings saved".into();
             },
@@ -1069,8 +1158,10 @@ impl Mail {
             | "draft_open" | "draft_close" | "draft_discard" | "drafts_next" | "drafts_first" => {
                 self.handle_draft(&action, &message)?
             },
-            "attachments" | "attachment_save" | "message_save" | "messages_save"
-            | "draft_attach" | "draft_detach" => self.handle_attachment(&action, &message)?,
+            "attachments" | "attachment_preview" | "attachment_save" | "message_save"
+            | "messages_save" | "draft_attach" | "draft_detach" => {
+                self.handle_attachment(&action, &message)?
+            },
             "reader_link" | "reader_images" | "reader_remote_images" => {
                 self.handle_reader(&action, &message)?
             },
@@ -1083,8 +1174,9 @@ impl Mail {
             "draft_identity" | "draft_signature" | "draft_account" => {
                 self.handle_draft(&action, &message)?
             },
-            "outbox_first" | "outbox_next" | "outbox_cancel" | "outbox_edit" | "outbox_retry"
-            | "outbox_sent" => self.handle_outbox(&action, &message)?,
+            "outbox_open" | "outbox_select" | "outbox_move" | "outbox_first"
+            | "outbox_previous" | "outbox_next" | "outbox_cancel" | "outbox_edit"
+            | "outbox_retry" | "outbox_sent" => self.handle_outbox(&action, &message)?,
             "queue" | "queue_only" => {
                 if self.demo && action == "queue" {
                     bail!("Sending is disabled in the synthetic demo");
@@ -1237,6 +1329,7 @@ impl Native for Mail {
             self.error.clear();
         }
         let window = self.composer_window_event(&message);
+        let window_id = message.get("id").and_then(Data::as_str).map(str::to_owned);
         if let Err(error) = self.handle(message) {
             self.error = format!("{error:#}");
         }
@@ -1244,8 +1337,9 @@ impl Native for Mail {
             host.fail(format!("{error:#}"));
         } else if self.error.is_empty()
             && let Some(event) = window
+            && let Err(error) = self.composer_event(host, event, window_id.as_deref())
         {
-            host.send("mail-composer", event.into());
+            host.fail(error.to_string());
         }
     }
     fn tick(&mut self, host: &Handle) {
@@ -1373,15 +1467,7 @@ impl Native for Mail {
                         self.anchor = None;
                     }
                     self.checked.remove(&selected.summary.id);
-                    self.selected = None;
-                    self.image_state.reset();
-                    self.attachments.clear();
-                    self.attachment_message = None;
-                    self.reader_links = Default::default();
-                    self.reader_images.clear();
-                    self.documents.replace(Default::default());
-                    self.html_url.clear();
-                    self.plain_url.clear();
+                    self.clear_reader();
                 },
                 Err(error) => self.error = format!("{error:#}"),
             }
@@ -1404,7 +1490,13 @@ impl Native for Mail {
             host.fail(format!("{error:#}"));
         }
         if let Some(event) = self.outside.composer.take() {
-            host.send("mail-composer", event.into());
+            let id = self.outside.composer_id.take();
+            if let Err(error) = self.composer_event(host, event, id.as_deref()) {
+                host.fail(error.to_string());
+            }
+        }
+        if let Err(error) = self.refresh_composers(host, maildir_changed) {
+            host.fail(error.to_string());
         }
     }
 }

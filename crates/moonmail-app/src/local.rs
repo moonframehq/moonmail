@@ -1,6 +1,6 @@
 use {
     anyhow::{Context, Result},
-    moonmail_core::{IndexChange, SearchIndex},
+    moonmail_core::{BlobStore, IndexChange, SearchIndex},
     moonmail_search::SqliteIndex,
     moonmail_store::Archive,
     std::path::{Path, PathBuf},
@@ -30,10 +30,21 @@ pub fn open_index(root: &Path, archive: &Archive) -> Result<SqliteIndex> {
 
 /// Commit the projection before acknowledging its durable source journal.
 pub fn index_batch(
+    root: &Path,
     archive: &Archive,
     index: &mut impl SearchIndex<Error = moonmail_search::Error>,
 ) -> Result<bool> {
-    let work = archive.index_work(100)?;
+    let mut work = archive.index_work(100)?;
+    let blobs = moonmail_store::FileBlobs::new(root);
+    for entry in &mut work {
+        let raw = blobs.get(&entry.blob)?;
+        match moonmail_mime::attachment_filenames(&raw) {
+            Ok(names) => entry.document.filenames = names.join("\n"),
+            Err(error) => {
+                tracing::warn!(message_id = entry.id.0, %error, "Attachment names unavailable")
+            },
+        }
+    }
     let Some(last) = work.last() else {
         return Ok(false);
     };
@@ -50,6 +61,43 @@ pub fn index_batch(
 pub fn index_all(root: &Path) -> Result<()> {
     let archive = Archive::open(root)?;
     let mut index = open_index(root, &archive)?;
-    while index_batch(&archive, &mut index)? {}
+    while index_batch(root, &archive, &mut index)? {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        moonmail_core::{MailQuery, MailRepository},
+    };
+
+    #[test]
+    fn filename_is_searchable_by_field_and_as_plain_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let path = source.path().join("invoice.eml");
+        std::fs::write(&path, b"From: alice@example.test\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: text/csv; name=\"line-items-Q4.csv\"\r\nContent-Disposition: attachment; filename=\"line-items-Q4.csv\"\r\n\r\nSKU,count\r\n")?;
+        crate::mail_import::from_path(&path, dir.path())?;
+        index_all(dir.path())?;
+        let mut archive = Archive::open(dir.path())?;
+        let index = open_index(dir.path(), &archive)?;
+        for query in ["filename:line-items-Q4.csv", "line-items-Q4.csv"] {
+            archive.prepare_predicate(&index, &moonmail_search::parse_query(query)?)?;
+            assert_eq!(
+                archive
+                    .page(
+                        &MailQuery {
+                            search_matches: true,
+                            ..Default::default()
+                        },
+                        2
+                    )?
+                    .rows
+                    .len(),
+                1
+            );
+        }
+        Ok(())
+    }
 }

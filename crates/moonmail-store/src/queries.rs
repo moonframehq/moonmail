@@ -13,20 +13,53 @@ pub(crate) const SUMMARY: &str =
     EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND seen=0),
     EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND flagged=1),1 FROM messages m";
 const LIVE: &str = "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id)";
+const EFFECTIVE_ROLE: &str =
+    "COALESCE(b.user_role,b.server_role,CASE WHEN b.name='INBOX' COLLATE NOCASE THEN 'inbox' END)";
+
+pub(crate) fn inbox_folders() -> String {
+    format!(
+        "SELECT b.id FROM mailboxes b WHERE b.active=1 AND b.selectable=1 AND {EFFECTIVE_ROLE}='inbox'"
+    )
+}
+
+fn inbox_occurrences() -> String {
+    format!(
+        "inbox_occurrences AS NOT MATERIALIZED (SELECT o.* FROM occurrences o WHERE o.mailbox_id IN ({}))",
+        inbox_folders()
+    )
+}
+
 /// In views across accounts, show a message once: drop a msgvault mirror's
 /// copy when another account holds a live copy of the same message. The
 /// sender chooses the Message-ID, so sender, subject and body text must match
 /// too; a different message reusing a Message-ID cannot hide another.
-const HIDE_MIRRORED: &str = "NOT (m.rfc_id IS NOT NULL
+fn hide_mirrored(occurrences: &str) -> String {
+    format!(
+        "NOT (m.rfc_id IS NOT NULL
     AND m.account IN (SELECT account FROM msgvault_accounts)
     AND EXISTS(SELECT 1 FROM messages d
         JOIN bodies db ON db.message_id=d.id JOIN bodies mb ON mb.message_id=m.id
         WHERE d.rfc_id=m.rfc_id AND d.address=m.address AND d.subject=m.subject
         AND db.text=mb.text
         AND d.account NOT IN (SELECT account FROM msgvault_accounts)
-        AND EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=d.id)))";
+        AND EXISTS(SELECT 1 FROM {occurrences} o WHERE o.message_id=d.id)))"
+    )
+}
 
 impl Archive {
+    pub fn unified_inbox_unread(&self) -> Result<u64> {
+        let sql = format!(
+            "WITH {} SELECT COUNT(*) FROM messages m
+            WHERE m.id IN (SELECT message_id FROM inbox_occurrences WHERE seen=0) AND {}",
+            inbox_occurrences(),
+            hide_mirrored("inbox_occurrences")
+        );
+        Ok(self
+            .connection
+            .prepare_cached(&sql)?
+            .query_row([], |row| row.get::<_, i64>(0))? as u64)
+    }
+
     pub fn live_summary(&self, id: MessageId) -> Result<Option<MailSummary>> {
         Ok(self
             .connection
@@ -43,7 +76,7 @@ impl MailRepository for Archive {
     type Error = Error;
 
     fn mailboxes(&self) -> Result<Vec<Mailbox>> {
-        let mut statement = self.connection.prepare_cached("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,COALESCE(b.user_role,b.server_role),b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE")?;
+        let mut statement = self.connection.prepare_cached(&format!("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,{EFFECTIVE_ROLE},b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE"))?;
         let rows = statement.query_map([], |row| {
             Ok(Mailbox {
                 epoch: row.get(8)?,
@@ -66,7 +99,21 @@ impl MailRepository for Archive {
 
     fn page(&self, query: &MailQuery, limit: usize) -> Result<MailPage> {
         let limit = limit.clamp(1, 200);
-        let mut clauses = vec![LIVE.to_owned()];
+        let (prefix, occurrences, live) = if query.unified_inbox {
+            (
+                format!("{}, ", inbox_occurrences()),
+                "inbox_occurrences",
+                "m.id IN (SELECT message_id FROM inbox_occurrences)",
+            )
+        } else {
+            (String::new(), "occurrences", LIVE)
+        };
+        let unread_flag =
+            format!("EXISTS(SELECT 1 FROM {occurrences} o WHERE o.message_id=m.id AND o.seen=0)");
+        let starred_flag = format!(
+            "EXISTS(SELECT 1 FROM {occurrences} o WHERE o.message_id=m.id AND o.flagged=1)"
+        );
+        let mut clauses = vec![live.to_owned()];
         let mut arguments = Vec::<Value>::new();
         if let Some(mailbox) = query.mailbox {
             clauses.push(
@@ -79,15 +126,11 @@ impl MailRepository for Archive {
             clauses.push("m.account=?".into());
             arguments.push(account.clone().into());
         } else if query.mailbox.is_none() {
-            clauses.push(HIDE_MIRRORED.into());
+            clauses.push(hide_mirrored(occurrences));
         }
         match query.filter {
-            ViewFilter::Unread => clauses.push(
-                "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND seen=0)".into(),
-            ),
-            ViewFilter::Starred => clauses.push(
-                "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND flagged=1)".into(),
-            ),
+            ViewFilter::Unread => clauses.push(unread_flag.clone()),
+            ViewFilter::Starred => clauses.push(starred_flag.clone()),
             ViewFilter::All => {},
         }
         if let Some(id) = query.thread {
@@ -125,7 +168,7 @@ impl MailRepository for Archive {
         let matching = format!(
             "SELECT m.id,m.account,{} AS thread_key,m.date,m.sender,m.subject,
              EXISTS(SELECT 1 FROM thread_edges e WHERE e.source=m.id AND e.kind='reference') AS has_parent
-             ,EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND o.seen=0) AS unread
+             ,{unread_flag} AS unread
              FROM messages m WHERE {}",
             crate::thread_graph::KEY,
             clauses.join(" AND ")
@@ -169,6 +212,10 @@ impl MailRepository for Archive {
             .replace(
                 "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND seen=0)",
                 "p.unread",
+            )
+            .replace(
+                "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND flagged=1)",
+                &starred_flag,
             );
         let final_key = if query.sort == SortField::Date {
             "p.activity"
@@ -180,7 +227,7 @@ impl MailRepository for Archive {
         } else {
             ""
         };
-        let sql = format!("WITH matching AS ({matching}), ranked AS ({groups}), representatives AS (
+        let sql = format!("WITH {prefix}matching AS ({matching}), ranked AS ({groups}), representatives AS (
             SELECT id,activity,members,unread,{text} AS sort_text FROM ranked WHERE rank=1 {unread}
         ), paged AS (SELECT * FROM representatives {after} ORDER BY {key} {direction},id {direction} LIMIT ?)
         {enrichment} ORDER BY {final_key} {direction},m.id {direction}");
