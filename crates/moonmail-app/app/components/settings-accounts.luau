@@ -77,13 +77,14 @@ return component {
 				ui.button { label = "Remove", small = true, variant = "ghost", msg = { action = "msgvault_remove", account = vault.account }, to = "provider:mail", disabled = busy or mail.demo },
 			})
 		end
+		local status = (props.sync and props.sync.status) or mail.status
 		return ui.column { class = "mm-settings-content", grow = true, scroll = true,
 			ui.column { class = "mm-group", shrink = false,
 				if #accounts > 0 then ui.column { gap = "none", table.unpack(accounts) } else ui.column { class = "mm-account-empty", align = "center", badge("at-sign", "#3478f6"), ui.text { "Add your first account", weight = "semibold", size = "large" }, ui.text { "Keep your mail close. Your messages are stored locally.", tone = "muted" } },
 			},
 			ui.row { justify = "end", ui.button { label = "Find msgvault Accounts", small = true, variant = "ghost", msg = { action = "msgvault_restore" }, to = "provider:mail", disabled = busy or mail.demo }, ui.button { label = "Add Account…", msg = "add-account", to = "settings", disabled = busy or mail.demo } },
 			ui.text { "Choose a sending account in the composer’s From menu. Passwords and OAuth tokens stay in macOS Keychain.", class = "mm-caption" },
-			if mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
+			if status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
 			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 700 elseif state.provider_list then 640 elseif selected then 540 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
 				buttons = { { label = if busy then "Close" else "Cancel", msg = "cancel-account" } },
 				ui.column { class = "mm-add-account", gap = "small",
@@ -119,7 +120,7 @@ return component {
 						ui.column { class = "mm-group", shrink = false, other_row },
 					} else nil,
 					if mail.demo then ui.text { "You’re in the offline demo. Run Moonmail with just run to connect an account.", tone = "muted", size = "small" } else nil,
-					if not mail.demo and mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
+					if not mail.demo and status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
 					if mail.error and mail.error ~= "" then ui.text { mail.error, tone = "danger", size = "small" } else nil,
 				},
 			},

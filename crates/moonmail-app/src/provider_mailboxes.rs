@@ -81,9 +81,10 @@ impl Mail {
         }
         match result {
             Ok(counts) => {
-                let changed = (counts.scope, counts.all, counts.flagged)
+                let next_scope = counts.scope.unwrap_or(self.boxes.scope);
+                let changed = (next_scope, counts.all, counts.flagged)
                     != (self.boxes.scope, self.boxes.all, self.boxes.flagged);
-                self.boxes.scope = counts.scope;
+                self.boxes.scope = next_scope;
                 self.boxes.all = counts.all;
                 self.boxes.flagged = counts.flagged;
                 changed
@@ -93,6 +94,10 @@ impl Mail {
                 false
             },
         }
+    }
+
+    pub(super) fn apply_search_scope(&mut self, scope: ScopeCount) {
+        self.boxes.scope = scope;
     }
 
     /// Take the worker's sidebar folders; older generations are stale.

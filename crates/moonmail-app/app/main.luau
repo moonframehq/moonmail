@@ -62,10 +62,11 @@ local function table_header(related, state, mail)
 	}
 end
 
-local function first_sync_prompt(mail)
+local function first_sync_prompt(mail, sync)
 	if not mail.account or #(mail.mailboxes or {}) > 0 then return nil end
 	local paused = (mail.preferences or {}).sync_paused
-	if not paused and mail.sync_schedule ~= "Manual" then return nil end
+	local schedule = (sync and sync.sync_schedule) or mail.sync_schedule
+	if not paused and schedule ~= "Manual" then return nil end
 	return ui.column { grow = true, padding = "large", justify = "center", align = "center",
 		ui.text { if paused then "Sync is paused" else "Ready for your first sync", tone = "muted" },
 		action(if paused then "Resume sync" else "Sync now", "sync"),
@@ -221,6 +222,104 @@ end
 local folder_icons = { INBOX = "inbox", Inbox = "inbox", Sent = "send", ["Sent Mail"] = "send", Archive = "archive", Drafts = "file-text", Junk = "ban", Spam = "ban", Trash = "trash-2" }
 local folder_colors = { INBOX = "accent", Inbox = "accent", Sent = "accent", ["Sent Mail"] = "accent", Archive = "muted-foreground", Drafts = "muted-foreground", Junk = "muted-foreground", Spam = "muted-foreground", Trash = "muted-foreground" }
 local folder_badges = { INBOX = "#3478f6", Inbox = "#3478f6", Sent = "#3894ef", ["Sent Mail"] = "#3894ef", Archive = "#8b929b", Drafts = "#8b929b", Junk = "#8b929b", Spam = "#8b929b", Trash = "#8b929b" }
+
+-- Last observed committed mail snapshot metadata for Frame-0 optimistic state
+-- reconciliation when `update` runs before `provider:mail` publishes.
+local observed = {
+	seq = 0,
+	write_gen = 0,
+	selected_id = nil,
+	selected_starred = false,
+	selected_unread = false,
+	move_selection = {},
+	mark_read = true,
+	in_folder_or_inbox = false,
+	in_trash = false,
+}
+
+local function new_optimistic()
+	return {
+		nav_seq = -1,
+		selected_id = nil,
+		scope = nil,
+		mut_seq = -1,
+		mut_write_gen = -1,
+		unread = {},
+		starred = {},
+		hidden = {},
+	}
+end
+
+local function reset_stale_mutations(opt)
+	if observed.seq > (opt.mut_seq or -1) or observed.write_gen > (opt.mut_write_gen or -1) then
+		opt.unread = {}
+		opt.starred = {}
+		opt.hidden = {}
+	end
+end
+
+local function apply_optimistic_action(state, msg)
+	local opt = state.optimistic
+	if not opt then
+		opt = new_optimistic()
+		state.optimistic = opt
+	end
+	local act = msg.action
+	if act == "select" and msg.id then
+		opt.selected_id = msg.id
+		opt.nav_seq = observed.seq
+		if observed.mark_read then
+			reset_stale_mutations(opt)
+			opt.unread[msg.id] = false
+			opt.mut_seq = observed.seq
+			opt.mut_write_gen = observed.write_gen
+		end
+	elseif act == "inbox" or act == "folder" or act == "account" then
+		opt.scope = { kind = act, id = msg.id, account = msg.account }
+		opt.selected_id = nil
+		opt.nav_seq = observed.seq
+	elseif act == "star" and observed.selected_id then
+		reset_stale_mutations(opt)
+		local id = observed.selected_id
+		local current = if opt.starred[id] ~= nil then opt.starred[id] else observed.selected_starred
+		opt.starred[id] = not current
+		opt.mut_seq = observed.seq
+		opt.mut_write_gen = observed.write_gen
+	elseif act == "unread" and observed.selected_id then
+		reset_stale_mutations(opt)
+		local id = observed.selected_id
+		local current = if opt.unread[id] ~= nil then opt.unread[id] else observed.selected_unread
+		opt.unread[id] = not current
+		opt.mut_seq = observed.seq
+		opt.mut_write_gen = observed.write_gen
+	elseif act == "selection_flag" then
+		reset_stale_mutations(opt)
+		local targets = msg.messages or observed.move_selection or {}
+		for _, id in targets do
+			if msg.kind == "seen" then
+				opt.unread[id] = not msg.value
+			elseif msg.kind == "flagged" then
+				opt.starred[id] = msg.value == true
+			end
+		end
+		opt.mut_seq = observed.seq
+		opt.mut_write_gen = observed.write_gen
+	elseif act == "archive_messages" and observed.in_folder_or_inbox then
+		reset_stale_mutations(opt)
+		local targets = observed.move_selection
+		if #targets == 0 and observed.selected_id then targets = { observed.selected_id } end
+		for _, id in targets do opt.hidden[id] = true end
+		opt.mut_seq = observed.seq
+		opt.mut_write_gen = observed.write_gen
+	elseif act == "trash_messages" and not observed.in_trash then
+		reset_stale_mutations(opt)
+		local targets = observed.move_selection
+		if #targets == 0 and observed.selected_id then targets = { observed.selected_id } end
+		for _, id in targets do opt.hidden[id] = true end
+		opt.mut_seq = observed.seq
+		opt.mut_write_gen = observed.write_gen
+	end
+end
 
 -- msgvault mirrors are named "msgvault ADDRESS"; keep the source visible when truncated.
 -- An account's description from Internet Accounts, when it has one.
@@ -499,7 +598,7 @@ return mod {
 			{ label = "Report an Issue…", msg = "help-issue" },
 		} },
 	},
-	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false } end,
+	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false, optimistic = new_optimistic() } end,
 	update = function(state, msg)
 		if type(msg) == "table" and msg.unread_badges then
 			local badges = msg.unread_badges
@@ -624,6 +723,7 @@ return mod {
 				if msg.action == "search" and state.pane ~= "mail" and not msg.scope then msg.scope = "all" end
 				if msg.action == "history_back" or msg.action == "history_forward" then state.pane = "mail"; state.query = "" end
 				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" or msg.action == "filter" or msg.action == "select" or msg.action == "related" or msg.action == "search" then state.pane = "mail" end
+				apply_optimistic_action(state, msg)
 				return state, { { to = "provider:mail", msg = msg } }
 			elseif msg.msg == "query" then state.query = msg.value
 			elseif msg.msg == "email" then state.email = msg.value end
@@ -631,6 +731,40 @@ return mod {
 	end,
 	view = function(state, app)
 		local mail = app.mail or {}
+		local sync = app.sync or mail
+		local mail_seq = mail.snapshot_seq or 0
+		local mail_write_gen = mail.write_generation or 0
+		local opt = state.optimistic or new_optimistic()
+		local nav_active = mail_seq <= (opt.nav_seq or -1)
+		local mut_active = mail_write_gen <= (opt.mut_write_gen or -1) and mail_seq <= (opt.mut_seq or -1)
+
+		local in_trash = false
+		for _, folder in mail.mailboxes or {} do
+			if mail.mailbox == folder.id and folder.role == "trash" then in_trash = true end
+		end
+		observed.seq = mail_seq
+		observed.write_gen = mail_write_gen
+		observed.selected_id = if mail.selected and mail.selected.summary then mail.selected.summary.id else nil
+		observed.selected_starred = if mail.selected and mail.selected.summary then mail.selected.summary.starred == true else false
+		observed.selected_unread = if mail.selected and mail.selected.summary then mail.selected.summary.unread == true else false
+		observed.move_selection = mail.move_selection or {}
+		observed.mark_read = (mail.preferences or {}).mark_read ~= false
+		observed.in_folder_or_inbox = mail.unified_inbox == true or mail.mailbox ~= nil
+		observed.in_trash = in_trash
+
+		local nav_mail = mail
+		if nav_active and opt.scope then
+			nav_mail = table.clone(mail)
+			local s = opt.scope
+			if s.kind == "inbox" then
+				nav_mail.unified_inbox = true; nav_mail.mailbox = nil; nav_mail.account = nil; nav_mail.filter = "all"
+			elseif s.kind == "folder" then
+				nav_mail.unified_inbox = false; nav_mail.mailbox = if s.id and s.id ~= 0 then s.id else nil; nav_mail.account = nil; nav_mail.filter = "all"
+			elseif s.kind == "account" then
+				nav_mail.unified_inbox = false; nav_mail.mailbox = nil; nav_mail.account = s.account; nav_mail.filter = "all"
+			end
+		end
+
 		account_names = {}
 		for _, account in mail.account_details or {} do if account.label and account.label ~= "" then account_names[account.email] = account.label end end
 		ROW = math.max(22, ((mail.preferences or {}).font_size or 12) + 10)
@@ -640,10 +774,10 @@ return mod {
 		local total_unread = 0
 		for _, folder in mail.mailboxes or {} do
 			total_unread += folder.unread
-			if mail.mailbox == folder.id then title = if folder.name == "INBOX" then "Inbox" else folder.name end
+			if nav_mail.mailbox == folder.id then title = if folder.name == "INBOX" then "Inbox" else folder.name end
 		end
-		if mail.unified_inbox then title = "Inbox" end
-		if mail.account and not mail.mailbox then title = account_label(mail.account) end
+		if nav_mail.unified_inbox then title = "Inbox" end
+		if nav_mail.account and not nav_mail.mailbox then title = account_label(nav_mail.account) end
 		for _, saved in mail.saved_searches or {} do
 			if saved.id == mail.active_saved_search then title = saved.name .. (if mail.partition_value then " · " .. mail.partition_value else "") end
 		end
@@ -653,7 +787,7 @@ return mod {
 		local label_class = if layout == "mailmate" then "sidebar-label" else "sidebar-label-mail"
 		local sidebar = {
 			ui.text { if layout == "mail" then "Favorites" else "Mailboxes", class = label_class },
-			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", if mail.all_count then mail.all_count.unread else total_unread, not mail.unified_inbox and not mail.mailbox and not mail.account and state.pane == "mail" and mail.filter == "all", { action = "folder", id = 0 }),
+			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", if mail.all_count then mail.all_count.unread else total_unread, not nav_mail.unified_inbox and not nav_mail.mailbox and not nav_mail.account and state.pane == "mail" and nav_mail.filter == "all", { action = "folder", id = 0 }),
 		}
 		for _, name in { "INBOX", "Archive", "Sent", "Junk", "Trash" } do
 			local children = {}
@@ -666,7 +800,7 @@ return mod {
 			end
 			local inbox = name == "INBOX"
 			if inbox or #children > 0 then
-				folder_nodes(layout, row_height, sidebar, { { key = "role:" .. name, name = name, unified_inbox = inbox, id = if not inbox and #children == 1 then children[1].id else nil, unread = if inbox then mail.inbox_unread or 0 else unread, children = children } }, state, mail, 0, layout == "moonmail")
+				folder_nodes(layout, row_height, sidebar, { { key = "role:" .. name, name = name, unified_inbox = inbox, id = if not inbox and #children == 1 then children[1].id else nil, unread = if inbox then mail.inbox_unread or 0 else unread, children = children } }, state, nav_mail, 0, layout == "moonmail")
 			end
 		end
 		table.insert(sidebar, mailbox_row(layout, row_height, "Drafts", "file-text", "muted-foreground", "#8b929b", mail.draft_count or 0, state.pane == "drafts", "drafts"))
@@ -692,7 +826,7 @@ return mod {
 		table.insert(sidebar, ui.text { if layout == "mailmate" then "Sources" else "Accounts", class = label_class })
 		local sources = table.clone(mail.folder_tree or {})
 		for _, source in sources do source.icon = account_icon(source.name) end
-		folder_nodes(layout, row_height, sidebar, sources, state, mail, 0, false)
+		folder_nodes(layout, row_height, sidebar, sources, state, nav_mail, 0, false)
 		if #sources == 0 then table.insert(sidebar, mailbox_row(layout, row_height, "Connect an account…", "at-sign", "muted-foreground", nil, nil, state.pane == "settings", "connect-first-account")) end
 		local related = table.clone((mail.related or {}).rows or {})
 		if mail.related and mail.related.anchor then table.insert(related, 1, mail.related.anchor) end
@@ -991,6 +1125,27 @@ return mod {
 		local count_label = if outgoing then tostring(count) else scope_number(scope.total, scope.total_more)
 		local count_summary = if outgoing then count_label .. (if count == 1 then " message" else " messages") else count_label .. (if mail.threaded then (if count == 1 then " thread" else " threads") elseif count == 1 then " message" else " messages") .. (if scope_unread > 0 then " · " .. scope_number(scope_unread, scope.unread_more) .. " unread" else "")
 		local items, anchor, key, threaded = mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded
+		if not outgoing and nav_active and opt.selected_id then
+			anchor = opt.selected_id
+		end
+		if not outgoing and mut_active and items then
+			local projected = {}
+			for _, row in items do
+				if not opt.hidden[row.id] then
+					local next_unread = opt.unread[row.id]
+					local next_starred = opt.starred[row.id]
+					if next_unread ~= nil or next_starred ~= nil then
+						local copy = table.clone(row)
+						if next_unread ~= nil then copy.unread = next_unread end
+						if next_starred ~= nil then copy.starred = next_starred end
+						table.insert(projected, copy)
+					else
+						table.insert(projected, row)
+					end
+				end
+			end
+			items = projected
+		end
 		local list_columns = columns(mail, false)
 		local list_header = table_header(false, state, mail)
 		if outgoing then
@@ -1018,7 +1173,7 @@ return mod {
 		}
 		local message_list_pane = ui.column { grow = true, gap = "none",
 			list_header,
-			(not outgoing and first_sync_prompt(mail)) or rows(items, anchor, false, key, threaded, list_columns, outgoing),
+			(not outgoing and first_sync_prompt(mail, sync)) or rows(items, anchor, false, key, threaded, list_columns, outgoing),
 			list_footer,
 		}
 		local correspondence_pane = ui.column { grow = true, gap = "none",
@@ -1032,7 +1187,7 @@ return mod {
 			ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
 		}
 		local mail_app_list_pane = ui.column { grow = true, gap = "none",
-			(not outgoing and first_sync_prompt(mail)) or mail_app_rows(items, anchor, key, threaded, outgoing),
+			(not outgoing and first_sync_prompt(mail, sync)) or mail_app_rows(items, anchor, key, threaded, outgoing),
 			list_footer,
 		}
 		-- Panes own one inset border each. Split handles still resize, but
@@ -1078,7 +1233,10 @@ return mod {
 				ui.spacer {}, action("Clear selection", "clear_selection"),
 			} else nil,
 		}
-		local status_bar = ui.row { class = "status", height = 22, shrink = false, align = "center", ui.text { mail.status or "Opening local archive…" }, ui.spacer {}, ui.text { mail.sync_schedule or "", tone = "muted" } }
+		local sync_status = sync.status or mail.status or "Opening local archive…"
+		local sync_schedule = sync.sync_schedule or mail.sync_schedule or ""
+		local syncing = if sync.syncing ~= nil then sync.syncing else mail.syncing
+		local status_bar = ui.row { class = "status", height = 22, shrink = false, align = "center", ui.text { sync_status }, ui.spacer {}, ui.text { sync_schedule, tone = "muted" } }
 
 		local window
 		if layout == "mailmate" then
@@ -1094,7 +1252,7 @@ return mod {
 						if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 					},
 					ui.spacer {},
-					if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
+					if syncing then action("Stop Sync", "cancel_sync") else nil,
 					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 					ui.mount "feedback",
@@ -1142,7 +1300,7 @@ return mod {
 								ui.text { count_summary, class = "mailbox-pill-badge" },
 								if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 								ui.spacer {},
-								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
+								if syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, layout = "moonmail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail),
 								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
@@ -1195,7 +1353,7 @@ return mod {
 									ui.text { count_summary .. (if mail.demo then " · Demo" else ""), style = { font_size = 11, color = "muted-foreground" } },
 								},
 								ui.spacer {},
-								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
+								if syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, layout = "mail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail),
 								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),

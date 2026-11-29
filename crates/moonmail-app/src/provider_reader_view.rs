@@ -55,6 +55,10 @@ impl ReaderView {
             ..Self::default()
         };
     }
+
+    pub(super) fn set_notice(&mut self, notice: impl Into<String>) {
+        self.notice = notice.into();
+    }
 }
 
 pub(super) struct Fragments {
@@ -140,7 +144,7 @@ impl Mail {
         Ok(true)
     }
 
-    fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
+    pub(super) fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
         self.view.notice.clear();
         match result {
             Ok(message) => {
@@ -182,7 +186,7 @@ impl Mail {
         font
     }
 
-    fn search_terms(&self) -> Vec<String> {
+    pub(super) fn search_terms(&self) -> Vec<String> {
         if !self.query.search_matches || self.search.trim().is_empty() {
             return Vec::new();
         }

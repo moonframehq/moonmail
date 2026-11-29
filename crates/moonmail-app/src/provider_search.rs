@@ -7,25 +7,34 @@ impl Mail {
         saved: Option<moonmail_core::MailPredicate>,
         reset_scope: bool,
     ) -> Result<()> {
-        if !source.trim().is_empty() {
+        let parsed = if source.trim().is_empty() {
+            None
+        } else {
             let predicate = match &saved {
                 Some(predicate) => predicate.clone(),
                 None => moonmail_search::parse_query(&source)?,
             };
-            self.archive
-                .as_mut()
-                .context("Archive is starting")?
-                .prepare_predicate(
-                    self.index.as_ref().context("Index is starting")?,
-                    &predicate,
-                )?;
-        }
+            if self.background.is_none() {
+                self.archive
+                    .as_mut()
+                    .context("Archive is starting")?
+                    .prepare_predicate(
+                        self.index.as_ref().context("Index is starting")?,
+                        &predicate,
+                    )?;
+            }
+            Some(predicate)
+        };
         self.saved_predicate = saved;
         self.active_saved_search = None;
         self.partition_selection = None;
         self.partition_after = None;
         self.partition_panel = false;
-        self.prepared_search = Some(source.clone());
+        self.prepared_search = if self.background.is_none() {
+            Some(source.clone())
+        } else {
+            None
+        };
         self.search = source;
         if reset_scope {
             self.query.unified_inbox = false;
@@ -37,6 +46,17 @@ impl Mail {
         self.collapsed_branches.clear();
         self.expanded.clear();
         self.checked.clear();
+        if let Some(predicate) = parsed
+            && self.background.is_some()
+        {
+            self.query.search_matches = true;
+            self.dispatch_async_search(predicate, true)?;
+            return Ok(());
+        }
+        if let Some(worker) = &self.background {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            worker.cancel_search(self.search_generation);
+        }
         self.refresh()?;
         self.retarget_reader();
         Ok(())

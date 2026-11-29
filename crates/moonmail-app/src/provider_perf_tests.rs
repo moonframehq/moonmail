@@ -32,13 +32,14 @@ fn add(
     )?)
 }
 
-/// Poll background workers and inspection thread, as ticks do, until `done`.
+/// Poll background workers, async reader, and inspection thread, as ticks do, until `done`.
 fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(mail)? {
         anyhow::ensure!(Instant::now() < deadline, "background work did not arrive");
         mail.poll_search_indexer();
         mail.poll_background()?;
+        mail.poll_reader()?;
         mail.poll_inspection()?;
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -118,6 +119,158 @@ fn background_indexer_and_smart_counts_run_off_provider_thread() -> Result<()> {
         Ok(*smart == json!(5))
     })?;
     assert!(mail.archive()?.index_work(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn async_reader_and_search_workers_coalesce_latest_requests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let m1 = add(&mut archive, dir.path(), inbox, 1, "\r\nAlpha memo")?;
+    let m2 = add(&mut archive, dir.path(), inbox, 2, "\r\nBeta memo")?;
+    let m3 = add(
+        &mut archive,
+        dir.path(),
+        inbox,
+        3,
+        "Content-Type: text/html\r\n\r\n<p>Gamma <a href=\"https://example.org/doc\">link</a></p>",
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.preferences.reader_renderer = crate::reader_backend::Renderer::Native;
+    mail.start_background();
+
+    // Wait for background FTS5 indexing to catch up.
+    wait(&mut mail, |mail| {
+        Ok(mail.archive()?.index_work(10)?.is_empty())
+    })?;
+
+    // Rapid clicks coalesce on ReaderWorker (latest-selection-wins) and return immediately.
+    mail.select(m1, true)?;
+    mail.select(m2, true)?;
+    mail.select(m3, true)?;
+    assert_eq!(mail.selected.as_ref().map(|d| d.summary.id), Some(m3));
+    assert!(
+        mail.selected.as_ref().is_some_and(|d| d.blob.is_empty()),
+        "select must not block on blob/body loading when ReaderWorker is active"
+    );
+    wait(&mut mail, |mail| {
+        Ok(mail
+            .selected
+            .as_ref()
+            .is_some_and(|d| d.summary.id == m3 && !d.blob.is_empty()))
+    })?;
+    assert!(
+        mail.documents.read(mail.reader_revision, true).is_some(),
+        "ReaderWorker must populate DocumentSlot for native reader"
+    );
+    assert!(
+        mail.reader_links
+            .items
+            .iter()
+            .any(|link| link.contains("example.org/doc")),
+        "ReaderWorker must extract message links off provider:mail"
+    );
+
+    // Rapid searches coalesce on moonmail-search-reader (latest-query-wins).
+    mail.handle(tests::data(json!({"action":"search","value":"body:alpha"})))?;
+    mail.handle(tests::data(json!({"action":"search","value":"body:beta"})))?;
+    mail.handle(tests::data(json!({"action":"search","value":"body:gamma"})))?;
+    wait(&mut mail, |mail| {
+        Ok(mail.page.rows.len() == 1 && mail.page.rows[0].id == m3)
+    })?;
+    assert_eq!(mail.snapshot()?["scope_count"]["total"], json!(1));
+    Ok(())
+}
+
+#[test]
+fn sync_slice_and_frame_zero_optimistic_ui_reconcile_cleanly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let archive_box = archive.mailbox("you@example.com", "Archive")?;
+    let m1 = add(&mut archive, dir.path(), inbox, 1, "\r\nFirst message")?;
+    let m2 = add(&mut archive, dir.path(), inbox, 2, "\r\nSecond message")?;
+    drop(archive);
+
+    let slice = crate::sync_slice::SyncSlice::default();
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_sync_slice(slice.clone());
+    mail.initialize()?;
+    mail.status = "Syncing INBOX…".into();
+    mail.push_sync_slice();
+    let (v1, snap) = slice.snapshot();
+    assert_eq!(snap.status, "Syncing INBOX…");
+    assert_eq!(v1, 1);
+    // Identical update does not bump the slice version.
+    mail.push_sync_slice();
+    assert_eq!(slice.snapshot().0, v1);
+
+    // Verify Luau Frame-0 optimistic state + app.sync rendering without diagnostics.
+    let mut workspace = tests::ui_workspace()?;
+    let mut initial = mail.snapshot()?;
+    initial["snapshot_seq"] = json!(1);
+    initial["write_generation"] = json!(1);
+    initial["unified_inbox"] = json!(true);
+    workspace.set_host("mail", tests::data(initial.clone()));
+    workspace.set_host(
+        "sync",
+        tests::data(json!({
+            "status": "Syncing INBOX…",
+            "syncing": true,
+            "sync_schedule": "Every 5 min",
+            "account_sync_status": ["you@example.com · Syncing"],
+            "busy": false
+        })),
+    );
+    let tree = format!(
+        "{:?}",
+        workspace
+            .shell()
+            .view()
+            .context("No shell view")?
+            .snapshot()
+            .tree
+    );
+    assert!(
+        tree.contains("Syncing INBOX…"),
+        "app.sync status must render"
+    );
+    assert!(
+        tree.contains("Stop Sync"),
+        "app.sync syncing button must render"
+    );
+
+    // Frame-0 optimistic click on m1 and folder switch before provider:mail responds.
+    workspace.send(
+        "shell",
+        "shell",
+        tests::data(json!({"action":"select","id":m1.0})),
+    );
+    workspace.send("shell", "shell", tests::data(json!({"action":"star"})));
+    workspace.send(
+        "shell",
+        "shell",
+        tests::data(json!({"action":"folder","id":archive_box})),
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let diagnostics = workspace.shell().view_diagnostics("shell");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // Reconcile when provider:mail publishes a newer snapshot_seq + write_generation.
+    initial["snapshot_seq"] = json!(2);
+    initial["write_generation"] = json!(2);
+    initial["mailbox"] = json!(archive_box);
+    initial["unified_inbox"] = json!(false);
+    initial["anchor"] = json!(m2.0);
+    workspace.set_host("mail", tests::data(initial));
+    assert!(workspace.shell().view_diagnostics("shell").is_empty());
     Ok(())
 }
 

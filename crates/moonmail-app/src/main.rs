@@ -26,8 +26,10 @@ mod reader_highlight;
 mod reader_message;
 mod reader_resources;
 mod reader_unsubscribe;
+mod reader_worker;
 mod remote_images;
 mod search_worker;
+mod sync_slice;
 mod toolbar;
 mod unread_badges;
 
@@ -204,6 +206,8 @@ fn run() -> Result<ExitCode> {
     let view_documents = documents.clone();
     let outbox_documents = reader_backend::DocumentSlot::default();
     let view_outbox = outbox_documents.clone();
+    let sync = sync_slice::SyncSlice::default();
+    let sync_for_mail = sync.clone();
     let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
         .view("mail-reader", move |init, _, _| {
@@ -212,12 +216,14 @@ fn run() -> Result<ExitCode> {
         .view("outbox-reader", move |init, _, _| {
             native_reader::ReaderView::new(view_outbox.clone(), init.props())
         })
+        .native("sync", move || sync_slice::SyncProvider::new(sync.clone()))
         .native("mail", move || {
             provider::Mail::new(root.clone(), demo)
                 .with_composers(windows.clone())
                 .with_font_config(font_config.clone())
                 .with_documents(documents.clone())
                 .with_outbox_documents(outbox_documents.clone())
+                .with_sync_slice(sync_for_mail.clone())
         })
         .run())
 }

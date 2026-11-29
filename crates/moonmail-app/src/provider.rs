@@ -177,12 +177,19 @@ pub struct Mail {
     outside: outside::Outside,
     boxes: mailboxes::Boxes,
     history: crate::history::History,
-    /// Display-only queries, smart counts, and backfill off the UI thread;
-    /// None works inline (tests, or when the worker could not start).
+    /// Display-only queries, interactive search, smart counts, and backfill off
+    /// the UI thread; None works inline (tests, or when the worker could not start).
     background: Option<background::Worker>,
     /// Dedicated background FTS5 indexer owning the single RW `search.sqlite3`.
     search_indexer: Option<crate::search_worker::SearchIndexer>,
+    /// Dedicated read-only message reader worker for body/blob/MIME/HTML loading.
+    reader_worker: Option<crate::reader_worker::ReaderWorker>,
+    /// Lightweight shared sync status slice backing `provider:sync` (`app.sync`).
+    sync_slice: Option<crate::sync_slice::SyncSlice>,
     counts_generation: u64,
+    search_generation: u64,
+    reader_generation: u64,
+    snapshot_seq: u64,
     related_cache: relationships::RelatedCache,
 }
 
@@ -266,7 +273,12 @@ impl Mail {
             history: Default::default(),
             background: None,
             search_indexer: None,
+            reader_worker: None,
+            sync_slice: None,
             counts_generation: 0,
+            search_generation: 0,
+            reader_generation: 0,
+            snapshot_seq: 0,
             related_cache: Default::default(),
         }
     }
@@ -278,6 +290,23 @@ impl Mail {
     pub fn with_font_config(mut self, path: PathBuf) -> Self {
         self.font_config = path;
         self
+    }
+
+    pub fn with_sync_slice(mut self, slice: crate::sync_slice::SyncSlice) -> Self {
+        self.sync_slice = Some(slice);
+        self
+    }
+
+    pub(super) fn push_sync_slice(&self) {
+        if let Some(slice) = &self.sync_slice {
+            slice.update(crate::sync_slice::SyncStatusSnapshot {
+                status: self.status.clone(),
+                syncing: self.workers.running(),
+                sync_schedule: self.workers.label(),
+                account_sync_status: self.workers.details(),
+                busy: self.job.is_some(),
+            });
+        }
     }
     fn archive(&self) -> Result<&Archive> {
         self.archive.as_ref().context("Archive is starting")
@@ -353,11 +382,15 @@ impl Mail {
         if self.search.trim().is_empty() {
             self.query.search_matches = false;
         } else {
+            let predicate = match &self.saved_predicate {
+                Some(predicate) => predicate.clone(),
+                None => moonmail_search::parse_query(&self.search)?,
+            };
+            self.query.search_matches = true;
+            if self.background.is_some() {
+                return self.dispatch_async_search(predicate, false);
+            }
             if self.prepared_search.as_deref() != Some(&self.search) {
-                let predicate = match &self.saved_predicate {
-                    Some(predicate) => predicate.clone(),
-                    None => moonmail_search::parse_query(&self.search)?,
-                };
                 self.archive
                     .as_mut()
                     .context("Archive is starting")?
@@ -367,18 +400,42 @@ impl Mail {
                     )?;
                 self.prepared_search = Some(self.search.clone());
             }
-            self.query.search_matches = true;
         }
         let start = std::time::Instant::now();
         self.page = self.archive()?.page(&self.query, 75)?;
-        crate::perf::ui("refresh.page", start);
+        crate::perf::reader("refresh.page", start);
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
         self.count_scope()
     }
 
-    /// Start background query, smart-count, backfill, and FTS5 indexing threads.
+    pub(super) fn dispatch_async_search(
+        &mut self,
+        predicate: moonmail_core::MailPredicate,
+        retarget_reader: bool,
+    ) -> Result<()> {
+        if let Some(worker) = &self.background {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            let request = background::SearchRequest {
+                generation: self.search_generation,
+                predicate,
+                query: self.query.clone(),
+                limit: 75,
+                retarget_reader,
+            };
+            if worker.search(request) {
+                self.request_related();
+                return self.count_scope();
+            }
+            tracing::warn!("search reader stopped; searching inline");
+            self.background = None;
+        }
+        self.refresh()
+    }
+
+    /// Start background query, interactive search reader, message reader,
+    /// smart-count, backfill, and FTS5 indexing threads.
     /// On failure, affected work falls back inline.
     pub(super) fn start_background(&mut self) {
         let Some(writer) = self.writer_handle.clone() else {
@@ -405,6 +462,10 @@ impl Mail {
         match background::Worker::start(self.root.clone(), writer) {
             Ok(worker) => self.background = Some(worker),
             Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
+        }
+        match crate::reader_worker::ReaderWorker::start(self.root.clone()) {
+            Ok(worker) => self.reader_worker = Some(worker),
+            Err(error) => tracing::warn!(%error, "reader worker did not start; loading inline"),
         }
     }
 
@@ -465,6 +526,31 @@ impl Mail {
                 background::Reply::Related { generation, result } => {
                     changed |= self.apply_related(generation, result);
                 },
+                background::Reply::Search {
+                    generation,
+                    retarget_reader,
+                    result,
+                } => {
+                    if generation != self.search_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok((page, scope)) => {
+                            self.page = page;
+                            self.apply_search_scope(scope);
+                            self.expanded
+                                .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
+                            if retarget_reader {
+                                self.retarget_reader();
+                            }
+                            changed = true;
+                        },
+                        Err(error) => {
+                            self.error = error;
+                            changed = true;
+                        },
+                    }
+                },
                 background::Reply::Folders { generation, result } => {
                     changed |= self.apply_folders(generation, result);
                 },
@@ -472,6 +558,67 @@ impl Mail {
                     changed |= self.apply_smart_counts(counts);
                 },
                 background::Reply::ListsBackfilled => changed |= self.lists_backfilled()?,
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Apply finished async message loads from `moonmail-reader`. Drops stale
+    /// replies superseded by a newer click.
+    pub(super) fn poll_reader(&mut self) -> Result<bool> {
+        let Some(worker) = &self.reader_worker else {
+            return Ok(false);
+        };
+        let replies: Vec<_> = worker.replies.try_iter().collect();
+        let mut changed = false;
+        for reply in replies {
+            if reply.generation != self.reader_generation {
+                continue;
+            }
+            changed = true;
+            match reply.result {
+                Ok(loaded) => {
+                    let id = loaded.detail.summary.id;
+                    self.apply_inspection(id, loaded.inspection);
+                    if self.security.view(&loaded.detail).is_none() {
+                        self.security.reset();
+                    }
+                    if self.security.view(&loaded.detail).is_some() {
+                        self.prepare_reader(&loaded.detail)?;
+                    } else {
+                        match loaded.document {
+                            crate::reader_worker::PreparedDocument::Native(pages) => {
+                                self.documents.replace(pages);
+                                self.plain_url.clear();
+                                self.html_url.clear();
+                            },
+                            crate::reader_worker::PreparedDocument::Webkit {
+                                plain_url,
+                                html_url,
+                            } => {
+                                self.plain_url = plain_url;
+                                self.html_url = html_url;
+                                self.documents.replace(Default::default());
+                            },
+                        }
+                        self.reader_revision = loaded.revision;
+                    }
+                    let security = match loaded.original {
+                        Some(raw) => self.start_security_with(&loaded.detail, false, raw),
+                        None => self.start_security(&loaded.detail, false),
+                    };
+                    if let Err(error) = security {
+                        tracing::warn!(error = %error, "security check did not start");
+                    }
+                    self.selected = Some(loaded.detail);
+                    self.reader_links = loaded.links;
+                    self.auto_load_images();
+                    self.reader_images.clear();
+                },
+                Err(error) => {
+                    self.view.set_notice("");
+                    self.error = error;
+                },
             }
         }
         Ok(changed)
@@ -520,6 +667,74 @@ impl Mail {
             }
         }
         laps.lap("mark read");
+        if self.reader_worker.is_some() {
+            let mut summary = self
+                .page
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .cloned()
+                .or_else(|| {
+                    self.archive
+                        .as_ref()
+                        .and_then(|a| a.live_summary(id).ok())
+                        .flatten()
+                })
+                .context("Message not found")?;
+            if self.preferences.mark_read {
+                summary.unread = false;
+            }
+            if self
+                .selected
+                .as_ref()
+                .is_none_or(|current| current.summary.id != id)
+            {
+                self.image_state.reset();
+                self.reset_reader_view();
+                self.attachments.clear();
+                self.attachment_message = None;
+                self.reader_links = Default::default();
+                self.reader_images.clear();
+                self.security.reset();
+            }
+            self.view.set_notice("Loading message…");
+            self.selected = Some(MailDetail {
+                summary,
+                text: String::new(),
+                html: None,
+                blob: String::new(),
+                rfc_message_id: None,
+                header_date: None,
+                received_at: None,
+            });
+            self.reader_generation = self.reader_generation.wrapping_add(1);
+            let revision = self.reader_revision.wrapping_add(1);
+            let request = crate::reader_worker::ReaderRequest {
+                generation: self.reader_generation,
+                id,
+                renderer: self.preferences.reader_renderer,
+                font: self.reader_font(),
+                reader_dir: self.reader_dir.as_ref().map(|dir| dir.path().to_owned()),
+                revision,
+                search_terms: self.search_terms(),
+            };
+            let dispatched = self
+                .reader_worker
+                .as_ref()
+                .is_some_and(|worker| worker.request(request));
+            if dispatched {
+                laps.lap("dispatch reader");
+                if anchor {
+                    if self.anchor != Some(id) {
+                        self.related_before = None;
+                    }
+                    self.anchor = Some(id);
+                }
+                return self.refresh();
+            }
+            tracing::warn!("reader worker stopped; loading inline");
+            self.reader_worker = None;
+        }
         let detail = self.archive()?.detail(id)?;
         laps.lap("detail");
         let links = crate::reader_resources::links(&detail.text, detail.html.as_deref())?;
@@ -564,6 +779,10 @@ impl Mail {
     }
 
     fn clear_reader(&mut self) {
+        self.reader_generation = self.reader_generation.wrapping_add(1);
+        if let Some(worker) = &self.reader_worker {
+            worker.cancel(self.reader_generation);
+        }
         self.selected = None;
         self.image_state.reset();
         self.reset_reader_view();
@@ -702,6 +921,12 @@ impl Mail {
         snapshot["syncing"] = json!(self.workers.running());
         snapshot["account_sync_status"] = json!(self.workers.details());
         snapshot["sync_schedule"] = json!(self.workers.label());
+        snapshot["write_generation"] = json!(
+            self.writer_handle
+                .as_ref()
+                .map_or(0, ArchiveWriterHandle::generation)
+        );
+        snapshot["snapshot_seq"] = json!(self.snapshot_seq);
         snapshot["saved_searches"] = json!(archive.saved_searches()?);
         snapshot["people"] = json!(self.people);
         snapshot["active_saved_search"] = json!(self.active_saved_search);
@@ -788,8 +1013,10 @@ impl Mail {
         Ok(rows)
     }
 
-    fn publish(&self, host: &Handle) -> Result<()> {
+    fn publish(&mut self, host: &Handle) -> Result<()> {
         let mut laps = crate::perf::Laps::new("publish");
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        self.push_sync_slice();
         let snapshot = self.snapshot()?;
         laps.lap("snapshot");
         host.publish_json(&snapshot);
@@ -1760,6 +1987,7 @@ impl Native for Mail {
             true
         });
         let mut done = false;
+        let mut sync_changed = false;
         if let Some(receiver) = &self.discovery_job {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1789,17 +2017,31 @@ impl Native for Mail {
                             self.error =
                                 "Network worker stopped unexpectedly; use Sync to retry".into();
                             changed = true;
+                            sync_changed = true;
                             done = true;
                         }
                         break;
                     },
                 };
-                changed = true;
                 match event {
-                    Event::Progress(status) => self.status = status,
-                    Event::CertificateRefused => self.certificates.refused(),
-                    Event::Certificates(email, found) => self.certificates.found(email, found),
+                    Event::Progress(status) => {
+                        self.status = status;
+                        sync_changed = true;
+                        if self.sync_slice.is_none() {
+                            changed = true;
+                        }
+                    },
+                    Event::CertificateRefused => {
+                        self.certificates.refused();
+                        changed = true;
+                    },
+                    Event::Certificates(email, found) => {
+                        self.certificates.found(email, found);
+                        changed = true;
+                    },
                     Event::Done(result) => {
+                        changed = true;
+                        sync_changed = true;
                         done = true;
                         match result {
                             Ok(()) => self.status = "Operation completed".into(),
@@ -1816,6 +2058,7 @@ impl Native for Mail {
         }
         if done {
             self.job = None;
+            sync_changed = true;
             if let Err(error) = self.configure_workers().and_then(|()| self.start_maildir()) {
                 self.error = format!("{error:#}");
             }
@@ -1832,6 +2075,7 @@ impl Native for Mail {
             for event in worker.events.try_iter() {
                 changed = true;
                 maildir_changed = true;
+                sync_changed = true;
                 self.prepared_search = None;
                 match event {
                     Ok(()) => {
@@ -1849,18 +2093,29 @@ impl Native for Mail {
         }
         if let Some(worker) = &self.msgvault {
             for event in worker.events.try_iter() {
-                changed = true;
-                maildir_changed = true;
-                self.prepared_search = None;
                 match event {
-                    crate::msgvault::Event::Progress(status) => self.status = status,
+                    crate::msgvault::Event::Progress(status) => {
+                        self.status = status;
+                        sync_changed = true;
+                        if self.sync_slice.is_none() {
+                            changed = true;
+                        }
+                    },
                     crate::msgvault::Event::Updated => {
+                        changed = true;
+                        maildir_changed = true;
+                        sync_changed = true;
+                        self.prepared_search = None;
                         if self.status == "Retrying msgvault" {
                             self.error.clear();
                         }
                         self.status = "msgvault mirrored".into();
                     },
                     crate::msgvault::Event::Failed(error) => {
+                        changed = true;
+                        maildir_changed = true;
+                        sync_changed = true;
+                        self.prepared_search = None;
                         self.status = "Retrying msgvault".into();
                         self.error = error;
                     },
@@ -1887,7 +2142,13 @@ impl Native for Mail {
             }
         }
         match self.poll_workers() {
-            Ok(started) => changed |= started,
+            Ok(true) => {
+                sync_changed = true;
+                if self.sync_slice.is_none() {
+                    changed = true;
+                }
+            },
+            Ok(false) => {},
             Err(error) => {
                 self.error = format!("{error:#}");
                 changed = true;
@@ -1917,6 +2178,10 @@ impl Native for Mail {
             self.error = format!("{error:#}");
             true
         });
+        arrived |= self.poll_reader().unwrap_or_else(|error| {
+            self.error = format!("{error:#}");
+            true
+        });
         arrived |= self.poll_inspection().unwrap_or_else(|error| {
             self.error = format!("{error:#}");
             true
@@ -1928,8 +2193,12 @@ impl Native for Mail {
             if let Err(error) = refreshed.and_then(|()| self.publish(host)) {
                 host.fail(format!("{error:#}"));
             }
-        } else if arrived && let Err(error) = self.publish(host) {
-            host.fail(format!("{error:#}"));
+        } else if arrived {
+            if let Err(error) = self.publish(host) {
+                host.fail(format!("{error:#}"));
+            }
+        } else if sync_changed {
+            self.push_sync_slice();
         }
         if let Err(error) = self.publish_badges(host) {
             host.fail(format!("{error:#}"));
