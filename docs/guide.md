@@ -481,17 +481,24 @@ shows one of these results:
 - **Not trusted**: the signature is intact, but the certificate does not chain
   to a trusted authority, or the key is not certified in GnuPG.
 - **Signer mismatch**: the signature is good, but the certificate or key binds
-  none of the From addresses.
+  none of the From addresses. For OpenPGP, only user IDs that GnuPG holds
+  valid (fully, marginally or ultimately) bind an address: a user ID anyone
+  added to their own key without certification does not.
 
 Checks run on a worker thread. The stored original is never changed. An LF-only
 archive copy is checked with CRLF line endings restored. Moonmail looks only at
 the outer envelope, so a signed part nested inside `multipart/mixed` (for
 example, after a mailing list footer) shows no status. Inline (non-MIME) PGP is
-not recognized.
+not recognized. An OpenPGP signature part that carries its own signed text (an
+attached rather than detached signature) is **Invalid**, because it does not
+cover the part you read.
 
 **Decrypting.** Encrypted mail shows **Encrypted with S/MIME** or **Encrypted
 with OpenPGP** and a **Decrypt** button (also **Message → Decrypt Message**). Nothing is decrypted until you click
-it. gpg or the keychain may then ask for your passphrase. A signature inside
+it. gpg or the keychain may then ask for your passphrase. Whether an S/MIME
+message is encrypted comes from its CMS content type, not the sender's
+`smime-type` label, so a message labelled signed-data that is really
+encrypted still waits for **Decrypt**. A signature inside
 the encrypted part is checked too. The decrypted text and HTML stay in memory.
 They are never written to the archive, the search index, a blob, or a reader
 file: decrypted messages always use the native in-memory reader, even when
@@ -504,9 +511,12 @@ returns one error code for both.
 
 **Sending.** In the composer footer, the **No security** button cycles through
 S/MIME and OpenPGP. Choosing a protocol turns on **Sign**. **Encrypt**
-encrypts to every envelope recipient, including Bcc recipients, and to you, so
-the Sent copy stays readable. Bcc recipients' keys or certificates are
-therefore visible in the encrypted part to everyone who receives the message.
+encrypts to every To and Cc recipient and to you, so the Sent copy stays
+readable. Encrypted mail cannot have Bcc recipients: every recipient gets the
+same encrypted part, and it names each recipient's key ID (OpenPGP) or
+certificate (S/MIME), which would reveal them. GnuPG can hide key IDs but the
+Security framework cannot, so Moonmail refuses the send instead and asks you
+to send Bcc recipients a separate message.
 Signing and encryption happen on a worker thread before the message is frozen
 into the Outbox. Delivery and the Sent copy use exactly those protected bytes.
 A missing signing identity, a missing recipient certificate or key, or an

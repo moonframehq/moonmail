@@ -1,6 +1,6 @@
 //! OpenPGP through the user's own `gpg --batch`. Keys stay in their GnuPG home
 //! and gpg-agent; passphrases go to pinentry, never through Moonmail.
-//! Results come from machine-readable `--status-fd` lines, not exit codes or
+//! Results come from machine-readable `--status-file` lines, not exit codes or
 //! localized messages.
 use {
     crate::{
@@ -143,8 +143,8 @@ impl Gpg {
         })
     }
 
-    /// Addresses of every non-revoked user ID on the key.
-    fn addresses(&self, fingerprint: &str) -> Result<Vec<String>, GpgError> {
+    /// Addresses the key's user IDs bind; see [`bound_addresses`].
+    fn addresses(&self, fingerprint: &str, valid: bool) -> Result<Vec<String>, GpgError> {
         let mut command = self.command();
         command.args([
             "--with-colons",
@@ -153,18 +153,10 @@ impl Gpg {
             fingerprint,
         ]);
         let run = self.run(command, &[])?;
-        Ok(String::from_utf8_lossy(&run.stdout)
-            .lines()
-            .filter(|line| line.starts_with("uid:"))
-            .filter_map(|line| {
-                let fields: Vec<&str> = line.split(':').collect();
-                let validity = fields.get(1).copied().unwrap_or_default();
-                (validity != "r")
-                    .then(|| fields.get(9).map(|uid| unescape(uid)))
-                    .flatten()
-            })
-            .filter_map(|uid| email(&uid))
-            .collect())
+        Ok(bound_addresses(
+            &String::from_utf8_lossy(&run.stdout),
+            valid,
+        ))
     }
 
     fn verification(&self, status: &[String]) -> Result<Option<Verification>, GpgError> {
@@ -172,7 +164,12 @@ impl Gpg {
             return Ok(None);
         };
         let addresses = match &signature.fingerprint {
-            Some(fingerprint) => self.addresses(fingerprint)?,
+            Some(fingerprint) => {
+                self.addresses(fingerprint, signature.status == SignatureStatus::Valid)?
+            },
+            // Without VALIDSIG the user ID cannot be looked up, so a good
+            // signature binds no address.
+            None if signature.status == SignatureStatus::Valid => Vec::new(),
             None => email(&signature.signer).into_iter().collect(),
         };
         Ok(Some(Verification {
@@ -181,6 +178,31 @@ impl Gpg {
             addresses,
         }))
     }
+}
+
+/// Addresses of the user IDs in a `--with-colons` listing. Anyone can add a
+/// user ID to their own key, so for a good signature (`valid`) only user IDs
+/// that GnuPG's trust model holds valid count: fully (`f`), ultimately (`u`)
+/// or marginally (`m`). An untrusted signature binds nothing either way; its
+/// claimed, unrevoked and unexpired user IDs are shown for information only.
+fn bound_addresses(listing: &str, valid: bool) -> Vec<String> {
+    listing
+        .lines()
+        .filter(|line| line.starts_with("uid:"))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            let validity = fields.get(1).copied().unwrap_or_default();
+            let binds = if valid {
+                matches!(validity, "f" | "u" | "m")
+            } else {
+                !matches!(validity, "r" | "e" | "i")
+            };
+            binds
+                .then(|| fields.get(9).map(|uid| unescape(uid)))
+                .flatten()
+        })
+        .filter_map(|uid| email(&uid))
+        .collect()
 }
 
 struct Run {
@@ -301,6 +323,18 @@ impl Signature {
     }
 }
 
+/// Whether gpg checked a detached signature over the bytes it was given. A
+/// literal-data packet (`PLAINTEXT`) means the signature part carried its own
+/// signed text (an attached or inline signature), so the check covered that
+/// text and not the MIME part the reader shows. Current gpg refuses such input
+/// itself ("not a detached signature") with `FAILURE` or `NODATA` and no
+/// result, which is equally a signature that does not cover the part.
+fn is_detached(status: &[String]) -> bool {
+    let has = |keyword: &str| status.iter().any(|line| keyword_of(line) == keyword);
+    let result = Signature::parse(status).is_some();
+    !has("PLAINTEXT") && (result || !(has("FAILURE") || has("NODATA")))
+}
+
 /// gpg escapes `:` and control bytes in colon listings as `\xNN`.
 fn unescape(value: &str) -> String {
     let bytes = value.as_bytes();
@@ -341,6 +375,13 @@ impl Verifier for Gpg {
         let mut command = self.command();
         command.arg("--verify").arg(staged.path()).arg("-");
         let run = self.run(command, content)?;
+        if !is_detached(&run.status) {
+            return Ok(Verification {
+                status: SignatureStatus::Invalid,
+                signer: String::new(),
+                addresses: Vec::new(),
+            });
+        }
         self.verification(&run.status)?.ok_or(GpgError::NoResult)
     }
 }
@@ -479,6 +520,36 @@ mod tests {
             Signature::parse(&missing).is_some_and(|s| s.status == SignatureStatus::UnknownKey)
         );
         assert!(Signature::parse(&lines("DECRYPTION_OKAY")).is_none());
+    }
+
+    #[test]
+    fn signatures_carrying_their_own_text_are_not_detached() {
+        let good = "NEWSIG\nGOODSIG 1 Alice <a@example.test>\nTRUST_ULTIMATE 0 pgp";
+        assert!(is_detached(&lines(good)));
+        assert!(!is_detached(&lines(&format!(
+            "PLAINTEXT 62 0 embedded.txt\nPLAINTEXT_LENGTH 31\n{good}"
+        ))));
+        assert!(!is_detached(&lines("FAILURE gpg-exit 33554433")));
+        assert!(!is_detached(&lines("NODATA 1")));
+    }
+
+    #[test]
+    fn only_valid_user_ids_bind_addresses() {
+        let listing = "pub:u:255:22:K:1::::::scESC:\nuid:u::::1::H::Alice <alice@example.test>::::::::::0:\nuid:f::::1::H::Work <work@example.test>::::::::::0:\nuid:m::::1::H::m@example.test::::::::::0:\nuid:-::::1::H::Claimed <ceo@example.test>::::::::::0:\nuid:q::::1::H::q@example.test::::::::::0:\nuid:r::::1::H::Old <old@example.test>::::::::::0:\nuid:e::::1::H::e@example.test::::::::::0:";
+        assert_eq!(
+            bound_addresses(listing, true),
+            ["alice@example.test", "work@example.test", "m@example.test"]
+        );
+        assert_eq!(
+            bound_addresses(listing, false),
+            [
+                "alice@example.test",
+                "work@example.test",
+                "m@example.test",
+                "ceo@example.test",
+                "q@example.test"
+            ]
+        );
     }
 
     #[test]

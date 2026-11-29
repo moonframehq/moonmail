@@ -90,11 +90,17 @@ pub fn envelope(raw: &[u8]) -> Result<Envelope, StructureError> {
                 encrypted: true,
             })
         },
-        "application/pkcs7-mime" | "application/x-pkcs7-mime" => Ok(Envelope::Opaque {
-            protocol: Protocol::Smime,
-            payload: mailparse::parse_mail(raw)?.get_body_raw()?,
-            encrypted: param("smime-type").as_deref() != Some("signed-data"),
-        }),
+        "application/pkcs7-mime" | "application/x-pkcs7-mime" => {
+            // The `smime-type` parameter is the sender's claim; opening an
+            // enveloped structure uses a private key, so decide from the CMS
+            // content type itself.
+            let payload = mailparse::parse_mail(raw)?.get_body_raw()?;
+            Ok(Envelope::Opaque {
+                protocol: Protocol::Smime,
+                encrypted: !is_signed_data(&payload),
+                payload,
+            })
+        },
         _ => Ok(Envelope::Plain),
     }
 }
@@ -161,6 +167,29 @@ fn is_delimiter_tail(rest: &[u8]) -> bool {
     rest.iter().all(|byte| matches!(byte, b' ' | b'\t'))
 }
 
+/// `id-signedData` (1.2.840.113549.1.7.2), DER-encoded with its tag.
+const SIGNED_DATA: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+];
+
+/// Whether a CMS ContentInfo (RFC 5652 §3) carries SignedData. Anything else,
+/// including unparseable data, counts as encrypted, so it waits for consent.
+fn is_signed_data(der: &[u8]) -> bool {
+    let Some((&0x30, rest)) = der.split_first() else {
+        return false;
+    };
+    let Some((&length, rest)) = rest.split_first() else {
+        return false;
+    };
+    // Short form, BER indefinite (0x80), or long form with 1–4 length bytes.
+    let skip = match length {
+        0x81..=0x84 => usize::from(length & 0x7f),
+        _ => 0,
+    };
+    rest.get(skip..)
+        .is_some_and(|content| content.starts_with(SIGNED_DATA))
+}
+
 fn decoded(part: &[u8]) -> Result<Vec<u8>, StructureError> {
     Ok(mailparse::parse_mail(part)?.get_body_raw()?)
 }
@@ -214,6 +243,31 @@ mod tests {
             Envelope::Unsupported("application/x-other".into())
         );
         assert_eq!(envelope(b"Subject: plain\r\n\r\nbody")?, Envelope::Plain);
+        Ok(())
+    }
+
+    #[test]
+    fn smime_type_label_cannot_skip_decrypt_consent() -> Result<(), StructureError> {
+        use base64::Engine;
+        let message = |label: &str, der: &[u8]| {
+            format!(
+                "Content-Type: application/pkcs7-mime; smime-type={label}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                base64::engine::general_purpose::STANDARD.encode(der)
+            )
+        };
+        let enveloped = [
+            0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03,
+        ];
+        let signed = [&[0x30, 0x82, 0x01, 0x00][..], SIGNED_DATA].concat();
+        let encrypted = |raw: String| match envelope(raw.as_bytes()) {
+            Ok(Envelope::Opaque { encrypted, .. }) => Ok(encrypted),
+            Ok(other) => panic!("not opaque: {other:?}"),
+            Err(error) => Err(error),
+        };
+        // Enveloped data labelled signed-data still waits for Decrypt.
+        assert!(encrypted(message("signed-data", &enveloped))?);
+        assert!(!encrypted(message("enveloped-data", &signed))?);
+        assert!(encrypted(message("signed-data", b"garbage"))?);
         Ok(())
     }
 

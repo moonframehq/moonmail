@@ -273,3 +273,15 @@ fn encrypted_outgoing_mail_is_enveloped_for_every_recipient() -> Result {
     assert!(missing.is_err_and(|error| error.to_string().contains("carol@example.test")));
     Ok(())
 }
+
+/// The `smime-type` label is the sender's claim: enveloped data labelled
+/// signed-data still waits for Decrypt and never reaches a private key.
+#[test]
+fn mislabelled_enveloped_data_waits_for_decrypt() -> Result {
+    let raw = String::from_utf8(fixture("smime-encrypted.eml")?)?
+        .replace("smime-type=enveloped-data", "smime-type=signed-data");
+    let analysis = analyze(raw.as_bytes(), &alice(), &trusted()?, &no_gpg(), false)?;
+    assert!(analysis.report.encrypted && !analysis.report.decrypted);
+    assert!(analysis.content.is_none());
+    Ok(())
+}

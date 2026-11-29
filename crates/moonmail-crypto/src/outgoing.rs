@@ -5,6 +5,12 @@
 //!
 //! Sign-and-encrypt nests: the `multipart/signed` entity is encrypted, as
 //! RFC 8551 §3.7 and RFC 3156 §6.1 describe, for both protocols.
+//!
+//! Encryption refuses Bcc recipients. Each recipient's key ID (OpenPGP) or
+//! certificate issuer and serial (S/MIME) is readable in the one encrypted
+//! part every recipient gets, which would reveal them. GnuPG can hide key IDs
+//! but the Security framework cannot, and separate per-Bcc copies would need
+//! several Outbox entries for one draft.
 use {
     crate::{Encryptor, Protocol, Signer, structure::canonical},
     base64::Engine,
@@ -30,6 +36,11 @@ pub enum ProtectError<S: std::error::Error + 'static, E: std::error::Error + 'st
     Malformed,
     #[error("the message body is not 7-bit clean, so it cannot be signed safely")]
     EightBit,
+    #[error(
+        "encrypted mail cannot have Bcc recipients ({}): their keys would be visible to everyone it reaches. Send them a separate message",
+        .0.join(", ")
+    )]
+    Bcc(Vec<String>),
     #[error(transparent)]
     Sign(S),
     #[error(transparent)]
@@ -66,6 +77,10 @@ pub fn protect<S: Signer, E: Encryptor>(
         entity = signed_entity(protocol, &entity, &signature.bytes, &signature.micalg);
     }
     if protection.encrypt {
+        let bcc = hidden_recipients(&raw[..split + 2], sender, recipients);
+        if !bcc.is_empty() {
+            return Err(ProtectError::Bcc(bcc));
+        }
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len() + 1);
         for address in recipients.iter().map(String::as_str).chain([sender]) {
             if !targets
@@ -84,6 +99,38 @@ pub fn protect<S: Signer, E: Encryptor>(
     message.extend_from_slice(b"MIME-Version: 1.0\r\n");
     message.extend_from_slice(&entity);
     Ok(message)
+}
+
+/// Envelope recipients that no To or Cc header names, other than the sender.
+fn hidden_recipients(headers: &[u8], sender: &str, recipients: &[String]) -> Vec<String> {
+    let mut visible: Vec<String> = Vec::new();
+    if let Ok((fields, _)) = mailparse::parse_headers(headers) {
+        for field in fields.iter().filter(|field| {
+            let key = field.get_key_ref();
+            key.eq_ignore_ascii_case("to") || key.eq_ignore_ascii_case("cc")
+        }) {
+            if let Ok(list) = mailparse::addrparse_header(field) {
+                for address in list.iter() {
+                    match address {
+                        mailparse::MailAddr::Single(info) => visible.push(info.addr.clone()),
+                        mailparse::MailAddr::Group(group) => {
+                            visible.extend(group.addrs.iter().map(|info| info.addr.clone()));
+                        },
+                    }
+                }
+            }
+        }
+    }
+    recipients
+        .iter()
+        .filter(|address| {
+            !address.eq_ignore_ascii_case(sender)
+                && !visible
+                    .iter()
+                    .any(|known| known.trim().eq_ignore_ascii_case(address.trim()))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Routing headers, and the content headers + blank line + body as one entity.
@@ -186,5 +233,73 @@ fn encrypted_entity(protocol: Protocol, ciphertext: &[u8]) -> Vec<u8> {
             out.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
             out
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crate::DetachedSignature, std::cell::Cell};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("unused")]
+    struct Never;
+
+    #[derive(Default)]
+    struct Recorder(Cell<bool>);
+
+    impl Signer for Recorder {
+        type Error = Never;
+        fn sign_detached(&self, _: &str, _: &[u8]) -> Result<DetachedSignature, Never> {
+            Ok(DetachedSignature {
+                bytes: b"SIG".to_vec(),
+                micalg: "sha-256".into(),
+            })
+        }
+    }
+
+    impl Encryptor for Recorder {
+        type Error = Never;
+        fn encrypt(&self, _: &[String], content: &[u8]) -> Result<Vec<u8>, Never> {
+            self.0.set(true);
+            Ok(content.to_vec())
+        }
+    }
+
+    const RAW: &[u8] = b"From: a@example.test\r\nTo: Bob <b@example.test>\r\nCc: c@example.test, Team: d@example.test;\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\nbody\r\n";
+
+    fn run(recipients: &[&str]) -> (Result<Vec<u8>, ProtectError<Never, Never>>, bool) {
+        let engine = Recorder::default();
+        let recipients: Vec<String> = recipients.iter().map(|a| (*a).to_owned()).collect();
+        let protection = Protection {
+            protocol: Some(Protocol::OpenPgp),
+            sign: true,
+            encrypt: true,
+        };
+        let result = protect(
+            RAW,
+            "a@example.test",
+            &recipients,
+            protection,
+            &engine,
+            &engine,
+        );
+        (result, engine.0.get())
+    }
+
+    #[test]
+    fn encryption_refuses_bcc_recipients_before_encrypting() {
+        let (result, encrypted) = run(&["b@example.test", "hidden@example.test", "C@example.test"]);
+        assert!(!encrypted);
+        assert!(
+            matches!(result, Err(ProtectError::Bcc(ref bcc)) if bcc == &["hidden@example.test"])
+        );
+        // To, Cc, group members and the sender's own Bcc copy are not hidden.
+        let (result, encrypted) = run(&[
+            "b@example.test",
+            "c@example.test",
+            "d@example.test",
+            "a@example.test",
+        ]);
+        assert!(result.is_ok() && encrypted);
     }
 }

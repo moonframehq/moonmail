@@ -234,3 +234,32 @@ fn missing_recipient_key_fails_the_send() -> Result {
     assert!(unsigned.is_err_and(|error| error.to_string().contains("secret key")));
     Ok(())
 }
+
+/// An attached signature in the signature part signs its own embedded text,
+/// not the MIME part the reader shows, so it must never count as valid.
+#[test]
+fn attached_signature_in_signature_part_is_invalid() -> Result {
+    let Some(keys) = keys()? else { return Ok(()) };
+    let embedded = keys.alice.directory.path().join("embedded.txt");
+    std::fs::write(&embedded, "Text the signer really signed.\r\n")?;
+    let attached = keys.alice.gpg(&[
+        "--armor",
+        "--local-user",
+        "alice@example.test",
+        "--output",
+        "-",
+        "--sign",
+        &embedded.to_string_lossy(),
+    ])?;
+    let raw = [
+        b"From: Alice Example <alice@example.test>\r\nTo: bob@example.test\r\nSubject: Forged\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nText an attacker substituted.\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n".as_slice(),
+        &attached,
+        b"\r\n--b--\r\n",
+    ]
+    .concat();
+    assert_eq!(
+        verdict(&raw, &alice(), &keys.alice.engine())?,
+        Verdict::Invalid
+    );
+    Ok(())
+}
