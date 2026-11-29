@@ -1251,3 +1251,68 @@ fn live_workers_push_flush_and_pause_independently() -> Result {
     until(|| server.idle_counts() == (6, 6))?;
     Ok(())
 }
+
+#[test]
+fn focusing_a_folder_syncs_it_in_manual_mode_without_syncing_other_folders() -> Result {
+    use {
+        moonmail_core::MailQuery,
+        moonmail_network::{LiveAccount, LiveStatus},
+        std::time::{Duration, Instant},
+    };
+    let fixture = Fixture::new(false, true)?;
+    let peer = fixture.peer(0, TlsMode::Implicit)?;
+    let mut probe = fixture.incoming(&peer)?;
+    let archive_raw = b"Subject: Archived folder item\r\nMessage-ID: <cm@moonmail.test>\r\nFrom: sender@moonmail.test\r\nTo: alice@moonmail.test\r\n\r\nFolder body\r\n";
+    let inbox_raw = b"Subject: Unsynced inbox\r\nMessage-ID: <in@moonmail.test>\r\nFrom: sender@moonmail.test\r\nTo: alice@moonmail.test\r\n\r\nInbox body\r\n";
+    probe.append_sent("Archive", archive_raw)?;
+    probe.append_sent("INBOX", inbox_raw)?;
+
+    let archive = Archive::open(peer.root.path())?;
+    let inbox_id = archive.mailbox(&peer.account.email, "INBOX")?;
+    let archive_id = archive.mailbox(&peer.account.email, "Archive")?;
+
+    let imap = fixture.imap.clone();
+    let secret = peer.secret.clone();
+    let live = LiveAccount::start_with(
+        peer.root.path().to_owned(),
+        peer.account.clone(),
+        0,
+        move |a| RustImap::connect_with_tls(a, &secret, &imap),
+    )?;
+    fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready()? {
+            assert!(Instant::now() < end, "timed out waiting for focused sync");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+    until(|| Ok(live.events().any(|s| matches!(s, LiveStatus::Manual))))?;
+    live.focus("Archive");
+    until(|| {
+        let rows = archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(archive_id),
+                    ..Default::default()
+                },
+                10,
+            )?
+            .rows;
+        Ok(rows.len() == 1)
+    })?;
+    // Manual-mode folder focus syncs only the selected folder, not the whole account.
+    assert!(
+        archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(inbox_id),
+                    ..Default::default()
+                },
+                10,
+            )?
+            .rows
+            .is_empty()
+    );
+    Ok(())
+}

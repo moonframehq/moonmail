@@ -81,12 +81,17 @@ impl Workers {
                     .any(|(email, _)| *email == account.email)
             {
                 let worker = LiveAccount::start(root.to_owned(), account.clone(), minutes)?;
+                let manual = minutes == 0 && account.mailbox_schedules.values().all(|m| *m == 0);
                 self.accounts.insert(
                     account.email.clone(),
                     Connection {
                         account,
                         worker,
-                        status: LiveStatus::Syncing,
+                        status: if manual {
+                            LiveStatus::Manual
+                        } else {
+                            LiveStatus::Syncing
+                        },
                     },
                 );
             }
@@ -97,6 +102,16 @@ impl Workers {
     pub fn flush(&self, account: &str) {
         if let Some(connection) = self.accounts.get(account) {
             connection.worker.flush();
+        }
+    }
+
+    /// Prioritize syncing the user's selected folder on its account worker.
+    pub fn focus(&self, account: &str, folder: &str) {
+        if self.paused {
+            return;
+        }
+        if let Some(connection) = self.accounts.get(account) {
+            connection.worker.focus(folder);
         }
     }
 
@@ -116,6 +131,15 @@ impl Workers {
 
     pub fn running(&self) -> bool {
         !self.paused && !self.accounts.is_empty()
+    }
+
+    /// True while at least one live account worker is actively syncing.
+    pub fn active(&self) -> bool {
+        !self.paused
+            && self
+                .accounts
+                .values()
+                .any(|c| !c.worker.finished() && matches!(c.status, LiveStatus::Syncing))
     }
 
     pub fn label(&self) -> String {
@@ -209,8 +233,27 @@ impl Mail {
                 "Every account is offline; take one online in Internet Accounts"
             }
         );
-        for connection in self.workers.accounts.values() {
+        self.focus_current_folder()?;
+        for connection in self.workers.accounts.values_mut() {
+            connection.status = LiveStatus::Syncing;
             connection.worker.sync();
+        }
+        Ok(())
+    }
+
+    pub(super) fn focus_current_folder(&self) -> Result<()> {
+        if !self.workers.running() {
+            return Ok(());
+        }
+        let Some(id) = self.query.mailbox else {
+            return Ok(());
+        };
+        if let Some(folder) = self
+            .sidebar_mailboxes()?
+            .into_iter()
+            .find(|folder| folder.id == id && folder.selectable && folder.sync_enabled)
+        {
+            self.workers.focus(&folder.account, &folder.name);
         }
         Ok(())
     }
@@ -285,6 +328,98 @@ mod tests {
         reopened.initialize()?;
         assert!(reopened.workers.paused);
         assert!(reopened.workers.accounts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_a_folder_wakes_only_its_account_worker_and_respects_pause() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = Archive::open(dir.path())?;
+        let target = archive.mailbox("you@example.com", "cardinalmercier")?;
+        let other = archive.mailbox("other@example.org", "Projects")?;
+        drop(archive);
+        let mut mail = Mail::new(dir.path().into(), true);
+        mail.initialize()?;
+        let (attempt, calls) = mpsc::channel();
+        for email in ["you@example.com", "other@example.org"] {
+            let account = Account::fastmail(email)?;
+            let attempt = attempt.clone();
+            let worker =
+                LiveAccount::start_with(dir.path().into(), account.clone(), 0, move |account| {
+                    let _ = attempt.send(account.email.clone());
+                    Err(moonmail_network::Error::Invalid(
+                        "Synthetic login rejection",
+                    ))
+                })?;
+            mail.workers.accounts.insert(
+                email.to_owned(),
+                Connection {
+                    account,
+                    worker,
+                    status: LiveStatus::Manual,
+                },
+            );
+        }
+        mail.handle(data(json!({"action":"folder","id":target})))?;
+        assert_eq!(
+            calls.recv_timeout(Duration::from_secs(2))?,
+            "you@example.com"
+        );
+        assert!(calls.recv_timeout(Duration::from_millis(200)).is_err());
+        mail.handle(data(json!({"action":"cancel_sync"})))?;
+        mail.handle(data(json!({"action":"folder","id":other})))?;
+        assert!(calls.recv_timeout(Duration::from_millis(250)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_toolbar_icon_spins_only_while_a_worker_is_actively_syncing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &FileBlobs::new(dir.path()))?;
+        let mut mail = Mail::new(dir.path().into(), true);
+        mail.initialize()?;
+        let account = Account::fastmail("you@example.com")?;
+        let worker = LiveAccount::start_with(dir.path().into(), account.clone(), 0, |_| {
+            Err(moonmail_network::Error::Invalid(
+                "Synthetic login rejection",
+            ))
+        })?;
+        mail.workers.accounts.insert(
+            account.email.clone(),
+            Connection {
+                account,
+                worker,
+                status: LiveStatus::Idle,
+            },
+        );
+        assert!(mail.workers.running());
+        assert!(!mail.workers.active());
+        let mut workspace = super::super::tests::ui_workspace()?;
+        let render = |workspace: &mut moonframe::moonframe_core::Workspace,
+                      snapshot: serde_json::Value|
+         -> Result<String> {
+            workspace.set_host("mail", data(snapshot));
+            let shell = workspace.shell();
+            let diagnostics = shell.view_diagnostics("shell");
+            anyhow::ensure!(diagnostics.is_empty(), "{diagnostics:?}");
+            Ok(format!("{:?}", shell.view().context("No shell view")?))
+        };
+        let idle_tree = render(&mut workspace, mail.snapshot()?)?;
+        assert!(idle_tree.contains("refresh-cw"));
+        assert!(!idle_tree.contains("spin: true"));
+
+        if let Some(connection) = mail.workers.accounts.get_mut("you@example.com") {
+            connection.status = LiveStatus::Syncing;
+        }
+        assert!(mail.workers.active());
+        let active_snapshot = mail.snapshot()?;
+        assert_eq!(active_snapshot["sync_active"], true);
+        let active_tree = render(&mut workspace, active_snapshot)?;
+        assert!(active_tree.contains("spin: true"));
+        assert!(active_tree.contains("Syncing…"));
+
+        mail.workers.pause();
+        assert!(!mail.workers.active());
         Ok(())
     }
 }

@@ -7,8 +7,8 @@ use {
     std::{
         path::{Path, PathBuf},
         sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering},
             mpsc,
         },
         thread::{self, JoinHandle},
@@ -17,10 +17,11 @@ use {
 };
 
 const NONE: u8 = 0;
-const FLUSH: u8 = 1;
-const SYNC: u8 = 2;
-const PAUSE: u8 = 3;
-const STOP: u8 = 4;
+const FOCUS: u8 = 1;
+const FLUSH: u8 = 2;
+const SYNC: u8 = 3;
+const PAUSE: u8 = 4;
+const STOP: u8 = 5;
 
 #[derive(Debug)]
 pub enum LiveStatus {
@@ -40,6 +41,9 @@ struct Control {
     minutes: AtomicU16,
     /// The user asked for the next pass with Sync: it ignores mailbox schedules.
     requested: AtomicBool,
+    /// The mailbox the user is currently viewing, prioritized over background backfill.
+    focused: Mutex<Option<String>>,
+    focus_generation: AtomicU64,
     events: mpsc::Sender<LiveStatus>,
 }
 
@@ -74,6 +78,8 @@ impl LiveAccount {
             )),
             minutes: AtomicU16::new(minutes),
             requested: AtomicBool::new(false),
+            focused: Mutex::new(None),
+            focus_generation: AtomicU64::new(0),
             events,
         });
         let owner = control.clone();
@@ -107,7 +113,25 @@ impl LiveAccount {
         if self
             .control
             .command
-            .compare_exchange(NONE, FLUSH, Ordering::AcqRel, Ordering::Acquire)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < FLUSH).then_some(FLUSH)
+            })
+            .is_ok()
+        {
+            self.wake();
+        }
+    }
+    /// Prioritize syncing `folder`: preempts background backfill during a pass
+    /// and refreshes the folder right away when the worker is Idle, Waiting, or Manual.
+    pub fn focus(&self, folder: impl Into<String>) {
+        if let Ok(mut guard) = self.control.focused.lock() {
+            *guard = Some(folder.into());
+        }
+        self.control.focus_generation.fetch_add(1, Ordering::AcqRel);
+        if self
+            .control
+            .command
+            .compare_exchange(NONE, FOCUS, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             self.wake();
@@ -124,7 +148,13 @@ impl LiveAccount {
         }
     }
     fn signal(&self, command: u8) {
-        self.control.command.store(command, Ordering::Release);
+        // STOP is terminal: never let a concurrent sync/pause overwrite it.
+        let _ = self
+            .control
+            .command
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current != STOP).then_some(command)
+            });
         self.wake();
     }
 }
@@ -141,6 +171,9 @@ impl Drop for LiveAccount {
 impl Control {
     fn command(&self) -> u8 {
         self.command.load(Ordering::Acquire)
+    }
+    fn focused_folder(&self) -> Option<String> {
+        self.focused.lock().ok().and_then(|guard| guard.clone())
     }
     fn emit(&self, status: LiveStatus) {
         let _ = self.events.send(status);
@@ -270,11 +303,6 @@ impl Control {
         failures: &mut u32,
         refreshes: &mut crate::mailbox_schedule::Refreshes,
     ) -> Result<()> {
-        self.command
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < PAUSE).then_some(NONE)
-            })
-            .ok();
         if self.command() >= PAUSE {
             return Ok(());
         }
@@ -287,6 +315,7 @@ impl Control {
         let idle = imap.session.capabilities()?.has_str("IDLE");
         let mut archive = Archive::open(root)?;
         archive.invalidate_jmap(&account.email)?;
+        let mut inbox_to_watch = None;
         loop {
             if self.command() == FLUSH {
                 thread::sleep(Duration::from_millis(200));
@@ -301,34 +330,74 @@ impl Control {
             };
             self.emit(LiveStatus::Syncing);
             let requested = self.requested.swap(false, Ordering::AcqRel);
-            // Nothing woke the worker but its wait ending: a timer pass.
-            let trigger = if requested {
-                crate::mailbox_schedule::Trigger::Requested
-            } else if previous == NONE && !first {
-                crate::mailbox_schedule::Trigger::Timer
-            } else {
-                crate::mailbox_schedule::Trigger::Other
-            };
-            first = false;
-            let minutes = self.minutes.load(Ordering::Acquire);
-            let result = crate::sync::sync_session(
-                root,
-                account,
-                &mut imap,
-                &mut archive,
-                |_| {},
-                || self.command() >= PAUSE,
-                || self.command() == FLUSH,
-                &mut crate::mailbox_schedule::Pass::scheduled(refreshes, trigger, minutes),
-            );
-            if matches!(result, Err(Error::Cancelled)) {
-                // The interrupted Sync still owes the user a complete pass.
-                if requested {
-                    self.requested.store(true, Ordering::Release);
+            if previous == FOCUS && !requested {
+                first = false;
+                let generation = self.focus_generation.load(Ordering::Acquire);
+                if let Some(folder) = self.focused_folder()
+                    && archive
+                        .mailbox_sync_target(&account.email, &folder)?
+                        .is_some()
+                {
+                    let result = crate::sync::sync_folder(
+                        &mut imap,
+                        account,
+                        &mut archive,
+                        &moonmail_store::FileBlobs::new(root),
+                        &folder,
+                        |_| {},
+                        || {
+                            self.command() >= FLUSH
+                                || self.focus_generation.load(Ordering::Acquire) != generation
+                        },
+                    );
+                    match result {
+                        Ok((0, _)) => refreshes.mark(&folder),
+                        Ok((n, _)) => return Err(Error::IncompleteSync(n)),
+                        Err(crate::SyncError::Cancelled) => {
+                            if self.focus_generation.load(Ordering::Acquire) != generation {
+                                let _ = self.command.compare_exchange(
+                                    NONE,
+                                    FOCUS,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            }
+                            continue;
+                        },
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-                continue;
+            } else {
+                // Nothing woke the worker but its wait ending: a timer pass.
+                let trigger = if requested {
+                    crate::mailbox_schedule::Trigger::Requested
+                } else if previous == NONE && !first {
+                    crate::mailbox_schedule::Trigger::Timer
+                } else {
+                    crate::mailbox_schedule::Trigger::Other
+                };
+                first = false;
+                let minutes = self.minutes.load(Ordering::Acquire);
+                let result = crate::sync::sync_session(
+                    root,
+                    account,
+                    &mut imap,
+                    &mut archive,
+                    |_| {},
+                    || self.command() >= PAUSE,
+                    || self.command() == FLUSH,
+                    || self.focused_folder(),
+                    &mut crate::mailbox_schedule::Pass::scheduled(refreshes, trigger, minutes),
+                );
+                if matches!(result, Err(Error::Cancelled)) {
+                    // The interrupted Sync still owes the user a complete pass.
+                    if requested {
+                        self.requested.store(true, Ordering::Release);
+                    }
+                    continue;
+                }
+                inbox_to_watch = result?;
             }
-            let inbox_to_watch = result?;
             // Folder scans and Sent-copy work may have selected another mailbox.
             // Reconcile INBOX once when entering IDLE to cover arrivals during that work.
             imap.session.take_all_unsolicited().for_each(drop);
@@ -347,7 +416,7 @@ impl Control {
                 }
                 continue;
             };
-            if idle && let Some(inbox) = inbox_to_watch {
+            if idle && let Some(inbox) = inbox_to_watch.as_deref() {
                 let end = Instant::now() + interval;
                 while self.command() == NONE && Instant::now() < end {
                     if changed {
@@ -357,7 +426,7 @@ impl Control {
                             account,
                             &mut archive,
                             &moonmail_store::FileBlobs::new(root),
-                            &inbox,
+                            inbox,
                             |_| {},
                             || self.command() != NONE,
                         ) {
@@ -394,6 +463,7 @@ fn mailbox_changed(response: UnsolicitedResponse) -> bool {
         response,
         UnsolicitedResponse::Exists(_)
             | UnsolicitedResponse::Expunge(_)
+            | UnsolicitedResponse::Vanished { .. }
             | UnsolicitedResponse::Fetch { .. }
             | UnsolicitedResponse::Bye { .. }
     )
@@ -412,5 +482,27 @@ mod tests {
             [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|n| reconnect_delay(n).as_secs()),
             [30, 60, 120, 240, 480, 900, 900, 900]
         );
+    }
+
+    #[test]
+    fn stop_command_is_monotonic() {
+        let (tx, _rx) = mpsc::channel();
+        let live = LiveAccount {
+            control: Arc::new(Control {
+                command: Arc::new(AtomicU8::new(NONE)),
+                requested: AtomicBool::new(false),
+                minutes: AtomicU16::new(5),
+                focused: Mutex::new(None),
+                focus_generation: AtomicU64::new(0),
+                events: tx,
+            }),
+            events: mpsc::channel().1,
+            worker: None,
+        };
+        live.stop();
+        live.sync();
+        live.pause();
+        live.flush();
+        assert_eq!(live.control.command(), STOP);
     }
 }

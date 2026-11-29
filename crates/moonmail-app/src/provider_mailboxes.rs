@@ -22,6 +22,8 @@ pub(super) struct Boxes {
     flagged: ScopeCount,
     /// Sidebar folders as the worker last counted them.
     folders: Option<Vec<moonmail_core::Mailbox>>,
+    counts_applied: u64,
+    folders_applied: u64,
     smart: Vec<(i64, ScopeCount)>,
     smart_at: Option<Instant>,
     lists: Vec<MailingList>,
@@ -30,6 +32,26 @@ pub(super) struct Boxes {
 }
 
 impl Mail {
+    fn count_scope_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        format!(
+            "{:?}-{:?}-{}-{:?}-{}-{}-{}-{}-{:?}-{:?}",
+            self.query.mailbox,
+            self.query.account,
+            self.query.unified_inbox,
+            self.query.filter,
+            self.query.threaded,
+            self.query.unread_only,
+            self.query.search_matches,
+            self.search,
+            self.active_saved_search,
+            self.partition_selection,
+        )
+        .hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Recount the list scope. Called after every page refresh, so the header
     /// and the list can never describe different scopes.
     pub(super) fn count_scope(&mut self) -> Result<()> {
@@ -39,6 +61,7 @@ impl Mail {
             self.counts_generation += 1;
             let request = background::CountRequest {
                 generation: self.counts_generation,
+                scope: self.count_scope_key(),
                 query: self.query.clone(),
                 flagged: self.preferences.badges.menu_bar,
             };
@@ -70,15 +93,18 @@ impl Mail {
         Ok(())
     }
 
-    /// Take the latest counts from the worker; older generations are stale.
+    /// Take newer counts for the active scope; replies from a different
+    /// folder/filter/search are ignored, while live sync refreshes keep landing.
     pub(super) fn apply_counts(
         &mut self,
         generation: u64,
+        scope: u64,
         result: std::result::Result<background::Counts, String>,
     ) -> bool {
-        if generation != self.counts_generation {
+        if scope != self.count_scope_key() || generation <= self.boxes.counts_applied {
             return false;
         }
+        self.boxes.counts_applied = generation;
         match result {
             Ok(counts) => {
                 let changed = (counts.scope, counts.all, counts.flagged)
@@ -95,15 +121,17 @@ impl Mail {
         }
     }
 
-    /// Take the worker's sidebar folders; older generations are stale.
+    /// Take newer sidebar folder counts from the worker; folder counts do not
+    /// depend on the active list scope, so sync refreshes always land.
     pub(super) fn apply_folders(
         &mut self,
         generation: u64,
         result: std::result::Result<Vec<moonmail_core::Mailbox>, String>,
     ) -> bool {
-        if generation != self.counts_generation {
+        if generation <= self.boxes.folders_applied {
             return false;
         }
+        self.boxes.folders_applied = generation;
         match result {
             Ok(folders) => {
                 let changed = self.boxes.folders.as_ref() != Some(&folders);
@@ -393,8 +421,7 @@ impl Mail {
         if let Some(id) = self.query.mailbox
             && !self.demo
             && let Some(folder) = self
-                .archive()?
-                .mailboxes()?
+                .sidebar_mailboxes()?
                 .into_iter()
                 .find(|folder| folder.id == id)
             && folder.account != "local"
@@ -687,6 +714,82 @@ mod tests {
         mail.handle(data(request.clone()))?;
         request["account"] = json!("other@example.org");
         assert!(mail.handle(data(request)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn counts_and_folders_update_during_sync_while_rejecting_stale_scopes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let inbox = archive.mailbox("you@example.com", "INBOX")?;
+        let folder = archive.mailbox("you@example.com", "cardinalmercier")?;
+        add(&mut archive, dir.path(), inbox, 1, "")?;
+        drop(archive);
+        let mut mail = Mail::new(dir.path().to_owned(), true);
+        mail.initialize()?;
+        mail.handle(data(json!({"action":"folder","id":folder})))?;
+        let folder_scope = mail.count_scope_key();
+        // Simulate newer generations already queued by live sync ticks.
+        mail.counts_generation = 10;
+        assert!(mail.apply_counts(
+            5,
+            folder_scope,
+            Ok(background::Counts {
+                scope: ScopeCount {
+                    total: 42,
+                    total_more: false,
+                    unread: 3,
+                    unread_more: false,
+                },
+                all: ScopeCount {
+                    total: 43,
+                    total_more: false,
+                    unread: 4,
+                    unread_more: false,
+                },
+                flagged: ScopeCount::default(),
+            }),
+        ));
+        assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
+        // An older generation is ignored.
+        assert!(!mail.apply_counts(
+            4,
+            folder_scope,
+            Ok(background::Counts {
+                scope: ScopeCount {
+                    total: 1,
+                    total_more: false,
+                    unread: 0,
+                    unread_more: false,
+                },
+                all: ScopeCount::default(),
+                flagged: ScopeCount::default(),
+            }),
+        ));
+        assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
+        // Folder counts update even when a newer count generation is in flight.
+        let mut updated = mail.archive()?.mailboxes()?;
+        if let Some(box_row) = updated.iter_mut().find(|m| m.id == folder) {
+            box_row.total = 42;
+            box_row.unread = 3;
+        }
+        assert!(mail.apply_folders(5, Ok(updated)));
+        // Switching scope rejects any reply carrying the previous folder's scope.
+        mail.handle(data(json!({"action":"folder","id":inbox})))?;
+        assert!(!mail.apply_counts(
+            11,
+            folder_scope,
+            Ok(background::Counts {
+                scope: ScopeCount {
+                    total: 99,
+                    total_more: false,
+                    unread: 9,
+                    unread_more: false,
+                },
+                all: ScopeCount::default(),
+                flagged: ScopeCount::default(),
+            }),
+        ));
         Ok(())
     }
 }

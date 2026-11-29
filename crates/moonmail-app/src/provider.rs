@@ -346,8 +346,12 @@ impl Mail {
         let mut changed = false;
         for reply in replies {
             match reply {
-                background::Reply::Counts { generation, result } => {
-                    changed |= self.apply_counts(generation, result);
+                background::Reply::Counts {
+                    generation,
+                    scope,
+                    result,
+                } => {
+                    changed |= self.apply_counts(generation, scope, result);
                 },
                 background::Reply::Related { generation, result } => {
                     changed |= self.apply_related(generation, result);
@@ -580,6 +584,7 @@ impl Mail {
         snapshot["outbox_pending_count"] = json!(archive.outbox_pending_count()?);
         snapshot["outbox_count"] = json!(archive.outbox_count()?);
         snapshot["syncing"] = json!(self.workers.running());
+        snapshot["sync_active"] = json!(self.workers.active());
         snapshot["account_sync_status"] = json!(self.workers.details());
         snapshot["sync_schedule"] = json!(self.workers.label());
         snapshot["saved_searches"] = json!(archive.saved_searches()?);
@@ -1066,14 +1071,17 @@ impl Mail {
                     .flatten()
                     .filter(|id| *id > 0);
                 let account = (action == "account").then(|| text("account"));
+                let mut focused_folder = None;
                 if let Some(id) = mailbox {
-                    anyhow::ensure!(
-                        self.archive()?
-                            .mailboxes()?
-                            .iter()
-                            .any(|folder| folder.id == id && folder.selectable),
-                        "This folder is no longer available"
-                    );
+                    let folder = self
+                        .archive()?
+                        .mailboxes()?
+                        .into_iter()
+                        .find(|folder| folder.id == id && folder.selectable)
+                        .context("This folder is no longer available")?;
+                    if folder.sync_enabled {
+                        focused_folder = Some((folder.account, folder.name));
+                    }
                 }
                 if let Some(account) = &account {
                     anyhow::ensure!(
@@ -1088,6 +1096,9 @@ impl Mail {
                 self.query.mailbox = mailbox;
                 self.query.account = account;
                 self.query.filter = ViewFilter::All;
+                if let Some((account, name)) = focused_folder {
+                    self.workers.focus(&account, &name);
+                }
                 self.set_search(String::new(), None, false)?;
                 if self.selected.as_ref().is_some_and(|detail| {
                     !self.page.rows.iter().any(|row| row.id == detail.summary.id)
