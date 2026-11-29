@@ -33,9 +33,12 @@ grows with the archive runs on threads with their own database connections:
 list and sidebar counts, the Correspondence or Reply Thread page, attachment
 and image decoding for originals over 1 MiB, and the one-time List-Id index of
 older mail. Their results appear on the provider's next tick, at most 100 ms
-later, with the counts adjusted at once for the message just read. Database
-reads never take the write lock, so a sync, an import or an agent writing
-mail does not hold up a click.
+later. Opening an already-read message keeps the cached counts. Opening an
+unread message updates the affected folder, list, All Messages and Inbox
+counts immediately. Filtered, capped or still-loading counts can need a
+background recount. SQLite uses WAL and deferred transactions for reading
+Correspondence and saved searches. Marking a message read is a durable write
+and can still wait for another writer.
 
 Every step on the click path is timed. Any step on the provider thread slower
 than 16 ms is logged as a warning with its breakdown, whatever the log level:

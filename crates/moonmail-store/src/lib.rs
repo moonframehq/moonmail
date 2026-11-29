@@ -66,7 +66,7 @@ pub use {
     moves::{MoveOperation, MoveTarget},
     msgvault::{MsgvaultAccount, MsgvaultChange, MsgvaultState},
     mute::MuteOutcome,
-    operations::PendingFlag,
+    operations::{PendingFlag, ReadChange},
     outbox::{OutboxItem, OutboxPage},
     partitions::{PartitionBucket, PartitionField, PartitionPage},
     recipient_suggestions::{RecipientSuggestion, SUGGESTION_WINDOW},

@@ -280,6 +280,11 @@ impl Mail {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        self.refresh_page()?;
+        self.count_scope()
+    }
+
+    fn refresh_page(&mut self) -> Result<()> {
         if let Some(id) = self.active_saved_search {
             let (saved, mut predicate) = self.archive()?.resolve_search(id)?;
             let field = self.archive()?.search_partition(id)?;
@@ -325,7 +330,7 @@ impl Mail {
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
-        self.count_scope()
+        Ok(())
     }
 
     /// Start the query worker; on failure everything keeps working inline.
@@ -346,8 +351,12 @@ impl Mail {
         let mut changed = false;
         for reply in replies {
             match reply {
-                background::Reply::Counts { generation, result } => {
-                    changed |= self.apply_counts(generation, result);
+                background::Reply::Counts {
+                    generation,
+                    scope,
+                    result,
+                } => {
+                    changed |= self.apply_counts(generation, scope, result);
                 },
                 background::Reply::Related { generation, result } => {
                     changed |= self.apply_related(generation, result);
@@ -387,17 +396,12 @@ impl Mail {
         anchor: bool,
         laps: &mut crate::perf::Laps,
     ) -> Result<()> {
-        if self.preferences.mark_read && !self.archive()?.has_pending_move(id)? {
-            let was_unread = self
-                .archive()?
-                .live_summary(id)?
-                .is_some_and(|summary| summary.unread);
-            self.archive_mut()?.set_flag(id, "seen", true)?;
+        let mut recount = false;
+        if self.preferences.mark_read
+            && let Some(change) = self.archive_mut()?.mark_opened(id)?
+        {
+            recount = !self.counted_read(id, &change);
             self.flush_messages(&[id])?;
-            if was_unread {
-                // Shown at once; the background recount confirms it.
-                self.counted_read(id);
-            }
         }
         laps.lap("mark read");
         let detail = self.archive()?.detail(id)?;
@@ -440,7 +444,11 @@ impl Mail {
             }
             self.anchor = Some(id);
         }
-        self.refresh()
+        self.refresh_page()?;
+        if recount {
+            self.count_scope()?;
+        }
+        Ok(())
     }
 
     fn clear_reader(&mut self) {
@@ -505,7 +513,7 @@ impl Mail {
         snapshot["action_scope"] = json!(self.action_scope());
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
-        snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
+        snapshot["inbox_unread"] = json!(self.inbox_count()?);
         snapshot["scrambled"] = json!(self.scrambled);
         snapshot["account"] = json!(self.query.account);
         snapshot["msgvault_accounts"] =

@@ -13,7 +13,39 @@ pub struct PendingFlag {
     pub value: bool,
 }
 
+/// Contributions removed from cached counters by a committed seen transition.
+pub struct ReadChange {
+    pub folders: Vec<(i64, u64)>,
+    pub all: bool,
+    pub inbox: bool,
+}
+
 impl Archive {
+    /// Opening read mail needs no write reservation or remote flag operation.
+    pub fn mark_opened(&mut self, id: MessageId) -> Result<Option<ReadChange>> {
+        if self.unread_locations(id)?.is_empty() {
+            return Ok(None);
+        }
+        // Recheck under the writer reservation. A concurrent reader or sync
+        // may already have consumed the unread transition.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let folders = self.unread_locations(id)?;
+        if folders.is_empty() || self.has_pending_move(id)? {
+            return Ok(None);
+        }
+        let (all, inbox) = self.unread_membership(id)?;
+        set_message_flag(&tx, id, "seen", true)?;
+        tx.commit()?;
+        Ok(Some(ReadChange {
+            folders,
+            all,
+            inbox,
+        }))
+    }
+
     /// Set a flag for up to 100 explicit live messages and all their occurrences.
     /// One invalid/moving message aborts the entire selection and its remote
     /// intents. A grouped representative does not imply its hidden replies.

@@ -27,12 +27,15 @@ const BACKFILL_BATCH: usize = 500;
 
 pub(super) struct CountRequest {
     pub generation: u64,
+    pub scope: u64,
     pub query: MailQuery,
+    pub predicate: Option<moonmail_core::MailPredicate>,
     pub flagged: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Counts {
+    pub inbox: u64,
     pub scope: ScopeCount,
     pub all: ScopeCount,
     pub flagged: ScopeCount,
@@ -49,6 +52,7 @@ pub(super) enum Request {
 pub(super) enum Reply {
     Counts {
         generation: u64,
+        scope: u64,
         result: Result<Counts, String>,
     },
     Related {
@@ -174,11 +178,26 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
                 return;
             }
             let start = Instant::now();
-            let result =
-                count(&archive, &request.query, request.flagged).map_err(|e| e.to_string());
+            let result = (|| -> anyhow::Result<Counts> {
+                // Search matches live in connection-local temporary tables.
+                if let Some(predicate) = &request.predicate {
+                    let index = moonmail_search::SqliteIndex::open(root.join("search.sqlite3"))?;
+                    archive.prepare_predicate(&index, predicate)?;
+                }
+                Ok(count(&archive, &request.query, request.flagged)?)
+            })()
+            .map_err(|error| error.to_string());
             crate::perf::record("worker.counts", start);
             let generation = request.generation;
-            if outbox.send(Reply::Counts { generation, result }).is_err() {
+            let scope = request.scope;
+            if outbox
+                .send(Reply::Counts {
+                    generation,
+                    scope,
+                    result,
+                })
+                .is_err()
+            {
                 return;
             }
         }
@@ -199,11 +218,23 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
     }
 }
 
-fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store::Result<Counts> {
+pub(super) fn count(
+    archive: &Archive,
+    query: &MailQuery,
+    flagged: bool,
+) -> moonmail_store::Result<Counts> {
     let cap = super::mailboxes::COUNT_CAP;
+    let all_query = MailQuery::default();
+    let all = archive.count(&all_query, cap)?;
+    let scope = if query == &all_query {
+        all
+    } else {
+        archive.count(query, cap)?
+    };
     Ok(Counts {
-        scope: archive.count(query, cap)?,
-        all: archive.count(&MailQuery::default(), cap)?,
+        inbox: archive.unified_inbox_unread()?,
+        scope,
+        all,
         flagged: if flagged {
             archive.count(
                 &MailQuery {
