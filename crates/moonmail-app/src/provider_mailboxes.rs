@@ -12,8 +12,6 @@ use {
 pub(super) const COUNT_CAP: u64 = 10_000;
 /// Smart mailbox counts re-run their searches at most this often.
 const SMART_INTERVAL: Duration = Duration::from_secs(5);
-/// Blobs read per tick to index List-Id for messages stored before it existed.
-const LIST_BACKFILL_BATCH: usize = 50;
 
 #[derive(Default)]
 pub(super) struct Boxes {
@@ -22,6 +20,8 @@ pub(super) struct Boxes {
     /// All Messages, as the sidebar's first row shows it.
     all: ScopeCount,
     flagged: ScopeCount,
+    /// Sidebar folders as the worker last counted them.
+    folders: Option<Vec<moonmail_core::Mailbox>>,
     smart: Vec<(i64, ScopeCount)>,
     smart_at: Option<Instant>,
     lists: Vec<MailingList>,
@@ -33,6 +33,22 @@ impl Mail {
     /// Recount the list scope. Called after every page refresh, so the header
     /// and the list can never describe different scopes.
     pub(super) fn count_scope(&mut self) -> Result<()> {
+        if let Some(worker) = &self.background {
+            // Counting scans the whole scope; the worker does it so a click
+            // never waits. The header keeps its figures until the reply.
+            self.counts_generation += 1;
+            let request = background::CountRequest {
+                generation: self.counts_generation,
+                query: self.query.clone(),
+                flagged: self.preferences.badges.menu_bar,
+            };
+            if worker.send(background::Request::Counts(request)) {
+                return Ok(());
+            }
+            tracing::warn!("query worker stopped; counting inline");
+            self.background = None;
+        }
+        let start = Instant::now();
         let archive = self.archive()?;
         let scope = archive.count(&self.query, COUNT_CAP)?;
         let all = archive.count(&MailQuery::default(), COUNT_CAP)?;
@@ -50,7 +66,86 @@ impl Mail {
         self.boxes.scope = scope;
         self.boxes.all = all;
         self.boxes.flagged = flagged;
+        crate::perf::ui("count_scope.inline", start);
         Ok(())
+    }
+
+    /// Take the latest counts from the worker; older generations are stale.
+    pub(super) fn apply_counts(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<background::Counts, String>,
+    ) -> bool {
+        if generation != self.counts_generation {
+            return false;
+        }
+        match result {
+            Ok(counts) => {
+                let changed = (counts.scope, counts.all, counts.flagged)
+                    != (self.boxes.scope, self.boxes.all, self.boxes.flagged);
+                self.boxes.scope = counts.scope;
+                self.boxes.all = counts.all;
+                self.boxes.flagged = counts.flagged;
+                changed
+            },
+            Err(error) => {
+                tracing::warn!(%error, "list count failed");
+                false
+            },
+        }
+    }
+
+    /// Take the worker's sidebar folders; older generations are stale.
+    pub(super) fn apply_folders(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<Vec<moonmail_core::Mailbox>, String>,
+    ) -> bool {
+        if generation != self.counts_generation {
+            return false;
+        }
+        match result {
+            Ok(folders) => {
+                let changed = self.boxes.folders.as_ref() != Some(&folders);
+                self.boxes.folders = Some(folders);
+                changed
+            },
+            Err(error) => {
+                tracing::warn!(%error, "folder counts failed");
+                false
+            },
+        }
+    }
+
+    /// The sidebar's folders: the worker's last count while it runs (counting
+    /// every folder takes a while on a large archive), else read now.
+    pub(super) fn sidebar_mailboxes(&self) -> Result<Vec<moonmail_core::Mailbox>> {
+        match (&self.background, &self.boxes.folders) {
+            (Some(_), Some(folders)) => Ok(folders.clone()),
+            _ => Ok(self.archive()?.mailboxes()?),
+        }
+    }
+
+    /// An unread message was just read: show it in the counts at once.
+    pub(super) fn counted_read(&mut self, id: MessageId) {
+        let decrement = |count: &mut ScopeCount| {
+            if !count.unread_more {
+                count.unread = count.unread.saturating_sub(1);
+            }
+        };
+        decrement(&mut self.boxes.all);
+        if self.page.rows.iter().any(|row| row.id == id) {
+            decrement(&mut self.boxes.scope);
+        }
+    }
+
+    /// The worker recorded another List-Id batch; reload an open Lists view.
+    pub(super) fn lists_backfilled(&mut self) -> Result<bool> {
+        if self.boxes.lists.is_empty() {
+            return Ok(false);
+        }
+        self.boxes.lists = self.archive()?.mailing_lists(200)?;
+        Ok(true)
     }
 
     /// The list scope changed (a folder, a search, a view): a message the new
@@ -104,39 +199,27 @@ impl Mail {
         Ok(changed)
     }
 
-    /// Index List-Id for older messages, one bounded batch per call.
+    /// Index List-Id for older messages, one bounded batch per call, when
+    /// no query worker does it.
     pub(super) fn backfill_lists(&mut self) -> Result<bool> {
+        let blobs = FileBlobs::new(&self.root);
         let Some(archive) = &mut self.archive else {
             return Ok(false);
         };
-        let work = archive.list_backfill_work(LIST_BACKFILL_BATCH)?;
-        if work.is_empty() {
-            return Ok(false);
-        }
-        let blobs = FileBlobs::new(&self.root);
-        let mut batch = Vec::with_capacity(work.len());
-        for (id, blob) in work {
-            // A missing or unreadable blob has no List-Id to offer; record that
-            // rather than stall the pass on it forever.
-            let list = match BlobStore::get(&blobs, &blob) {
-                Ok(raw) => moonmail_store::extract_list_id(&raw),
-                Err(error) => {
-                    tracing::warn!(message_id = id.0, %error, "List-Id backfill skipped");
-                    None
-                },
-            };
-            batch.push((id, list));
-        }
-        archive.record_list_backfill(&batch)?;
-        Ok(true)
+        Ok(background::backfill_lists(archive, &blobs)?)
     }
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
-        let lists = self.backfill_lists()?;
-        if lists && !self.boxes.lists.is_empty() {
-            self.boxes.lists = self.archive()?.mailing_lists(200)?;
+        // With the worker running, it backfills List-Id between queries.
+        let lists = self.background.is_none() && self.backfill_lists()?;
+        // A batch changes nothing visible unless the Lists view is open.
+        let lists = lists && self.lists_backfilled()?;
+        let start = Instant::now();
+        let smart = self.refresh_smart_counts(false)?;
+        if smart {
+            crate::perf::ui("smart_counts", start);
         }
-        Ok(self.refresh_smart_counts(false)? || lists)
+        Ok(smart || lists)
     }
 
     /// Tell the shell what the Dock badge and menu bar item show, on change.
@@ -275,9 +358,11 @@ impl Mail {
     }
 
     pub(super) fn mailbox_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+        let mut laps = crate::perf::Laps::new("mailbox_snapshot");
         snapshot["scope_count"] = json!(self.boxes.scope);
         snapshot["all_count"] = json!(self.boxes.all);
         let searches = self.archive()?.saved_searches()?;
+        laps.lap("saved searches");
         snapshot["smart_mailboxes"] = json!(
             searches
                 .iter()
@@ -294,6 +379,7 @@ impl Mail {
         );
         snapshot["mailing_lists"] = json!(self.boxes.lists);
         snapshot["mailbox_styles"] = self.boxes.styles.snapshot();
+        laps.lap("lists+styles");
         snapshot["mailbox_colors"] = json!(
             crate::mailbox_styles::COLORS
                 .iter()
@@ -321,6 +407,7 @@ impl Mail {
                 .deletion_bounds(folder.id, folder.epoch, None)?;
             empty = json!({"id":folder.id,"name":folder.name,"account":folder.account,"epoch":folder.epoch,"upper":upper,"total":folder.total});
         }
+        laps.lap("empty folder");
         snapshot["empty_folder"] = empty;
         Ok(())
     }

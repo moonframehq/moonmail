@@ -81,10 +81,9 @@ impl Archive {
         let Some(mut scope) = self.scope(&MailQuery::default())? else {
             return Ok(ScopeCount::default());
         };
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .map_err(Error::from)?;
+        // Only the connection's TEMP database is written: no write lock.
+        let transaction =
+            crate::archive::read_transaction(&self.connection).map_err(Error::from)?;
         transaction
             .execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS count_terms(term INTEGER,id INTEGER,PRIMARY KEY(term,id)); DELETE FROM count_terms;",

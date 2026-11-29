@@ -25,6 +25,39 @@ The Fastmail trace in `target/moonmail-debug.log` shows the callback, token exch
 IMAP and SMTP checks, and authentication rejection codes. These events omit account
 addresses, tokens, and raw server replies.
 
+### Click latency and performance logs
+
+Opening a message does only what the reader needs at once: mark it read, load
+its stored text, write the reader page, and publish the window. The work that
+grows with the archive runs on threads with their own database connections:
+list and sidebar counts, the Correspondence or Reply Thread page, attachment
+and image decoding for originals over 1 MiB, and the one-time List-Id index of
+older mail. Their results appear on the provider's next tick, at most 100 ms
+later, with the counts adjusted at once for the message just read. Database
+reads never take the write lock, so a sync, an import or an agent writing
+mail does not hold up a click.
+
+Every step on the click path is timed. Any step on the provider thread slower
+than 16 ms is logged as a warning with its breakdown, whatever the log level:
+
+```text
+WARN moonmail::perf: slow on the UI thread name="select" detail="message 3" ms=25.6
+  laps="mark read 0.4, detail 0.7, links 2.2, read original 9.7, inspect 2.7, prepare reader 8.6, …"
+```
+
+`just debug` (or `RUST_LOG=moonmail::perf=debug,moonframe::perf=debug`) logs
+every step, the background queries (`worker.counts`, `worker.related`,
+`worker.folders`, `worker.inspect`, `worker.list_backfill`) and Moonframe's
+side: how long the views took to apply each publish and how long each frame
+took to build. To time clicks on your own mail without changing it, copy the
+archive and run the ignored probe against the copy:
+
+```sh
+cp -cR ~/Library/Application\ Support/moonmail /tmp/moonmail-copy
+MOONMAIL_MSGVAULT=0 MOONMAIL_PERF_ROOT=/tmp/moonmail-copy \
+  cargo test --release -p moonmail-app perf_tests -- --ignored --nocapture
+```
+
 For a screenshot, choose **View → Toggle Scramble Mode**. Wait for **Scramble Mode**
 at the bottom of the mail, composer, or settings window, then capture that window.
 Private fields display invented words and sample addresses. The reader shows a
