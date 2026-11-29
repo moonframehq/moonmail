@@ -87,6 +87,10 @@ pub struct MailSummary {
     /// True when any represented matching message has an unread occurrence.
     pub unread: bool,
     pub starred: bool,
+    /// Ingest-time metadata: the message lists files (CID body images excluded).
+    /// False when unknown; navigation never reads bodies to compute it.
+    #[serde(default)]
+    pub attachments: bool,
     /// Number of matching messages represented by a collapsed listing row.
     pub thread_count: u64,
 }

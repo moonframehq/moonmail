@@ -47,6 +47,12 @@ impl ImageState {
         self.embedded = Default::default();
     }
 
+    /// Local CID images decoded from the selected original. They are not
+    /// remote resources, so they are shown without asking.
+    pub(super) fn set_embedded(&mut self, images: HashMap<String, String>) {
+        self.embedded = images.into();
+    }
+
     pub(super) fn notice(&self, urls: &[String], offline: bool) -> serde_json::Value {
         let status = if urls.is_empty() {
             "HTML".into()
@@ -98,13 +104,20 @@ impl Mail {
                 self.image_state.remote.clone(),
             )
         });
-        let font = &self.preferences.reader;
+        let fragments = self.reader_fragments(detail, rich);
+        let font = &self.reader_font();
         match self.preferences.reader_renderer {
             Renderer::Native => {
+                let plain = if fragments.plain_is_text {
+                    Native.plain(&detail.text, font)?
+                } else {
+                    Native.prepare(&fragments.plain, font)?
+                };
                 self.documents.replace(NativePages {
                     revision,
-                    plain: Some(Native.plain(&detail.text, font)?.into()),
-                    rich: rich
+                    plain: Some(plain.into()),
+                    rich: fragments
+                        .rich
                         .as_deref()
                         .map(|s| Native.prepare(s, font))
                         .transpose()?
@@ -124,8 +137,9 @@ impl Mail {
                     alternative,
                     revision,
                 };
-                let plain_url = web("plain").plain(&detail.text, font)?;
-                let html_url = rich
+                let plain_url = web("plain").prepare(&fragments.plain, font)?;
+                let html_url = fragments
+                    .rich
                     .as_deref()
                     .map(|s| web("message").prepare(s, font))
                     .transpose()?
@@ -139,7 +153,7 @@ impl Mail {
         Ok(())
     }
 
-    fn rebuild_reader(&mut self) -> Result<()> {
+    pub(super) fn rebuild_reader(&mut self) -> Result<()> {
         let detail = self.selected.take().context("Select a message")?;
         let result = self.prepare_reader(&detail);
         self.selected = Some(detail);

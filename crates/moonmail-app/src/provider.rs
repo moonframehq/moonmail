@@ -53,6 +53,8 @@ mod reader;
 #[cfg(all(feature = "capture", target_os = "macos"))]
 #[path = "provider_reader_bench.rs"]
 pub(crate) mod reader_bench;
+#[path = "provider_reader_view.rs"]
+mod reader_view;
 #[path = "provider_relationships.rs"]
 mod relationships;
 #[path = "provider_rules.rs"]
@@ -71,6 +73,9 @@ mod identity_tests;
 #[cfg(test)]
 #[path = "provider_reader_tests.rs"]
 mod reader_tests;
+#[cfg(test)]
+#[path = "provider_reader_view_tests.rs"]
+mod reader_view_tests;
 #[cfg(test)]
 #[path = "provider_relationship_tests.rs"]
 mod relationship_tests;
@@ -136,6 +141,7 @@ pub struct Mail {
     reader_links: crate::reader_resources::ReaderLinks,
     reader_images: String,
     image_state: reader::ImageState,
+    view: reader_view::ReaderView,
     reader_dir: Option<tempfile::TempDir>,
     preferences: crate::fonts::Preferences,
     font_config: PathBuf,
@@ -209,6 +215,7 @@ impl Mail {
             reader_links: crate::reader_resources::ReaderLinks::default(),
             reader_images: String::new(),
             image_state: Default::default(),
+            view: Default::default(),
             reader_dir: None,
             preferences: crate::fonts::Preferences::default(),
             font_config: crate::fonts::path(demo),
@@ -311,14 +318,14 @@ impl Mail {
             .is_none_or(|current| current.summary.id != id)
         {
             self.image_state.reset();
+            self.reset_reader_view();
         }
+        self.inspect_message(&detail);
         self.prepare_reader(&detail)?;
         self.selected = Some(detail);
         self.reader_links = links;
         self.auto_load_images();
         self.reader_images.clear();
-        self.attachments.clear();
-        self.attachment_message = None;
         if anchor {
             if self.anchor != Some(id) {
                 self.related_before = None;
@@ -331,6 +338,7 @@ impl Mail {
     fn clear_reader(&mut self) {
         self.selected = None;
         self.image_state.reset();
+        self.reset_reader_view();
         self.attachments.clear();
         self.attachment_message = None;
         self.reader_links = Default::default();
@@ -459,6 +467,7 @@ impl Mail {
             .image_state
             .notice(&self.reader_links.image_urls, self.demo);
         snapshot["reader_images"] = json!(self.reader_images);
+        self.reader_view_snapshot(&mut snapshot);
         snapshot["thread_warnings"] = json!(
             self.selected
                 .as_ref()
@@ -1185,6 +1194,9 @@ impl Mail {
             "reader_link" | "reader_images" | "reader_remote_images" => {
                 self.handle_reader(&action, &message)?
             },
+            "reader_zoom" | "reader_source" | "reader_unsubscribe" => {
+                self.handle_reader_view(&action, &message)?
+            },
             "related_first" | "related_next" | "related_sort" | "related_mode" => {
                 self.handle_relationship(&action, &message)?
             },
@@ -1376,6 +1388,7 @@ impl Native for Mail {
                 true
             },
         };
+        changed |= self.poll_unsubscribe();
         let mut done = false;
         if let Some(receiver) = &self.discovery_job {
             match receiver.try_recv() {

@@ -53,6 +53,7 @@ local function table_header(related, state, mail)
 		if not related then cell("✓", 24, true) else nil,
 		if not related then cell("●", 24, true) else nil,
 		if not related then cell("⚑", 24, true) else nil,
+		if not related then ui.row { width = 22, height = 25, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", tooltip = "Attachments", ui.icon { name = "paperclip", size = "small" } } else nil,
 		table.unpack(headings),
 	}
 end
@@ -116,6 +117,7 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 				if not related and not outgoing then ui.row { width = 24, height = ROW, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if mail.checked then "accent" else "muted" } } else nil,
 				if not related and not outgoing then cell(if mail.unread then "●" else "", 24, false, "accent") else nil,
 				if not related and not outgoing then cell(if mail.starred then "⚑" else "", 24, false) else nil,
+				if not related and not outgoing then ui.row { width = 22, height = ROW, shrink = false, align = "center", justify = "center", if mail.attachments then ui.icon { name = "paperclip", size = "small", tone = "muted" } else nil } else nil,
 				table.unpack(cells),
 			}
 		end,
@@ -150,6 +152,7 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 					if threaded then ui.row { width = 20 + math.min(mail.depth or 0, 5) * 12, justify = "end", thread_disclosure(mail) } else nil,
 					if mail.unread then ui.row { width = 7, height = 7, shrink = false, style = { background = "accent", radius = 999 } } else ui.row { width = 7, shrink = false },
 					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = 13, weight = if mail.unread then "bold" else "semibold" } } },
+					if mail.attachments then ui.icon { name = "paperclip", style = { font_size = 11, color = "muted-foreground" } } else nil,
 					if mail.starred then ui.icon { name = "flag", style = { font_size = 11, color = "#f59e0b" } } else nil,
 					if outgoing then ui.text { mail.delivery, size = "small", tone = "muted" } else nil,
 					ui.text { date, style = { font_size = 11, color = "muted-foreground" } },
@@ -310,6 +313,55 @@ local function file_size(bytes)
 	return if bytes < 1024 then tostring(bytes) .. " B" elseif bytes < 1048576 then string.format("%.1f KiB", bytes / 1024) else string.format("%.1f MiB", bytes / 1048576)
 end
 
+local function reader_fields(mail, selected)
+	local fields = {}
+	for _, field in mail.reader_fields or {} do
+		table.insert(fields, header_field(field.label, field.value))
+	end
+	if #fields == 0 and selected.summary.recipients ~= "" then table.insert(fields, header_field("To", selected.summary.recipients)) end
+	return fields
+end
+
+local function reader_strip(mail)
+	local files = mail.reader_attachments or {}
+	if #files == 0 then return nil end
+	local chips = {}
+	for index, item in files do
+		if index > 12 then
+			table.insert(chips, ui.button { label = tostring(#files - 12) .. " more…", small = true, variant = "ghost", msg = { action = "attachments", message = mail.attachment_message } })
+			break
+		end
+		table.insert(chips, ui.row { class = "reader-attachment", align = "center", shrink = false, gap = "small", tooltip = item.media_type,
+			ui.icon { name = "paperclip", size = "small" },
+			ui.text { item.name, truncate = true, size = "small", weight = "semibold" },
+			ui.text { file_size(item.bytes), size = "small", tone = "muted" },
+			ui.button { label = "Quick Look", small = true, variant = "ghost", msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
+			ui.button { label = "Save…", small = true, variant = "ghost", msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } },
+		})
+	end
+	return ui.row { class = "reader-attachments", wrap = true, shrink = false, align = "center", gap = "small", padding = "small", table.unpack(chips) }
+end
+
+local function unsubscribe_row(state, mail, selected)
+	local unsubscribe = mail.unsubscribe or {}
+	if not unsubscribe.available then return nil end
+	local id = selected.summary.id
+	if state.unsubscribe_open ~= id then
+		if unsubscribe.status and unsubscribe.status ~= "" then
+			return ui.row { class = "reader-notice", height = 27, shrink = false, align = "center", ui.text { unsubscribe.status, size = "small" } }
+		end
+		return nil
+	end
+	return ui.row { class = "reader-notice", height = 30, shrink = false, align = "center", gap = "small",
+		ui.text { if unsubscribe.one_click then "Send a one-click unsubscribe request to " .. unsubscribe.host .. "? Moonmail cannot verify that the sender signed this header." else "Unsubscribe from this list:", size = "small", truncate = true },
+		ui.spacer {},
+		if unsubscribe.one_click then ui.button { label = if unsubscribe.running then "Sending…" else "Unsubscribe", small = true, disabled = unsubscribe.running, msg = { action = "reader_unsubscribe", method = "one_click", confirmed = true, message = id }, to = "provider:mail" } else nil,
+		if unsubscribe.mail then ui.button { label = "Write unsubscribe email…", small = true, variant = "ghost", tooltip = "Opens a draft; nothing is sent until you send it", msg = { action = "reader_unsubscribe", method = "mail", message = id }, to = "provider:mail" } else nil,
+		if unsubscribe.web then ui.button { label = "Open page", small = true, variant = "ghost", tooltip = "Open the list's unsubscribe page in your browser", msg = { action = "reader_unsubscribe", method = "web", message = id }, to = "provider:mail" } else nil,
+		ui.button { label = "Cancel", small = true, variant = "ghost", msg = { unsubscribe_cancel = true } },
+	}
+end
+
 local function identities_view(state, mail)
 	local items = { ui.text { "Sending identities & signatures", class = "title" },
 		ui.text { "Configure addresses authorized by your mail provider. Credentials stay with the account. Existing drafts retain their saved sender and signature text.", tone = "muted" },
@@ -396,6 +448,12 @@ return mod {
 			{ label = "Toggle Scramble Mode", msg = { action = "toggle_scramble" }, to = "provider:mail" },
 			{ label = "Toggle Sidebar", msg = "toggle-sidebar", shortcut = "secondary-alt-s" },
 			{ label = "Toggle Assistant", msg = "toggle-agent", shortcut = "secondary-j" },
+			"-",
+			{ label = "Actual Size", msg = { action = "reader_zoom", value = "actual" }, to = "provider:mail", shortcut = "secondary-0" },
+			{ label = "Zoom In", msg = { action = "reader_zoom", value = "in" }, to = "provider:mail", shortcut = "secondary-=" },
+			{ label = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail", shortcut = "secondary--" },
+			{ label = "Show Raw Message", msg = { action = "reader_source", value = "raw" }, to = "provider:mail", shortcut = "secondary-alt-u" },
+			{ label = "Show HTML Source", msg = { action = "reader_source", value = "html" }, to = "provider:mail" },
 		} },
 	},
 	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false } end,
@@ -475,6 +533,8 @@ return mod {
 				return state, { { to = "app:pick", msg = { kind = "open", multiple = true, prompt = "Attach files", reply = { action = "draft_attach", id = msg.attach_draft } } } }
 			elseif msg.save_attachment then
 				return state, { { to = "app:pick", msg = { kind = "save", name = msg.name, reply = { action = "attachment_save", message = msg.message, part = msg.save_attachment } } } }
+			elseif msg.unsubscribe_prompt then state.unsubscribe_open = msg.unsubscribe_prompt
+			elseif msg.unsubscribe_cancel then state.unsubscribe_open = nil
 			elseif msg.save_message then
 				return state, { { to = "app:pick", msg = { kind = "save", name = "message-" .. tostring(msg.save_message) .. ".eml", reply = { action = "message_save", message = msg.save_message } } } }
 			elseif msg.export_messages then
@@ -492,6 +552,7 @@ return mod {
 				if msg.action == "outbox_sent" then state.pane = "mail" end
 				if msg.action == "reader_images" or msg.action == "reader_remote_images" then state.rich = true end
 				if msg.action == "attachments" then state.pane = "attachments" end
+				if msg.action == "reader_unsubscribe" and msg.method ~= "one_click" then state.unsubscribe_open = nil end
 				if msg.action == "draft_discard" then state.pane = "drafts" end
 				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" then state.query = "" end
 				if msg.action == "search" and msg.person then state.query = msg.value end
@@ -794,13 +855,24 @@ return mod {
 					header_field("Subject", selected.summary.subject),
 					header_field(if mail.date_header then "Date" else "Sort date", selected.summary.date_label),
 					if mail.received_date and mail.received_date ~= "" then header_field("Received", mail.received_date) else nil,
-					header_field("To", selected.summary.recipients),
+					table.unpack(reader_fields(mail, selected)),
 				},
+				reader_strip(mail),
 				ui.row { class = "reader-notice", height = 27, shrink = false, align = "center",
 					ui.icon { name = "shield", size = "small" },
-					ui.text { if selected.html and state.rich then "HTML" else "Plain text", size = "small" },
-					ui.spacer {}, ui.button { label = "Save .eml…", small = true, variant = "ghost", msg = { save_message = selected.summary.id } }, ui.button { label = "Links…", small = true, variant = "ghost", msg = "links" }, ui.button { label = "Attachments…", small = true, variant = "ghost", msg = { action = "attachments", message = selected.summary.id } }, ui.button { label = "Embedded images", small = true, variant = "ghost", msg = { action = "reader_images", message = selected.summary.id }, disabled = not selected.html }, ui.button { label = if state.rich and selected.html then "Plain text" else "HTML", small = true, variant = "ghost", msg = "rich", disabled = not selected.html },
+					ui.text { if mail.reader_source == "raw" then "Raw message · read-only" elseif mail.reader_source == "html" then "HTML source · read-only" elseif selected.html and state.rich then "HTML" else "Plain text", size = "small" },
+					ui.spacer {},
+					if (mail.unsubscribe or {}).available then ui.button { label = "Unsubscribe…", small = true, variant = "ghost", msg = { unsubscribe_prompt = selected.summary.id } } else nil,
+					ui.button { label = "Save .eml…", small = true, variant = "ghost", msg = { save_message = selected.summary.id } }, ui.button { label = "Links…", small = true, variant = "ghost", msg = "links" }, ui.button { label = "Attachments…", small = true, variant = "ghost", msg = { action = "attachments", message = selected.summary.id } },
+					ui.button { label = "Raw", small = true, variant = if mail.reader_source == "raw" then "outline" else "ghost", tooltip = "Show Raw Message (verified original, read-only)", msg = { action = "reader_source", value = "raw", message = selected.summary.id }, to = "provider:mail" },
+					ui.button { label = "Source", small = true, variant = if mail.reader_source == "html" then "outline" else "ghost", tooltip = "Show HTML Source (read-only)", msg = { action = "reader_source", value = "html", message = selected.summary.id }, to = "provider:mail", disabled = not selected.html },
+					ui.button { icon = "zoom-out", small = true, variant = "ghost", tooltip = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail" },
+					ui.button { label = tostring(mail.reader_zoom or 100) .. "%", small = true, variant = "ghost", tooltip = "Actual Size", msg = { action = "reader_zoom", value = "actual" }, to = "provider:mail" },
+					ui.button { icon = "zoom-in", small = true, variant = "ghost", tooltip = "Zoom In", msg = { action = "reader_zoom", value = "in" }, to = "provider:mail" },
+					ui.button { label = if state.rich and selected.html then "Plain text" else "HTML", small = true, variant = "ghost", msg = "rich", disabled = not selected.html or mail.reader_source ~= nil },
 				},
+				unsubscribe_row(state, mail, selected),
+				if mail.reader_notice and mail.reader_notice ~= "" then ui.text { mail.reader_notice, size = "small", tone = "muted" } else nil,
 				if state.rich and selected.html and mail.remote_images and mail.remote_images.present then
 					ui.row { class = "reader-notice", height = 30, shrink = false, align = "center",
 						ui.text { mail.remote_images.status, size = "small" }, ui.spacer {},

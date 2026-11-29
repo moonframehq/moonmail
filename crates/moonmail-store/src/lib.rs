@@ -21,6 +21,7 @@ mod outbox;
 mod partitions;
 mod predicates;
 mod queries;
+mod reader_metadata;
 mod relationships;
 mod remote_drafts;
 mod replies;

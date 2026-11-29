@@ -3,10 +3,14 @@
 mod attachments;
 mod mailparse_adapter;
 mod normalize;
+mod reader_headers;
 mod stalwart;
 
 pub use {
-    attachments::{AttachmentError, attachment_filenames, attachment_name},
+    attachments::{
+        AttachmentError, attachment_filenames, attachment_name, derived_name, has_attachments,
+    },
     mailparse_adapter::{MailparseError, MailparseParser},
+    reader_headers::{ReaderHeaders, reader_headers},
     stalwart::{StalwartError, StalwartParser},
 };

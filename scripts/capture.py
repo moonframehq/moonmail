@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
@@ -120,7 +120,7 @@ def main():
             subprocess.run([binary, "import", fixture], env=env, check=True, timeout=30)
             with sqlite3.connect(root / "archive.sqlite3") as db:
                 db.execute("UPDATE messages SET date=(SELECT MAX(date)+1 FROM messages) WHERE subject='Synthetic reader resources'")
-        if args.view in ("attachments", "forward"):
+        if args.view in ("attachments", "reader-files", "forward"):
             subprocess.run([binary, "import", repo / "crates/moonmail-mime/tests/fixtures/attachments.eml"], env=env, check=True, timeout=30)
             with sqlite3.connect(root / "archive.sqlite3") as db:
                 db.execute("UPDATE messages SET date=(SELECT MAX(date)+1 FROM messages) WHERE subject='Synthetic attachment review'")

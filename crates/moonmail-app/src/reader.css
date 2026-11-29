@@ -31,6 +31,41 @@ img:not([src]) {
 }
 /* Sender inline display rules can expand a blocked 1×1 pixel to the pane width. */
 img:not([src]):not([alt]), img:not([src])[alt=""] { display: none !important; }
+/* Hrefs are removed (links open from the Links panel), so style anchors explicitly. */
+a {
+    color: #0b57d0;
+    text-decoration: underline;
+}
+/* Legacy border attribute: draw cell borders like a browser's default stylesheet. */
+table[border]:not([border="0"]) { border-collapse: collapse; border: 1px solid #8a9199; }
+table[border]:not([border="0"]) > * > tr > td,
+table[border]:not([border="0"]) > * > tr > th { border: 1px solid #8a9199; padding: 2px 6px; }
+mark { background: #ffe066; color: #202124; border-radius: 2px; }
+.mm-event {
+    border: 1px solid #c9d1d9;
+    border-radius: 8px;
+    padding: .7em 1em;
+    margin: 0 0 1.2em;
+    background: #f6f8fa;
+}
+.mm-event-kind { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: #626970; }
+.mm-event-title { font-size: 1.15rem; font-weight: 600; margin: .15em 0 .4em; }
+.mm-fields { border-collapse: collapse; }
+.mm-fields th {
+    text-align: right;
+    vertical-align: top;
+    font-weight: normal;
+    color: #626970;
+    padding: 0 .7em 0 0;
+    white-space: nowrap;
+}
+.mm-fields td { padding: 0; }
+.mm-attached {
+    border-top: 1px solid #c9d1d9;
+    margin-top: 1.6em;
+    padding-top: 1em;
+}
+.mm-attached-body { margin-top: .9em; }
 blockquote {
     border-inline-start: 3px solid #b9c4ce;
     margin: 1em 0;
@@ -40,6 +75,10 @@ blockquote {
 @media (prefers-color-scheme: dark) {
     :root { color: #ededed; background: #202020; }
     blockquote, img:not([src]) { color: #bac2c9; }
+    a { color: #8ab4f8; }
+    .mm-event { background: #2a2d31; border-color: #444b53; }
+    .mm-event-kind, .mm-fields th { color: #aab2ba; }
+    .mm-attached { border-top-color: #444b53; }
     body:has([bgcolor], [style*="background-color:"]) {
         color-scheme: only light;
         background: #fff;

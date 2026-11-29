@@ -18,7 +18,11 @@ mod navigation;
 mod page;
 mod provider;
 mod reader_backend;
+mod reader_calendar;
+mod reader_highlight;
+mod reader_message;
 mod reader_resources;
+mod reader_unsubscribe;
 mod remote_images;
 
 use {

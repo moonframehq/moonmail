@@ -171,7 +171,8 @@ in the archive’s `preferences.json`. Existing and new profiles default to WebK
 Native draws selectable text, headings, table rows and styled boxes directly in GPUI.
 It keeps the selected message in memory. Complex layouts can differ from WebKit,
 and oversized or deeply nested documents fall back to text. Both renderers block
-remote resources. **Embedded images** explicitly loads local raster attachments.
+remote resources. Local CID images (parts of the message itself) are shown
+automatically; remote images still need **Load images**.
 
 **Settings → Reading & Lists → Message columns** controls main-list column order,
 visibility, and widths. From, Date, and To can be hidden; Subject stays visible
@@ -272,7 +273,51 @@ paging 50 metadata rows at a time, newest edits first. Click a row to reopen it;
 discard is available in the composer. Opening loads its body and private recipients.
 Failed saves leave the last saved version active and report an error.
 
-Use **Attachments…** above the reader to inspect files on demand, including inline
+### Reading a message
+
+The reader header shows From, Subject, Date, Received, To and Cc with display
+names (`Alice Fixture <alice@stal.test>`). Reply-To appears when it differs from
+From. Bcc appears only for copies in a Sent or Drafts mailbox, and only when the
+stored original kept a Bcc header. The message list has a paperclip column for
+messages with files; inline CID images do not count. Messages archived before
+this version get their paperclip the first time you open them, because the
+navigation list never reads bodies to compute it.
+
+Files appear in a strip under the header with their size, **Quick Look** and
+**Save…**. Dragging a file out of the strip is not supported yet. A part without
+a filename gets a name from its type or Content-ID, such as `image.png` or
+`invite.ics`. Attached messages (`message/rfc822`) are also rendered below the
+body with their own From/Subject/Date/To/Cc block. Up to four attached messages
+of up to 8 MiB each are shown, and each remains available as an `.eml` file.
+
+A calendar invitation (`text/calendar`, for example METHOD:REQUEST) shows a card
+above the body with the title, time, organizer and location of the first event.
+Times are shown as written in the invitation (UTC, the named TZID, or "floating
+time"). Moonmail does not convert time zones. Accept/Decline replies (iMIP REPLY)
+are not implemented: reply from your calendar app.
+
+When you open a message from a search, words from the plain and `body:` search
+terms are highlighted in the body. The highlight is a case-insensitive word match
+and can differ slightly from the search index tokenizer.
+
+**Raw** (View → **Show Raw Message**, ⌥⌘U) shows the original bytes after their
+content hash is verified, read-only and decoded as UTF-8 for display (the first
+4 MiB; use **Save .eml…** for the complete original). **Source** (View → **Show
+HTML Source**) shows the HTML alternative as text. Press the button again to
+return to the message. **Zoom In**, **Zoom Out** and **Actual Size** (⌘=, ⌘−,
+⌘0, or the reader's − / % / + buttons) scale the reader from 50% to 200% for the
+session.
+
+**Unsubscribe…** appears when a message has a `List-Unsubscribe` header. With
+`List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) and an HTTPS URL
+on a public host and the default port, **Unsubscribe** sends the one-click POST
+after you confirm it; the prompt names the host. The request carries no cookies,
+credentials or referrer and does not follow redirects. Moonmail does not verify
+that a DKIM signature covers the header, so only confirm for senders you
+recognize. A `mailto:` method opens a draft addressed to the list; it is never
+sent automatically. An HTTP(S) page opens in your browser.
+
+Use **Attachments…** above the reader to inspect every file, including inline
 images and attached messages. **Quick Look** previews a temporary copy on macOS. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
 the transfer-decoded bytes unchanged. Suggested filenames are reduced to safe
 basenames. Choose a new destination: existing files are never overwritten.
@@ -989,8 +1034,10 @@ live views; original bytes remain in the archive.
   are preserved. Self-exclusion recognizes the account and explicitly configured
   aliases. Restart draft pagination after edits to include newly promoted rows.
 - Attachment inspection uses the `mailparse` adapter on demand (64 MiB raw input,
-  at most 256 outer MIME nodes visited). Attached messages remain opaque `.eml`
-  files. No automatic attachment opening or bulk export
+  at most 256 outer MIME nodes visited). Opening a message parses its original
+  once on the reader thread for headers, files, CID images, attached messages and
+  invitations, so very large messages take longer to open. No drag-out from the
+  attachment strip, automatic attachment opening or bulk export
   yet. Outgoing files use `application/octet-stream`; servers may impose lower
   message limits. Removing/discarding files leaves unreferenced local blobs;
   garbage collection is not implemented yet.
@@ -998,6 +1045,8 @@ live views; original bytes remain in the archive.
   Local stylesheet rules and inline styles preserve headings, table colors, card borders,
   shadows and padding. Stylesheet matching is limited to messages up to 256 KiB of HTML.
   Larger messages still use inline styles. External stylesheets are disabled.
+  `<table border>` keeps its cell borders (border width up to 8), and links are
+  drawn as links even though they open only from **Links…**.
   Both backends sanitize HTML with Ammonia. WebKit also enforces a restrictive CSP. Scripts, forms, navigation,
   and external stylesheets are blocked. Remote images are off by default.
   **Load images** allows downloads for the selected email until you leave it.
@@ -1008,7 +1057,7 @@ live views; original bytes remain in the archive.
   Moonmail checks the first 512 KiB of HTML for up to 16 distinct image sources.
   **Links…** lists explicit HTTP(S) targets for
   opening in the system browser (100 links, first 512 KiB per alternative).
-  **Embedded images** decodes local CID PNG/JPEG/GIF/WebP to static PNG; duplicate
+  Local CID PNG/JPEG/GIF/WebP images are decoded to static PNG when the message opens; duplicate
   or missing CIDs are not guessed. Limits: 16 images, 2 MiB per input/output,
   8 MiB combined PNG output, 4096×4096 dimensions, 32 MiB decoder allocation.
   Plain text remains selectable in the same stable webview.

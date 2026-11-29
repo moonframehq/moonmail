@@ -32,6 +32,8 @@ pub struct IncomingMessage<'a, Body = &'a [u8]> {
 pub struct StoredMime {
     parsed: ParsedMessage,
     hash: String,
+    /// None when the structure could not be inspected (unknown, not "no files").
+    attachments: Option<bool>,
 }
 
 impl StoredMime {
@@ -45,7 +47,12 @@ impl StoredMime {
         }
         let parsed = parser.parse(raw).map_err(IngestError::Parser)?;
         let hash = blobs.put(raw).map_err(IngestError::Blob)?;
-        Ok(Self { parsed, hash })
+        let attachments = moonmail_mime::has_attachments(raw).ok();
+        Ok(Self {
+            parsed,
+            hash,
+            attachments,
+        })
     }
 }
 
@@ -78,7 +85,7 @@ impl Archive {
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=31 => {},
+            1..=32 => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -201,6 +208,18 @@ impl Archive {
         if version < 31 {
             transaction.execute_batch("CREATE TABLE IF NOT EXISTS rule_destinations(rule_id INTEGER PRIMARY KEY REFERENCES keyword_rules(id) ON DELETE CASCADE, destination INTEGER NOT NULL REFERENCES mailboxes(id));
                 UPDATE projection SET cursor=0 WHERE name='search'; PRAGMA user_version=31;")?;
+        }
+        if version < 32 {
+            // Idempotent: a replayed upgrade may find the column already present.
+            let has_flag: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='attachments')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_flag {
+                transaction.execute_batch(include_str!("attachment_flag.sql"))?;
+            }
+            transaction.execute_batch("PRAGMA user_version=32;")?;
         }
         transaction.commit()?;
         connection.execute_batch(
@@ -342,7 +361,11 @@ impl Archive {
         gmail: Option<&crate::GmailMetadata>,
         source: Source<'_>,
     ) -> Result<MessageId> {
-        let StoredMime { mut parsed, hash } = incoming.raw;
+        let StoredMime {
+            mut parsed,
+            hash,
+            attachments,
+        } = incoming.raw;
         let text = parsed.text_body.take().unwrap_or_else(|| {
             parsed
                 .html_body
@@ -403,8 +426,8 @@ impl Archive {
             id
         } else {
             transaction.execute(
-                "INSERT INTO messages(account,origin,blob,subject,sender,address,recipients,date,snippet,rfc_id,thread_key,references_json,in_reply_to,reply_addresses_json,header_date,received_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                params![incoming.account,incoming.origin,hash,parsed.subject.as_deref().unwrap_or("(No subject)"),sender,address,recipients,parsed.date.unwrap_or(incoming.received_at),snippet,parsed.message_id,thread_key,serde_json::to_string(&parsed.references)?,parsed.in_reply_to,serde_json::to_string(&ReplyAddresses::from(&parsed))?,parsed.date,if incoming.uid.is_some() || incoming.received_at !=0 {Some(incoming.received_at)} else {None}],
+                "INSERT INTO messages(account,origin,blob,subject,sender,address,recipients,date,snippet,rfc_id,thread_key,references_json,in_reply_to,reply_addresses_json,header_date,received_at,attachments) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![incoming.account,incoming.origin,hash,parsed.subject.as_deref().unwrap_or("(No subject)"),sender,address,recipients,parsed.date.unwrap_or(incoming.received_at),snippet,parsed.message_id,thread_key,serde_json::to_string(&parsed.references)?,parsed.in_reply_to,serde_json::to_string(&ReplyAddresses::from(&parsed))?,parsed.date,if incoming.uid.is_some() || incoming.received_at !=0 {Some(incoming.received_at)} else {None},attachments],
             )?;
             let id = transaction.last_insert_rowid();
             transaction.execute(

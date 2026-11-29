@@ -36,6 +36,64 @@ pub fn attachment_name(name: &str) -> String {
     }
 }
 
+/// A display name for a part that has no filename: the Content-ID local part
+/// when it already looks like a filename, else a generic stem with an
+/// extension from the media type (`image.png`, `message.eml`, `invite.ics`).
+pub fn derived_name(media_type: &str, content_id: Option<&str>) -> String {
+    let extension = match media_type.to_ascii_lowercase().as_str() {
+        "message/rfc822" => return "message.eml".into(),
+        "text/calendar" | "application/ics" => return "invite.ics".into(),
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" => "heic",
+        "image/tiff" => "tiff",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        "text/csv" => "csv",
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "text/vcard" | "text/x-vcard" => "vcf",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "message/delivery-status" => "txt",
+        _ => return "attachment.bin".into(),
+    };
+    if let Some(local) = content_id
+        .and_then(|id| id.split('@').next())
+        .map(attachment_name)
+        .filter(|local| local != "attachment.bin" && local.contains('.'))
+    {
+        return local;
+    }
+    let stem = match media_type.split('/').next().unwrap_or_default() {
+        "image" => "image",
+        "audio" => "audio",
+        "video" => "video",
+        "text" => "text",
+        _ => "attachment",
+    };
+    format!("{stem}.{extension}")
+}
+
+/// Whether the message carries files the reader lists: any inventory part
+/// except inline parts with a Content-ID, which are body resources (CID images).
+/// Structural parse only; payloads are not decoded. Malformed MIME is an error.
+pub fn has_attachments(raw: &[u8]) -> Result<bool, AttachmentError> {
+    let parsed = parse(raw)?;
+    let mut found = false;
+    visit(&parsed, "0", &mut 0, &mut |_, item| {
+        found |= !(item.inline && item.content_id.is_some());
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 fn metadata(part: &ParsedMail<'_>, id: &str) -> Option<Attachment> {
     let disposition = part.get_content_disposition();
     let name = disposition
@@ -49,24 +107,22 @@ fn metadata(part: &ParsedMail<'_>, id: &str) -> Option<Attachment> {
     if !explicit && name.is_none() && !binary {
         return None;
     }
+    let content_id = part.headers.get_first_value("Content-ID").map(|id| {
+        id.trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_owned()
+    });
     Some(Attachment {
         id: id.to_owned(),
-        name: attachment_name(name.map(String::as_str).unwrap_or(
-            if part.ctype.mimetype == "message/rfc822" {
-                "message.eml"
-            } else {
-                "attachment.bin"
-            },
-        )),
+        name: match name {
+            Some(name) => attachment_name(name),
+            None => derived_name(&part.ctype.mimetype, content_id.as_deref()),
+        },
         media_type: part.ctype.mimetype.clone(),
         bytes: 0,
         inline: disposition.disposition == DispositionType::Inline && !explicit,
-        content_id: part.headers.get_first_value("Content-ID").map(|id| {
-            id.trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_owned()
-        }),
+        content_id,
     })
 }
 

@@ -11,9 +11,10 @@ use {
 pub(crate) const SUMMARY: &str =
     "SELECT m.id,m.subject,m.sender,m.address,m.recipients,m.date,m.snippet,
     EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND seen=0),
-    EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND flagged=1),1 FROM messages m";
+    EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND flagged=1),
+    COALESCE(m.attachments,0),1 FROM messages m";
 const LIVE: &str = "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id)";
-const EFFECTIVE_ROLE: &str =
+pub(crate) const EFFECTIVE_ROLE: &str =
     "COALESCE(b.user_role,b.server_role,CASE WHEN b.name='INBOX' COLLATE NOCASE THEN 'inbox' END)";
 
 pub(crate) fn inbox_folders() -> String {
@@ -237,9 +238,9 @@ impl MailRepository for Archive {
                 Ok((
                     summary(row)?,
                     PageCursor {
-                        date: row.get(10)?,
+                        date: row.get(11)?,
                         id: MessageId(row.get::<_, i64>(0)? as u64),
-                        text: row.get(11)?,
+                        text: row.get(12)?,
                     },
                 ))
             })?
@@ -333,6 +334,7 @@ pub(crate) fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailSummary> 
         snippet: row.get(6)?,
         unread: row.get(7)?,
         starred: row.get(8)?,
-        thread_count: row.get::<_, i64>(9)? as u64,
+        attachments: row.get(9)?,
+        thread_count: row.get::<_, i64>(10)? as u64,
     })
 }

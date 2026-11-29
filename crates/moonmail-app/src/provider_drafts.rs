@@ -7,6 +7,11 @@ impl Mail {
         match message.get("action").and_then(Data::as_str)? {
             "compose" | "reply" | "reply_all" | "forward" | "forward_text" | "draft_open"
             | "outbox_edit" => Some("open"),
+            "reader_unsubscribe"
+                if message.get("method").and_then(Data::as_str) == Some("mail") =>
+            {
+                Some("open")
+            },
             "draft_close" | "queue" | "queue_only" => Some("close"),
             "draft_discard"
                 if message.get("id").and_then(Data::as_str).is_some_and(|id| {

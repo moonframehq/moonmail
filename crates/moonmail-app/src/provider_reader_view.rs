@@ -1,0 +1,348 @@
+//! Reader state derived from the selected original: header fields, the file
+//! strip, attached messages, calendar card, search marks, zoom, read-only
+//! source views and List-Unsubscribe actions.
+use {
+    super::*,
+    crate::reader_message::{self, ReaderMessage},
+};
+
+const ZOOM_STEPS: [u16; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+const MAX_SOURCE: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Source {
+    Raw,
+    Html,
+}
+
+pub(super) struct ReaderView {
+    message: ReaderMessage,
+    notice: String,
+    zoom: u16,
+    source: Option<(Source, String)>,
+    unsubscribe: Option<(MessageId, Receiver<std::result::Result<u16, String>>)>,
+    unsubscribe_status: String,
+}
+
+impl Default for ReaderView {
+    fn default() -> Self {
+        Self {
+            message: ReaderMessage::default(),
+            notice: String::new(),
+            zoom: 100,
+            source: None,
+            unsubscribe: None,
+            unsubscribe_status: String::new(),
+        }
+    }
+}
+
+impl ReaderView {
+    /// Forget everything tied to the previous message; zoom is a view setting.
+    pub(super) fn reset(&mut self) {
+        let zoom = self.zoom;
+        *self = Self {
+            zoom,
+            ..Self::default()
+        };
+    }
+}
+
+pub(super) struct Fragments {
+    pub plain: String,
+    pub rich: Option<String>,
+    /// True when the plain alternative is exactly the message text, so a
+    /// backend may use its dedicated plain-text path.
+    pub plain_is_text: bool,
+}
+
+impl Mail {
+    /// Parse the verified original once per selection. A structure the parser
+    /// cannot inspect still shows its body; only the extras are missing.
+    pub(super) fn inspect_message(&mut self, detail: &MailDetail) {
+        let id = detail.summary.id;
+        let result = (|| -> Result<ReaderMessage> {
+            let raw = FileBlobs::new(&self.root).get(&detail.blob)?;
+            let outgoing = self.archive()?.in_outgoing_mailbox(id)?;
+            let cid = detail
+                .html
+                .as_deref()
+                .is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
+            reader_message::read(&raw, outgoing, cid)
+        })();
+        self.view.notice.clear();
+        match result {
+            Ok(message) => {
+                if let Err(error) = self
+                    .archive()
+                    .and_then(|archive| Ok(archive.record_attachments(id, message.has_files)?))
+                {
+                    tracing::warn!("attachment flag not recorded: {error}");
+                }
+                self.attachments = message.attachments.clone();
+                self.attachment_message = Some(id);
+                self.image_state
+                    .set_embedded(message.images.resources.clone());
+                if message.images.skipped > 0 {
+                    self.view.notice = match message.images.skipped {
+                        1 => "1 embedded image could not be shown".into(),
+                        n => format!("{n} embedded images could not be shown"),
+                    };
+                }
+                self.view.message = message;
+            },
+            Err(error) => {
+                tracing::warn!("reader could not inspect message structure");
+                self.view.message = ReaderMessage::default();
+                self.attachments.clear();
+                self.attachment_message = None;
+                self.view.notice = format!("Attachments and headers unavailable: {error}");
+            },
+        }
+    }
+
+    pub(super) fn reset_reader_view(&mut self) {
+        self.view.reset();
+    }
+
+    pub(super) fn reader_font(&self) -> crate::fonts::ReaderFont {
+        let mut font = self.preferences.reader.clone();
+        font.size = (u32::from(font.size) * u32::from(self.view.zoom) / 100).clamp(6, 64) as u16;
+        font
+    }
+
+    fn search_terms(&self) -> Vec<String> {
+        if !self.query.search_matches || self.search.trim().is_empty() {
+            return Vec::new();
+        }
+        let predicate = match &self.saved_predicate {
+            Some(predicate) => Some(predicate.clone()),
+            None => moonmail_search::parse_query(&self.search).ok(),
+        };
+        predicate
+            .map(|predicate| crate::reader_highlight::terms(&predicate))
+            .unwrap_or_default()
+    }
+
+    /// Plain and rich fragments with the calendar card above the body, search
+    /// marks inside it, and attached messages below it. `rich` is sanitized.
+    pub(super) fn reader_fragments(&self, detail: &MailDetail, rich: Option<String>) -> Fragments {
+        if let Some((_, source)) = &self.view.source {
+            return Fragments {
+                plain: crate::page::plain_fragment(source),
+                rich: Some(crate::page::plain_fragment(source)),
+                plain_is_text: false,
+            };
+        }
+        let terms = self.search_terms();
+        let message = &self.view.message;
+        let card = message
+            .event
+            .as_ref()
+            .map(crate::reader_calendar::card)
+            .unwrap_or_default();
+        let compose = |body: String, rich: bool| {
+            let body = crate::reader_highlight::highlight(&body, &terms);
+            format!(
+                "{card}{body}{}",
+                reader_message::attached_fragment(&message.attached, rich)
+            )
+        };
+        let plain_is_text = terms.is_empty() && card.is_empty() && message.attached.is_empty();
+        Fragments {
+            plain: compose(crate::page::plain_fragment(&detail.text), false),
+            rich: rich.map(|rich| compose(rich, true)),
+            plain_is_text,
+        }
+    }
+
+    fn reader_message_id(message: &Data) -> Result<MessageId> {
+        Ok(MessageId(
+            message
+                .get("message")
+                .and_then(Data::as_i64)
+                .filter(|id| *id > 0)
+                .context("Missing message ID")? as u64,
+        ))
+    }
+
+    pub(super) fn handle_reader_view(&mut self, action: &str, message: &Data) -> Result<()> {
+        let value = message
+            .get("value")
+            .and_then(Data::as_str)
+            .unwrap_or_default();
+        if action == "reader_zoom" {
+            let index = ZOOM_STEPS
+                .iter()
+                .position(|step| *step >= self.view.zoom)
+                .unwrap_or(ZOOM_STEPS.len() - 1);
+            self.view.zoom = match value {
+                "in" => ZOOM_STEPS[(index + 1).min(ZOOM_STEPS.len() - 1)],
+                "out" => ZOOM_STEPS[index.saturating_sub(1)],
+                "actual" => 100,
+                _ => bail!("Unknown zoom step"),
+            };
+            if self.selected.is_some() {
+                self.rebuild_reader()?;
+            }
+            return Ok(());
+        }
+        // Menu commands act on the current selection; reader buttons name it.
+        let id = match message.get("message") {
+            Some(_) => Self::reader_message_id(message)?,
+            None if action == "reader_source" => {
+                self.selected
+                    .as_ref()
+                    .context("Select a message")?
+                    .summary
+                    .id
+            },
+            None => bail!("Missing message ID"),
+        };
+        let detail = self
+            .selected
+            .as_ref()
+            .filter(|detail| detail.summary.id == id)
+            .context("This reader action belongs to a different message")?;
+        match action {
+            "reader_source" => {
+                let current = self.view.source.as_ref().map(|(kind, _)| *kind);
+                let value = match (value, current) {
+                    ("raw", Some(Source::Raw)) | ("html", Some(Source::Html)) => "off",
+                    _ => value,
+                };
+                self.view.source = match value {
+                    "raw" => {
+                        // FileBlobs verifies the content hash before returning bytes.
+                        let raw = FileBlobs::new(&self.root).get(&detail.blob)?;
+                        let shown = &raw[..raw.len().min(MAX_SOURCE)];
+                        let mut text = String::from_utf8_lossy(shown).into_owned();
+                        if raw.len() > MAX_SOURCE {
+                            text.push_str(&format!(
+                                "\n\n[Moonmail shows the first 4 MiB of {} bytes. Save .eml for the complete original.]",
+                                raw.len()
+                            ));
+                        }
+                        Some((Source::Raw, text))
+                    },
+                    "html" => Some((
+                        Source::Html,
+                        detail
+                            .html
+                            .clone()
+                            .context("This message has no HTML alternative")?,
+                    )),
+                    "off" => None,
+                    _ => bail!("Unknown source view"),
+                };
+                self.rebuild_reader()?;
+            },
+            "reader_unsubscribe" => {
+                let unsubscribe = self.view.message.unsubscribe.clone();
+                match message.get("method").and_then(Data::as_str) {
+                    Some("one_click") => {
+                        anyhow::ensure!(!self.demo, "The demo keeps the network offline");
+                        anyhow::ensure!(
+                            message.get("confirmed").and_then(Data::as_bool) == Some(true),
+                            "Confirm the one-click unsubscribe first"
+                        );
+                        anyhow::ensure!(
+                            self.view.unsubscribe.is_none(),
+                            "An unsubscribe request is already running"
+                        );
+                        let target = unsubscribe
+                            .one_click
+                            .context("This message offers no one-click unsubscribe")?;
+                        let (send, receive) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let result = crate::reader_unsubscribe::post(&target)
+                                .map_err(|error| format!("{error:#}"));
+                            let _ = send.send(result);
+                        });
+                        self.view.unsubscribe = Some((id, receive));
+                        self.view.unsubscribe_status = format!(
+                            "Sending unsubscribe request to {}…",
+                            unsubscribe.one_click_host
+                        );
+                    },
+                    Some("web") => {
+                        let url = unsubscribe
+                            .web
+                            .context("This message offers no unsubscribe page")?;
+                        open::that_detached(url)?;
+                    },
+                    Some("mail") => {
+                        let mailto = unsubscribe
+                            .mailto
+                            .context("This message offers no unsubscribe address")?;
+                        let account = self.configured_account()?;
+                        let draft = Draft {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            identity: moonmail_network::choose_identity(
+                                &self.archive()?.identities(&account)?,
+                                &account,
+                                None,
+                            ),
+                            account,
+                            recipients: mailto.to,
+                            subject: mailto.subject,
+                            body: mailto.body,
+                            ..Default::default()
+                        };
+                        // A draft only: the user reviews and sends it themselves.
+                        self.archive()?.save_draft(&draft)?;
+                        self.draft = Some(draft);
+                        self.draft_before = None;
+                    },
+                    _ => bail!("Unknown unsubscribe method"),
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_unsubscribe(&mut self) -> bool {
+        let Some((id, receiver)) = &self.view.unsubscribe else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The unsubscribe request stopped".into()),
+        };
+        let current = self.selected.as_ref().is_some_and(|d| d.summary.id == *id);
+        self.view.unsubscribe = None;
+        if current {
+            self.view.unsubscribe_status = match result {
+                Ok(status) => format!("Unsubscribe request accepted (HTTP {status})"),
+                Err(error) => error,
+            };
+        }
+        true
+    }
+
+    pub(super) fn reader_view_snapshot(&self, snapshot: &mut serde_json::Value) {
+        let message = &self.view.message;
+        let unsubscribe = &message.unsubscribe;
+        snapshot["reader_fields"] = json!(message.fields);
+        snapshot["reader_attachments"] = json!(message.strip());
+        snapshot["reader_attached_count"] = json!(message.attached.len());
+        snapshot["reader_event"] = json!(message.event);
+        snapshot["reader_notice"] = json!(self.view.notice);
+        snapshot["reader_zoom"] = json!(self.view.zoom);
+        snapshot["reader_source"] = json!(self.view.source.as_ref().map(|(kind, _)| match kind {
+            Source::Raw => "raw",
+            Source::Html => "html",
+        }));
+        snapshot["unsubscribe"] = json!({
+            "available": unsubscribe.available(),
+            "one_click": unsubscribe.one_click.is_some() && !self.demo,
+            "host": unsubscribe.one_click_host,
+            "web": unsubscribe.web.is_some(),
+            "mail": unsubscribe.mailto.is_some(),
+            "running": self.view.unsubscribe.is_some(),
+            "status": self.view.unsubscribe_status,
+        });
+    }
+}

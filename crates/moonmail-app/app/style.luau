@@ -130,6 +130,8 @@ return style {
 		[".mail-table-footer"] = { padding = { 0, 8 }, gap = 6, background = "chrome", border = "top", border_color = "border" },
 		[".correspondence-title"] = { padding = { 0, 8 }, gap = 6, background = "chrome", border = "bottom", border_color = "border" },
 		[".reader-head"] = { padding = { 8, 12 }, background = "chrome", border = "bottom", border_color = "border" },
+		[".reader-attachments"] = { padding = { 6, 12 }, background = "chrome", border = "bottom", border_color = "border" },
+		[".reader-attachment"] = { padding = { 2, 4, 2, 8 }, radius = 6, background = "foreground/5", border = "all", border_color = "border" },
 		[".reader-notice"] = { padding = { 0, 12 }, gap = 6, background = "muted", border = "bottom", border_color = "border", color = "muted-foreground" },
 		[".status"] = { padding = { 0, 8 }, background = "chrome", border = "top", border_color = "border", color = "muted-foreground", size = "small" },
 		[".error"] = { padding = 8, background = "#8f39291a", color = "#ba5742" },
