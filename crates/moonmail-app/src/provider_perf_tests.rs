@@ -33,7 +33,7 @@ fn add(
 }
 
 /// Poll the worker and the inspection thread, as ticks do, until `done`.
-fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
+pub(super) fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(mail)? {
         anyhow::ensure!(Instant::now() < deadline, "background work did not arrive");

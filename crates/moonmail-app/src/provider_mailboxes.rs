@@ -44,20 +44,26 @@ impl Mail {
     fn count_scope_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
-        format!(
-            "{:?}-{:?}-{}-{:?}-{}-{}-{}-{}-{:?}-{:?}",
+        // Key the reply by the inputs that determine its counts. Saved-search
+        // and partition actions prepare their resolved predicate before the UI
+        // records which saved search or bucket is open.
+        (
             self.query.mailbox,
-            self.query.account,
+            &self.query.account,
             self.query.unified_inbox,
             self.query.filter,
             self.query.threaded,
             self.query.unread_only,
-            self.query.search_matches,
-            self.search,
-            self.active_saved_search,
-            self.partition_selection,
+            &self.query.ids,
+            self.query.thread,
+            self.preferences.badges.menu_bar,
         )
-        .hash(&mut hasher);
+            .hash(&mut hasher);
+        self.query.search_matches.hash(&mut hasher);
+        if self.query.search_matches {
+            self.search.hash(&mut hasher);
+            self.saved_predicate.hash(&mut hasher);
+        }
         hasher.finish()
     }
 

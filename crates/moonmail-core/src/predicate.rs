@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextField {
     Any,
@@ -14,7 +14,7 @@ pub enum TextField {
 
 /// A literal token phrase in one indexed field; backend query syntax is never
 /// interpolated from `value`. Analyzer semantics match SearchIndex::search.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct TextTerm {
     pub field: TextField,
     pub value: String,
@@ -25,7 +25,7 @@ pub struct TextTerm {
 /// live after preparation; text terms use one committed projection snapshot.
 /// Account/mailbox strings use exact stored equality. Dates compare summary sort
 /// timestamps, after inclusively and before exclusively (UTC Unix seconds).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailPredicate {
     Text(TextTerm),

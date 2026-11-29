@@ -108,7 +108,7 @@ pub struct MailDetail {
     pub received_at: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ViewFilter {
     #[default]
     All,
