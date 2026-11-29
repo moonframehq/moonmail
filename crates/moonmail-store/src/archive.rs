@@ -471,6 +471,32 @@ impl Archive {
         )
     }
 
+    /// Commit an already-prepared staged message without doing blob I/O or MIME
+    /// parsing on the SQLite writer thread.
+    pub fn ingest_stored_staged(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        keywords: &[String],
+        gmail: Option<&crate::GmailMetadata>,
+    ) -> Result<MessageId> {
+        self.insert_parsed(
+            incoming,
+            &crate::keywords::normalize(keywords)?,
+            gmail,
+            Source::Staged,
+        )
+    }
+
+    /// Commit an already-prepared Maildir message without doing blob I/O or MIME
+    /// parsing on the SQLite writer thread.
+    pub fn ingest_stored_maildir(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        location: &crate::MaildirLocation,
+    ) -> Result<MessageId> {
+        self.insert_parsed(incoming, &[], None, Source::Maildir(location))
+    }
+
     fn insert_parsed(
         &mut self,
         incoming: IncomingMessage<'_, StoredMime>,

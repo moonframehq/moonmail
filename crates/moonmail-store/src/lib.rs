@@ -41,6 +41,7 @@ mod sent_copy;
 mod sync_inventory;
 mod thread_graph;
 mod thread_outline;
+mod writer;
 
 pub use {
     activity::{Activity, Call},
@@ -75,6 +76,7 @@ pub use {
     rules::{KeywordRule, KeywordRuleRun},
     saved_searches::SavedSearch,
     sync_inventory::{GmailMetadata, InventoryKind, SyncCheckpoint, SyncFlags, SyncMessage},
+    writer::{ArchiveWriter, ArchiveWriterHandle},
 };
 mod jmap;
 mod jmap_emails;
