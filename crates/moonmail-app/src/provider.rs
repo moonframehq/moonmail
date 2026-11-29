@@ -1235,7 +1235,12 @@ impl Mail {
                     archive.set_thread_seen(id, seen)
                 })?;
                 self.flush_messages(&[id])?;
-                self.selected = Some(self.archive()?.detail(id)?);
+                let updated = self.archive()?.live_summary(id)?;
+                if let (Some(detail), Some(summary)) = (&mut self.selected, updated)
+                    && detail.summary.id == id
+                {
+                    detail.summary = summary;
+                }
                 self.refresh()?;
                 self.status = format!(
                     "{count} thread messages marked {} across all folders",
@@ -1258,8 +1263,11 @@ impl Mail {
                 self.refresh()?;
                 // Refresh displayed flags without turning an explicit unread
                 // command back into a read through reader-selection side effects.
-                if let Some(detail) = &self.selected {
-                    self.selected = Some(self.archive()?.detail(detail.summary.id)?);
+                if let Some(selected_id) = self.selected.as_ref().map(|d| d.summary.id) {
+                    let updated = self.archive()?.live_summary(selected_id)?;
+                    if let (Some(detail), Some(summary)) = (&mut self.selected, updated) {
+                        detail.summary = summary;
+                    }
                 }
                 self.status = format!("Updated {count} selected message(s)");
             },
@@ -1728,7 +1736,12 @@ impl Mail {
                         archive.set_flag(id, kind, value)
                     })?;
                     self.flush_messages(&[id])?;
-                    self.selected = Some(self.archive()?.detail(id)?);
+                    let updated = self.archive()?.live_summary(id)?;
+                    if let (Some(detail), Some(summary)) = (&mut self.selected, updated)
+                        && detail.summary.id == id
+                    {
+                        detail.summary = summary;
+                    }
                     self.refresh()?;
                 }
             },

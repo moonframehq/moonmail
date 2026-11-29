@@ -13,7 +13,7 @@ use {
     crate::{Archive, Error, Result, WalCheckpoint},
     std::{
         collections::VecDeque,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{
             Arc, Condvar, Mutex,
             atomic::{AtomicU64, Ordering},
@@ -30,9 +30,13 @@ const HIGH_WARN_THRESHOLD: Duration = Duration::from_millis(25);
 const LOW_WARN_THRESHOLD: Duration = Duration::from_millis(50);
 /// Wait this long after going idle before running a passive WAL checkpoint.
 const IDLE_CHECKPOINT_DELAY: Duration = Duration::from_millis(100);
-/// Run a passive WAL checkpoint after this many commits if no high-priority
-/// work is queued, keeping WAL size bounded under sustained ingest without
-/// stalling interactive writes on frequent fsyncs.
+/// Inspect the WAL file size every this many commits during sustained writes.
+const WAL_STAT_INTERVAL_COMMITS: u64 = 16;
+/// Trigger a passive WAL checkpoint once the WAL file reaches this size (3 MiB),
+/// keeping WAL growth bounded well below 8 MiB without checkpointing on tiny
+/// flag-toggle commits.
+const WAL_CHECKPOINT_BYTES: u64 = 3 * 1024 * 1024;
+/// Fallback commit threshold when the database has no file path (e.g. in-memory).
 const CHECKPOINT_EVERY_COMMITS: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,11 +45,14 @@ enum Priority {
     Low,
 }
 
+type TaskFn = Box<dyn FnOnce(&mut Archive, &State) -> bool + Send>;
+
 struct Task {
     label: &'static str,
     enqueued: Instant,
-    /// Returns true if the operation committed (`Ok`), advancing the generation.
-    run: Box<dyn FnOnce(&mut Archive) -> bool + Send>,
+    /// Returns true if the operation committed (`Ok`), advancing the generation
+    /// and notifying subscribers before replying to the caller.
+    run: TaskFn,
 }
 
 struct Queues {
@@ -234,9 +241,13 @@ impl ArchiveWriterHandle {
         let task = Task {
             label,
             enqueued: Instant::now(),
-            run: Box::new(move |archive: &mut Archive| {
+            run: Box::new(move |archive: &mut Archive, state: &State| {
                 let result = op(archive);
                 let ok = result.is_ok();
+                if ok {
+                    let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    notify_subscribers(state, generation);
+                }
                 let _ = reply_tx.send(result);
                 ok
             }),
@@ -271,7 +282,14 @@ fn run_writer(mut archive: Archive, state: &State) {
     {
         tracing::warn!(%error, "could not disable wal_autocheckpoint on archive writer");
     }
+    let wal_path = archive
+        .connection
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(format!("{path}-wal")));
     let mut dirty_commits = 0u64;
+    let mut commits_since_stat = 0u64;
+    let mut pending_wrap = false;
 
     loop {
         let next = {
@@ -319,7 +337,7 @@ fn run_writer(mut archive: Archive, state: &State) {
 
         let queue_wait = task.enqueued.elapsed();
         let exec_start = Instant::now();
-        let committed = (task.run)(&mut archive);
+        let committed = (task.run)(&mut archive, state);
         let exec_elapsed = exec_start.elapsed();
         let total_elapsed = task.enqueued.elapsed();
 
@@ -347,11 +365,24 @@ fn run_writer(mut archive: Archive, state: &State) {
 
         if committed {
             dirty_commits += 1;
-            let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            notify_subscribers(state, generation);
+            commits_since_stat += 1;
         }
 
-        if dirty_commits >= CHECKPOINT_EVERY_COMMITS {
+        let should_checkpoint = if let Some(path) = &wal_path {
+            if pending_wrap && commits_since_stat >= 4 {
+                commits_since_stat = 0;
+                true
+            } else if commits_since_stat >= WAL_STAT_INTERVAL_COMMITS {
+                commits_since_stat = 0;
+                std::fs::metadata(path).is_ok_and(|meta| meta.len() >= WAL_CHECKPOINT_BYTES)
+            } else {
+                false
+            }
+        } else {
+            dirty_commits >= CHECKPOINT_EVERY_COMMITS
+        };
+
+        if should_checkpoint && priority == Priority::Low {
             let high_waiting = {
                 let queues = state
                     .queues
@@ -359,9 +390,15 @@ fn run_writer(mut archive: Archive, state: &State) {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 !queues.high.is_empty()
             };
-            if !high_waiting {
-                run_passive_checkpoint(&archive);
-                dirty_commits = 0;
+            if !high_waiting && let Some(cp) = run_passive_checkpoint(&archive) {
+                if cp.checkpointed_frames >= cp.log_frames {
+                    dirty_commits = 0;
+                    pending_wrap = false;
+                } else {
+                    // A short-lived reader held an earlier snapshot; retry soon so
+                    // the WAL wraps back to frame 0 instead of growing unboundedly.
+                    pending_wrap = true;
+                }
             }
         }
     }
@@ -371,9 +408,13 @@ fn run_writer(mut archive: Archive, state: &State) {
     }
 }
 
-fn run_passive_checkpoint(archive: &Archive) {
-    if let Err(error) = archive.wal_checkpoint_passive() {
-        tracing::warn!(%error, "archive writer passive WAL checkpoint failed");
+fn run_passive_checkpoint(archive: &Archive) -> Option<WalCheckpoint> {
+    match archive.wal_checkpoint_passive() {
+        Ok(checkpoint) => Some(checkpoint),
+        Err(error) => {
+            tracing::warn!(%error, "archive writer passive WAL checkpoint failed");
+            None
+        },
     }
 }
 

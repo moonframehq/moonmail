@@ -274,6 +274,149 @@ fn sync_slice_and_frame_zero_optimistic_ui_reconcile_cleanly() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn interactive_navigation_stays_responsive_under_background_ingest_and_indexing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let archive_box = archive.mailbox("you@example.com", "Archive")?;
+    let mut seeded = Vec::new();
+    for n in 1..=30u32 {
+        let mailbox = if n % 5 == 0 { archive_box } else { inbox };
+        seeded.push(add(
+            &mut archive,
+            dir.path(),
+            mailbox,
+            n,
+            "\r\nSynthetic quarterly update",
+        )?);
+    }
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // Pre-prepare synthetic sync batches off-writer using an in-memory BlobStore
+    // so the background writer saturates SQLite WAL commits rather than disk fsyncs.
+    struct MemBlobs;
+    impl BlobStore for MemBlobs {
+        type Error = moonmail_store::BlobError;
+        fn put(&self, bytes: &[u8]) -> std::result::Result<String, Self::Error> {
+            Ok(moonmail_store::content_digest(bytes))
+        }
+        fn get(&self, _: &str) -> std::result::Result<Vec<u8>, Self::Error> {
+            Err(moonmail_store::BlobError::ExternalMissing)
+        }
+    }
+    let parser = moonmail_mime::StalwartParser::default();
+    let mut batches = Vec::new();
+    for seq in 100..300u64 {
+        let raw = format!(
+            "From: Sync <sync@example.org>\r\nTo: you@example.com\r\nSubject: Sync {seq}\r\nMessage-ID: <sync-{seq}@example.org>\r\n\r\nBackground payload {seq}"
+        );
+        let stored = moonmail_store::StoredMime::prepare(&parser, &MemBlobs, raw.as_bytes())?;
+        batches.push((seq, stored));
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bg_stop = std::sync::Arc::clone(&stop);
+    let writer = mail.writer_handle()?;
+    let sync_thread = std::thread::spawn(move || -> std::result::Result<u64, String> {
+        let mut count = 0u64;
+        for (seq, stored) in batches {
+            if bg_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            writer
+                .write_low_labeled("test_sync_ingest", move |archive| {
+                    let origin = format!("bg-{seq}");
+                    archive.ingest_stored_with_keywords(
+                        moonmail_store::IncomingMessage {
+                            account: "you@example.com",
+                            mailbox: inbox,
+                            origin: &origin,
+                            epoch: 1,
+                            uid: None,
+                            seen: false,
+                            starred: false,
+                            received_at: 1_700_000_000 + seq as i64,
+                            raw: stored,
+                        },
+                        &[],
+                    )?;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            count += 1;
+        }
+        Ok(count)
+    });
+
+    std::thread::sleep(Duration::from_millis(5));
+
+    let mut read_latencies = Vec::with_capacity(60);
+    let initial_gen = mail.writer_handle()?.generation();
+    for i in 0..120usize {
+        let id = seeded[i % seeded.len()];
+        let start = Instant::now();
+        match i % 4 {
+            0 => {
+                mail.select(id, true)?;
+                // Read-your-own-writes: the read-only handle sees the mark-read commit at once.
+                assert!(
+                    mail.archive()?
+                        .live_summary(id)?
+                        .is_some_and(|summary| !summary.unread),
+                    "select mark_read must be visible immediately on provider:mail's read-only handle"
+                );
+            },
+            1 => {
+                let before_starred = mail.selected.as_ref().map(|detail| detail.summary.starred);
+                mail.handle(tests::data(json!({"action":"star"})))?;
+                if let Some(was_starred) = before_starred {
+                    assert_eq!(
+                        mail.selected.as_ref().map(|detail| detail.summary.starred),
+                        Some(!was_starred),
+                        "star toggle must be visible immediately on provider:mail's read-only handle"
+                    );
+                }
+            },
+            2 => {
+                mail.handle(tests::data(json!({"action":"folder","id":inbox})))?;
+                read_latencies.push(start.elapsed());
+            },
+            _ => {
+                mail.handle(tests::data(json!({"action":"folder","id":0})))?;
+                read_latencies.push(start.elapsed());
+            },
+        }
+        mail.wake_background_workers();
+        mail.poll_search_indexer();
+        mail.poll_background()?;
+        mail.poll_reader()?;
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ingested = sync_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("sync thread panicked"))?
+        .map_err(|error| anyhow::anyhow!("sync thread failed: {error}"))?;
+    assert!(ingested > 0, "background ingest should have run");
+    assert!(
+        mail.writer_handle()?.generation() >= initial_gen + 60,
+        "ArchiveWriter generation must advance monotonically across all interactive writes"
+    );
+
+    read_latencies.sort_unstable();
+    let read_p95 = read_latencies[read_latencies.len() * 95 / 100];
+    assert!(
+        read_p95 < Duration::from_millis(50),
+        "interactive read navigation p95 under background load was {read_p95:?} (budget < 50 ms)"
+    );
+    Ok(())
+}
+
 /// Times clicks on a copy of a real archive. Never point it at the live
 /// archive: selecting marks messages read.
 /// `MOONMAIL_MSGVAULT=0 MOONMAIL_PERF_ROOT=/path/to/copy cargo test --release
