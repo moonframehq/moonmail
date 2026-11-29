@@ -88,13 +88,17 @@ pub fn is_plain_signed_data(der: &[u8]) -> bool {
 }
 
 fn plain_signed_data(der: &[u8]) -> Option<()> {
-    let info = expect(der, SEQUENCE)?;
+    // The parse must be exact: bytes after the ContentInfo, after its [0]
+    // field, or after the SignedData could hold another structure that the
+    // decoder reads but this walk never saw.
+    let info = expect(der, SEQUENCE).filter(|info| info.rest.is_empty())?;
     let content_type = expect(info.contents, OID)?;
     if content_type.contents != ID_SIGNED_DATA {
         return None;
     }
-    let explicit = expect(content_type.rest, EXPLICIT_0)?;
-    let signed = expect(explicit.contents, SEQUENCE)?;
+    let explicit =
+        expect(content_type.rest, EXPLICIT_0).filter(|explicit| explicit.rest.is_empty())?;
+    let signed = expect(explicit.contents, SEQUENCE).filter(|signed| signed.rest.is_empty())?;
     let version = expect(signed.contents, INTEGER)?;
     let digests = expect(version.rest, SET)?;
     let encapsulated = expect(digests.rest, SEQUENCE)?;
@@ -170,6 +174,45 @@ pub(crate) mod tests {
         assert!(!is_plain_signed_data(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]));
         assert!(!is_plain_signed_data(b"garbage"));
         assert!(!is_plain_signed_data(&[]));
+    }
+
+    #[test]
+    fn trailing_bytes_anywhere_in_the_envelope_count_as_encrypted() {
+        let enveloped = tlv(SEQUENCE, &tlv(OID, ID_ENVELOPED_DATA));
+        // After the whole ContentInfo.
+        let after_info = [signed_data(ID_DATA), enveloped.clone()].concat();
+        assert!(!is_plain_signed_data(&after_info));
+        // After the [0] field, inside the ContentInfo.
+        let signed = tlv(
+            SEQUENCE,
+            &[
+                tlv(INTEGER, &[1]),
+                tlv(SET, &[]),
+                tlv(SEQUENCE, &tlv(OID, ID_DATA)),
+                tlv(SET, &[]),
+            ]
+            .concat(),
+        );
+        let after_explicit = tlv(
+            SEQUENCE,
+            &[
+                tlv(OID, ID_SIGNED_DATA),
+                tlv(EXPLICIT_0, &signed),
+                enveloped.clone(),
+            ]
+            .concat(),
+        );
+        assert!(!is_plain_signed_data(&after_explicit));
+        // After the SignedData, inside the [0] field.
+        let after_signed = tlv(
+            SEQUENCE,
+            &[
+                tlv(OID, ID_SIGNED_DATA),
+                tlv(EXPLICIT_0, &[signed, enveloped].concat()),
+            ]
+            .concat(),
+        );
+        assert!(!is_plain_signed_data(&after_signed));
     }
 
     #[test]
