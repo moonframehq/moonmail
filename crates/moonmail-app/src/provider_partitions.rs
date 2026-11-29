@@ -104,7 +104,7 @@ impl Mail {
 mod tests {
     use super::{super::tests::data, *};
     fn check_worker_count(mail: &mut Mail) -> Result<()> {
-        super::super::perf_tests::wait(mail, |mail| {
+        perf_tests::wait(mail, |mail| {
             Ok(mail.boxes.counts_current(mail.counts_generation))
         })?;
         assert_eq!(
