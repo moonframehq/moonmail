@@ -70,6 +70,9 @@ impl Mail {
                 };
                 self.archive_mut()?
                     .save_search_from(name, &source, &predicate, &sources)?;
+                if let Some(worker) = &self.background {
+                    worker.wake_smart_counts();
+                }
                 self.refresh()?;
                 self.status="Query saved. Selected sources are combined with OR, then filtered by this query.".into();
             },
@@ -82,6 +85,9 @@ impl Mail {
             "search_delete" => {
                 let id = id()?;
                 self.archive()?.delete_search(id)?;
+                if let Some(worker) = &self.background {
+                    worker.wake_smart_counts();
+                }
                 if self.active_saved_search == Some(id) {
                     self.set_search(String::new(), None, false)?;
                 }

@@ -27,6 +27,7 @@ mod reader_message;
 mod reader_resources;
 mod reader_unsubscribe;
 mod remote_images;
+mod search_worker;
 mod toolbar;
 mod unread_badges;
 

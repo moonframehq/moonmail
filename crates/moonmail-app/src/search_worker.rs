@@ -1,0 +1,187 @@
+//! Dedicated background FTS5 indexer thread.
+//!
+//! Owns the single read-write [`SqliteIndex`] connection for `search.sqlite3`,
+//! reads pending journal rows from `archive.sqlite3` via a read-only handle,
+//! extracts attachment filenames from `FileBlobs`, commits bounded batches to
+//! `search.sqlite3`, and acknowledges the cursor.
+use {
+    moonmail_core::{BlobStore, IndexChange, SearchIndex},
+    moonmail_search::SqliteIndex,
+    moonmail_store::{Archive, FileBlobs},
+    std::{
+        path::{Path, PathBuf},
+        sync::mpsc::{self, RecvTimeoutError},
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
+    },
+};
+
+const IDLE_POLL: Duration = Duration::from_millis(500);
+const ERROR_PAUSE: Duration = Duration::from_secs(2);
+const BATCH_LIMIT: usize = 100;
+
+enum Command {
+    Wake,
+    Stop,
+}
+
+pub enum IndexerEvent {
+    /// One or more batches were committed to `search.sqlite3` and acknowledged.
+    Indexed,
+    Error(String),
+}
+
+pub struct SearchIndexer {
+    commands: mpsc::Sender<Command>,
+    pub events: mpsc::Receiver<IndexerEvent>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SearchIndexer {
+    pub fn start(root: PathBuf) -> std::io::Result<Self> {
+        let (commands, inbox) = mpsc::channel();
+        let (outbox, events) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("moonmail-search-index".into())
+            .spawn(move || run(&root, &inbox, &outbox))?;
+        Ok(Self {
+            commands,
+            events,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn wake(&self) {
+        let _ = self.commands.send(Command::Wake);
+    }
+}
+
+impl Drop for SearchIndexer {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn should_stop(inbox: &mpsc::Receiver<Command>) -> bool {
+    let mut stop = false;
+    for cmd in inbox.try_iter() {
+        if matches!(cmd, Command::Stop) {
+            stop = true;
+        }
+    }
+    stop
+}
+
+fn wait_for_work(inbox: &mpsc::Receiver<Command>, timeout: Duration) -> bool {
+    match inbox.recv_timeout(timeout) {
+        Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => false,
+        Ok(Command::Wake) => !should_stop(inbox),
+        Err(RecvTimeoutError::Timeout) => true,
+    }
+}
+
+fn index_one_batch(
+    reader: &Archive,
+    ack: &Archive,
+    blobs: &FileBlobs,
+    index: &mut SqliteIndex,
+) -> anyhow::Result<bool> {
+    let start = Instant::now();
+    let mut work = reader.index_work(BATCH_LIMIT)?;
+    for entry in &mut work {
+        let raw = blobs.get(&entry.blob)?;
+        match moonmail_mime::attachment_filenames(&raw) {
+            Ok(names) => entry.document.filenames = names.join("\n"),
+            Err(error) => {
+                tracing::warn!(message_id = entry.id.0, %error, "Attachment names unavailable");
+            },
+        }
+    }
+    let Some(last) = work.last() else {
+        return Ok(false);
+    };
+    index.apply(
+        &work
+            .iter()
+            .map(|entry| IndexChange::Upsert(entry.id, &entry.document))
+            .collect::<Vec<_>>(),
+    )?;
+    ack.acknowledge_index(last.sequence)?;
+    crate::perf::record("worker.search_index", start);
+    Ok(true)
+}
+
+fn run(root: &Path, inbox: &mpsc::Receiver<Command>, outbox: &mpsc::Sender<IndexerEvent>) {
+    let reader = match Archive::open_read_only(root) {
+        Ok(archive) => archive,
+        Err(error) => {
+            tracing::warn!(%error, "search indexer could not open read-only archive");
+            let _ = outbox.send(IndexerEvent::Error(format!("{error:#}")));
+            return;
+        },
+    };
+    let ack = match Archive::open(root) {
+        Ok(archive) => archive,
+        Err(error) => {
+            tracing::warn!(%error, "search indexer could not open archive for cursor ack");
+            let _ = outbox.send(IndexerEvent::Error(format!("{error:#}")));
+            return;
+        },
+    };
+    let mut index = match crate::local::open_index(root, &ack) {
+        Ok(index) => index,
+        Err(error) => {
+            tracing::warn!(%error, "search indexer could not open search.sqlite3");
+            let _ = outbox.send(IndexerEvent::Error(format!("{error:#}")));
+            return;
+        },
+    };
+    let blobs = FileBlobs::new(root);
+    let mut dirty = false;
+
+    loop {
+        if should_stop(inbox) {
+            break;
+        }
+        match index_one_batch(&reader, &ack, &blobs, &mut index) {
+            Ok(true) => {
+                dirty = true;
+                // Keep draining bounded batches while work remains.
+                continue;
+            },
+            Ok(false) => {
+                if dirty {
+                    dirty = false;
+                    if let Err(error) = index.wal_checkpoint_passive() {
+                        tracing::warn!(%error, "search index passive WAL checkpoint failed");
+                    }
+                    if outbox.send(IndexerEvent::Indexed).is_err() {
+                        break;
+                    }
+                }
+                if !wait_for_work(inbox, IDLE_POLL) {
+                    break;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "search index batch failed");
+                if outbox
+                    .send(IndexerEvent::Error(format!("{error:#}")))
+                    .is_err()
+                {
+                    break;
+                }
+                if !wait_for_work(inbox, ERROR_PAUSE) {
+                    break;
+                }
+            },
+        }
+    }
+
+    if let Err(error) = index.wal_checkpoint_truncate() {
+        tracing::warn!(%error, "search index shutdown WAL checkpoint failed");
+    }
+}

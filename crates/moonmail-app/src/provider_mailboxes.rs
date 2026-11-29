@@ -165,6 +165,13 @@ impl Mail {
         }
     }
 
+    /// Apply saved search counts computed on the background smart-counts thread.
+    pub(super) fn apply_smart_counts(&mut self, counts: Vec<(i64, ScopeCount)>) -> bool {
+        let changed = counts != self.boxes.smart;
+        self.boxes.smart = counts;
+        changed
+    }
+
     /// Re-run saved searches for their sidebar counts when due or forced.
     /// Returns whether a count changed. One unusable search shows no count
     /// instead of failing the others.
@@ -181,22 +188,8 @@ impl Mail {
         let (Some(archive), Some(index)) = (&mut self.archive, &self.index) else {
             return Ok(false);
         };
-        let mut counts = Vec::new();
-        for saved in archive.saved_searches()? {
-            let counted = archive
-                .resolve_search(saved.id)
-                .map_err(anyhow::Error::from)
-                .and_then(|(_, predicate)| {
-                    Ok(archive.count_predicate(index, &predicate, COUNT_CAP)?)
-                });
-            match counted {
-                Ok(count) => counts.push((saved.id, count)),
-                Err(error) => tracing::warn!(search = saved.id, %error, "smart mailbox count"),
-            }
-        }
-        let changed = counts != self.boxes.smart;
-        self.boxes.smart = counts;
-        Ok(changed)
+        let counts = background::compute_smart_counts(archive, index)?;
+        Ok(self.apply_smart_counts(counts))
     }
 
     /// Index List-Id for older messages, one bounded batch per call, when
@@ -210,10 +203,12 @@ impl Mail {
     }
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
-        // With the worker running, it backfills List-Id between queries.
-        let lists = self.background.is_none() && self.backfill_lists()?;
-        // A batch changes nothing visible unless the Lists view is open.
-        let lists = lists && self.lists_backfilled()?;
+        // With the background worker running, List-Id backfill and smart mailbox
+        // counts both run on their own dedicated threads.
+        if self.background.is_some() {
+            return Ok(false);
+        }
+        let lists = self.backfill_lists()? && self.lists_backfilled()?;
         let start = Instant::now();
         let smart = self.refresh_smart_counts(false)?;
         if smart {

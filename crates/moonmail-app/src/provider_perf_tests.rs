@@ -32,11 +32,12 @@ fn add(
     )?)
 }
 
-/// Poll the worker and the inspection thread, as ticks do, until `done`.
+/// Poll background workers and inspection thread, as ticks do, until `done`.
 fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(mail)? {
         anyhow::ensure!(Instant::now() < deadline, "background work did not arrive");
+        mail.poll_search_indexer();
         mail.poll_background()?;
         mail.poll_inspection()?;
         std::thread::sleep(Duration::from_millis(5));
@@ -86,6 +87,37 @@ fn clicks_leave_counts_correspondence_and_large_originals_to_threads() -> Result
     );
     wait(&mut mail, |mail| Ok(!mail.attachments.is_empty()))?;
     assert!(serde_json::to_string(&mail.attachments)?.contains("big.txt"));
+    Ok(())
+}
+
+#[test]
+fn background_indexer_and_smart_counts_run_off_provider_thread() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    for n in 1..=5 {
+        add(&mut archive, dir.path(), inbox, n, "\r\nQuarterly needle")?;
+    }
+    archive.save_search(
+        "Needles",
+        "body:needle",
+        &moonmail_search::parse_query("body:needle")?,
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // `mailbox_tick` does zero synchronous DB work when background workers are running.
+    assert!(!mail.mailbox_tick()?);
+
+    // SearchIndexer indexes all 5 messages in the background and smart-counts worker updates.
+    wait(&mut mail, |mail| {
+        let smart = &mail.snapshot()?["smart_mailboxes"][0]["count"]["total"];
+        Ok(*smart == json!(5))
+    })?;
+    assert!(mail.archive()?.index_work(10)?.is_empty());
     Ok(())
 }
 

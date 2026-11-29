@@ -175,9 +175,11 @@ pub struct Mail {
     outside: outside::Outside,
     boxes: mailboxes::Boxes,
     history: crate::history::History,
-    /// Display-only queries off the UI thread; None works inline (tests, or
-    /// when the worker could not start).
+    /// Display-only queries, smart counts, and backfill off the UI thread;
+    /// None works inline (tests, or when the worker could not start).
     background: Option<background::Worker>,
+    /// Dedicated background FTS5 indexer owning the single RW `search.sqlite3`.
+    search_indexer: Option<crate::search_worker::SearchIndexer>,
     counts_generation: u64,
     related_cache: relationships::RelatedCache,
 }
@@ -259,6 +261,7 @@ impl Mail {
             boxes: Default::default(),
             history: Default::default(),
             background: None,
+            search_indexer: None,
             counts_generation: 0,
             related_cache: Default::default(),
         }
@@ -328,12 +331,71 @@ impl Mail {
         self.count_scope()
     }
 
-    /// Start the query worker; on failure everything keeps working inline.
+    /// Start background query, smart-count, backfill, and FTS5 indexing threads.
+    /// On failure, affected work falls back inline.
     pub(super) fn start_background(&mut self) {
+        match crate::search_worker::SearchIndexer::start(self.root.clone()) {
+            Ok(indexer) => {
+                // Switch provider:mail's own search.sqlite3 handle to strictly read-only
+                // so `SearchIndexer` owns the single RW connection to search.sqlite3.
+                self.index = None;
+                match SqliteIndex::open_read_only(self.root.join("search.sqlite3")) {
+                    Ok(ro) => self.index = Some(ro),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not reopen search.sqlite3 read-only");
+                    },
+                }
+                self.search_indexer = Some(indexer);
+            },
+            Err(error) => {
+                tracing::warn!(%error, "search indexer did not start; indexing inline");
+            },
+        }
         match background::Worker::start(self.root.clone()) {
             Ok(worker) => self.background = Some(worker),
             Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
         }
+    }
+
+    /// Wake background index/smart-count/backfill workers after archive mutations.
+    pub(super) fn wake_background_workers(&self) {
+        if let Some(indexer) = &self.search_indexer {
+            indexer.wake();
+        }
+        if let Some(worker) = &self.background {
+            worker.wake_smart_counts();
+            worker.wake_backfill();
+        }
+    }
+
+    /// Poll finished batches from the dedicated `SearchIndexer` thread.
+    /// Only triggers a list refresh when an active search or saved search is open.
+    fn poll_search_indexer(&mut self) -> bool {
+        let Some(indexer) = &self.search_indexer else {
+            return false;
+        };
+        let events: Vec<_> = indexer.events.try_iter().collect();
+        let mut refresh_active_search = false;
+        let mut indexed = false;
+        for event in events {
+            match event {
+                crate::search_worker::IndexerEvent::Indexed => {
+                    indexed = true;
+                    self.prepared_search = None;
+                    if !self.search.trim().is_empty() || self.active_saved_search.is_some() {
+                        refresh_active_search = true;
+                    }
+                },
+                crate::search_worker::IndexerEvent::Error(error) => {
+                    self.error = error;
+                    refresh_active_search = true;
+                },
+            }
+        }
+        if indexed && let Some(worker) = &self.background {
+            worker.wake_smart_counts();
+        }
+        refresh_active_search
     }
 
     /// Apply finished background queries. Returns whether the view changed;
@@ -354,6 +416,9 @@ impl Mail {
                 },
                 background::Reply::Folders { generation, result } => {
                     changed |= self.apply_folders(generation, result);
+                },
+                background::Reply::SmartCounts(counts) => {
+                    changed |= self.apply_smart_counts(counts);
                 },
                 background::Reply::ListsBackfilled => changed |= self.lists_backfilled()?,
             }
@@ -1481,6 +1546,7 @@ impl Mail {
             },
             "reindex" => {
                 self.archive()?.reset_index()?;
+                self.wake_background_workers();
                 self.status = "Rebuilding search in bounded batches…".into();
             },
             _ => {},
@@ -1695,6 +1761,9 @@ impl Native for Mail {
                 }
             }
         }
+        if maildir_changed {
+            self.wake_background_workers();
+        }
         if maildir_changed
             && let Some(selected) = &mut self.selected
             && let Some(archive) = &self.archive
@@ -1718,12 +1787,16 @@ impl Native for Mail {
                 changed = true;
             },
         }
-        match self.index_pending() {
-            Ok(indexed) => changed |= indexed,
-            Err(error) => {
-                self.error = format!("{error:#}");
-                changed = true;
-            },
+        if self.search_indexer.is_some() {
+            changed |= self.poll_search_indexer();
+        } else {
+            match self.index_pending() {
+                Ok(indexed) => changed |= indexed,
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    changed = true;
+                },
+            }
         }
         match self.mailbox_tick() {
             Ok(counted) => changed |= counted,
