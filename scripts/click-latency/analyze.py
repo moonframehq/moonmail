@@ -107,13 +107,14 @@ def analyze_paths(paths, manifest):
             all_steps.append(enriched)
 
     def metrics_for(rows):
+        settled = [r for r in rows if not r.get("timed_out")]
         return {
             "list_pts_ms": summarize([r.get("list_pts_ms") for r in rows]),
             "list_wall_ms": summarize([r.get("list_wall_ms") for r in rows]),
             "reader_first_pts_ms": summarize([r.get("reader_first_pts_ms") for r in rows]),
             "reader_first_wall_ms": summarize([r.get("reader_first_wall_ms") for r in rows]),
-            "reader_settle_pts_ms": summarize([r.get("reader_settle_pts_ms") for r in rows]),
-            "reader_settle_wall_ms": summarize([r.get("reader_settle_wall_ms") for r in rows]),
+            "reader_settle_pts_ms": summarize([r.get("reader_settle_pts_ms") for r in settled]),
+            "reader_settle_wall_ms": summarize([r.get("reader_settle_wall_ms") for r in settled]),
             "frames_changed": summarize([r.get("reader_frames_changed") for r in rows]),
         }
 

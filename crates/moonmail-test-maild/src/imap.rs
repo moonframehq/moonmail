@@ -501,8 +501,11 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                 crate::fetch::items(&mut line, message, &items)?;
                 rendered.push((index, line));
             }
+            let emit_flags = items
+                .iter()
+                .any(|i| matches!(i, MessageDataItemName::Flags));
             let emit_modseq = since.is_some()
-                && !items
+                || items
                     .iter()
                     .any(|i| matches!(i, MessageDataItemName::ModSeq));
             for (index, line) in rendered {
@@ -512,6 +515,13 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     message.modseq = folder.highest_modseq;
                 }
                 write!(out, "* {} FETCH (UID {}", index + 1, message.uid)?;
+                if emit_flags {
+                    write!(
+                        out,
+                        " FLAGS ({})",
+                        message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
+                    )?;
+                }
                 if emit_modseq {
                     write!(out, " MODSEQ ({})", message.modseq)?;
                 }
@@ -605,7 +615,13 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             if destination == source {
                 return Err(Error::Invalid("Destination equals source"));
             }
-            let uid = store.append(account, &destination, &message.raw, message.flags.clone())?;
+            let uid = store.append_with_date(
+                account,
+                &destination,
+                &message.raw,
+                message.flags.clone(),
+                message.internal_date.clone(),
+            )?;
             code = format!("[COPYUID {} {} {uid}] ", store.epoch, message.uid);
             if matches!(command.body, CommandBody::Move { .. }) {
                 store.remove(account, source, *index)?;

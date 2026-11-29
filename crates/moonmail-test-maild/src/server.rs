@@ -440,6 +440,86 @@ mod tests {
             !fetch.contains("01-Jan-2026"),
             "seeded messages should carry real INTERNALDATEs: {fetch}"
         );
+
+        // Find an unread seeded message, mark it \Seen via non-PEEK FETCH with
+        // explicit FLAGS and MODSEQ, and verify both reflect the post-update state.
+        reader.get_mut().write_all(b"c6 UID SEARCH UNSEEN\r\n")?;
+        let search = read_until_tag(&mut reader, "c6 ")?;
+        let unread_uid = search
+            .lines()
+            .find(|line| line.starts_with("* SEARCH "))
+            .and_then(|line| line.split_whitespace().nth(2))
+            .ok_or(Error::Invalid(
+                "Expected at least one unseen seeded message",
+            ))?
+            .to_owned();
+        reader.get_mut().write_all(
+            format!("c7 UID FETCH {unread_uid} (FLAGS MODSEQ INTERNALDATE)\r\n").as_bytes(),
+        )?;
+        let before = read_until_tag(&mut reader, "c7 ")?;
+        let orig_date = before
+            .split("INTERNALDATE \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .ok_or(Error::Invalid("Missing INTERNALDATE before move"))?
+            .to_owned();
+        assert!(!before.contains("\\Seen"), "{before}");
+
+        reader
+            .get_mut()
+            .write_all(format!("c8 UID FETCH {unread_uid} (BODY[] FLAGS MODSEQ)\r\n").as_bytes())?;
+        let opened = read_until_tag(&mut reader, "c8 ")?;
+        assert!(
+            opened.contains("\\Seen"),
+            "FETCH BODY[] should emit updated \\Seen: {opened}"
+        );
+
+        reader
+            .get_mut()
+            .write_all(format!("c9 UID FETCH {unread_uid} (FLAGS MODSEQ)\r\n").as_bytes())?;
+        let after = read_until_tag(&mut reader, "c9 ")?;
+        let extract_modseq = |resp: &str| -> Option<String> {
+            resp.split("MODSEQ (")
+                .nth(1)
+                .and_then(|rest| rest.split(')').next())
+                .map(str::to_owned)
+        };
+        let modseq_before = extract_modseq(&before);
+        let modseq_opened = extract_modseq(&opened);
+        let modseq_after = extract_modseq(&after);
+        assert_ne!(
+            modseq_before, modseq_opened,
+            "MODSEQ must advance on \\Seen"
+        );
+        assert_eq!(
+            modseq_opened, modseq_after,
+            "FETCH BODY[] MODSEQ must return the updated MODSEQ"
+        );
+
+        // UID COPY and UID MOVE must preserve the source message's INTERNALDATE.
+        reader
+            .get_mut()
+            .write_all(format!("c10 UID COPY {unread_uid} Archive\r\n").as_bytes())?;
+        assert!(read_until_tag(&mut reader, "c10 ")?.contains("c10 OK"));
+        reader
+            .get_mut()
+            .write_all(format!("c11 UID MOVE {unread_uid} Trash\r\n").as_bytes())?;
+        assert!(read_until_tag(&mut reader, "c11 ")?.contains("c11 OK"));
+
+        for (tag, folder) in [("c12", "Archive"), ("c13", "Trash")] {
+            reader
+                .get_mut()
+                .write_all(format!("{tag}s SELECT {folder}\r\n").as_bytes())?;
+            assert!(read_until_tag(&mut reader, &format!("{tag}s "))?.contains("OK"));
+            reader
+                .get_mut()
+                .write_all(format!("{tag}f FETCH 1 (INTERNALDATE)\r\n").as_bytes())?;
+            let moved = read_until_tag(&mut reader, &format!("{tag}f "))?;
+            assert!(
+                moved.contains(&format!("INTERNALDATE \"{orig_date}\"")),
+                "{folder} should preserve INTERNALDATE {orig_date}: {moved}"
+            );
+        }
         Ok(())
     }
 

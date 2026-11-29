@@ -38,13 +38,10 @@ pub(crate) fn items(
     let mut tree: Option<mime::Part> = None;
     for item in items {
         match item {
-            MessageDataItemName::Uid => {},
-            MessageDataItemName::Flags => write!(
-                out,
-                " FLAGS ({})",
-                message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
-            )?,
-            MessageDataItemName::ModSeq => write!(out, " MODSEQ ({})", message.modseq)?,
+            // UID, FLAGS, and MODSEQ are emitted in imap.rs after any \Seen update
+            // so responses always reflect the post-FETCH flags and modseq.
+            MessageDataItemName::Uid | MessageDataItemName::Flags | MessageDataItemName::ModSeq => {
+            },
             MessageDataItemName::Rfc822Size => write!(out, " RFC822.SIZE {}", raw.len())?,
             MessageDataItemName::InternalDate => {
                 write!(out, " INTERNALDATE \"{}\"", message.internal_date)?;
