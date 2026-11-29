@@ -74,21 +74,28 @@ impl Mail {
                         .and_then(Data::as_bool)
                         .context("Choose whether to enable this rule")?,
                 };
-                self.archive_mut()?.save_keyword_rule(&rule)?;
+                self.write_high("save_keyword_rule", move |archive| {
+                    archive.save_keyword_rule(&rule)
+                })?;
                 self.status =
                     "Rule saved for future folder entries; use Edit to reopen this version".into();
             },
-            "rule_delete" => self
-                .archive()?
-                .delete_keyword_rule(integer("id")?, integer("revision")?)?,
+            "rule_delete" => {
+                let rule_id = integer("id")?;
+                let revision = integer("revision")?;
+                self.write_high("delete_keyword_rule", move |archive| {
+                    archive.delete_keyword_rule(rule_id, revision)
+                })?;
+            },
             "rule_apply" => {
                 let ids = self.move_selection();
                 self.validate_move_choice(message, &ids)?;
-                let count = self.archive_mut()?.apply_keyword_rule(
-                    integer("id")?,
-                    integer("revision")?,
-                    &ids,
-                )?;
+                let rule_id = integer("id")?;
+                let revision = integer("revision")?;
+                let ids_for_write = ids.clone();
+                let count = self.write_high("apply_keyword_rule", move |archive| {
+                    archive.apply_keyword_rule(rule_id, revision, &ids_for_write)
+                })?;
                 self.flush_messages(&ids)?;
                 self.refresh()?;
                 self.status = format!(
@@ -154,7 +161,9 @@ mod tests {
         assert_eq!(mail.archive()?.message_keywords(ids[0])?, ["followup"]);
         let mut revised = rule.clone();
         revised.enabled = false;
-        mail.archive_mut()?.save_keyword_rule(&revised)?;
+        mail.write_high("test_save_rule", move |archive| {
+            archive.save_keyword_rule(&revised)
+        })?;
         assert!(mail.handle(data(apply)).is_err());
         assert!(
             mail.handle(data(

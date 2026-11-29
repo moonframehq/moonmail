@@ -32,7 +32,7 @@ fn mail_with(raw: &[u8]) -> Result<(tempfile::TempDir, Mail, MessageId)> {
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     Ok((dir, mail, id))
 }
@@ -141,7 +141,7 @@ fn protection_happens_before_freezing_and_failures_queue_nothing() -> Result<()>
     let mut mail = Mail::new(dir.path().to_owned(), true);
     let archive = Archive::open(dir.path())?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.security.test_protect = Some(fake_protect);
     mail.handle(data(json!({"action":"compose"})))?;
     let id = mail.draft.as_ref().context("missing draft")?.id.clone();

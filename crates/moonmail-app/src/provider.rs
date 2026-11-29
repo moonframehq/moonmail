@@ -7,7 +7,7 @@ use {
     },
     moonmail_network::{Account, Auth, Keychain},
     moonmail_search::SqliteIndex,
-    moonmail_store::{Archive, Draft, DraftCursor, FileBlobs},
+    moonmail_store::{Archive, ArchiveWriter, ArchiveWriterHandle, Draft, DraftCursor, FileBlobs},
     serde_json::json,
     std::{
         collections::{HashMap, HashSet},
@@ -111,6 +111,8 @@ pub struct Mail {
     demo: bool,
     scrambled: bool,
     archive: Option<Archive>,
+    writer: Option<ArchiveWriter>,
+    writer_handle: Option<ArchiveWriterHandle>,
     index: Option<SqliteIndex>,
     query: MailQuery,
     search: String,
@@ -191,6 +193,8 @@ impl Mail {
             demo,
             scrambled: false,
             archive: None,
+            writer: None,
+            writer_handle: None,
             index: None,
             query: MailQuery::default(),
             search: String::new(),
@@ -278,8 +282,51 @@ impl Mail {
     fn archive(&self) -> Result<&Archive> {
         self.archive.as_ref().context("Archive is starting")
     }
-    fn archive_mut(&mut self) -> Result<&mut Archive> {
-        self.archive.as_mut().context("Archive is starting")
+
+    pub(super) fn writer_handle(&self) -> Result<ArchiveWriterHandle> {
+        self.writer_handle
+            .clone()
+            .context("Archive writer is starting")
+    }
+
+    /// Execute an interactive user mutation on the strict high-priority lane
+    /// of the single in-process `ArchiveWriter` thread.
+    ///
+    /// Advances `outside.version` when no concurrent writer committed alongside
+    /// us so `outside_changes()` does not mistake our own commit for an outside
+    /// client edit.
+    pub(super) fn write_high<T, F>(&mut self, label: &'static str, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Archive) -> moonmail_store::Result<T> + Send + 'static,
+    {
+        let handle = self.writer_handle()?;
+        let before_gen = handle.generation();
+        let before_dv = self
+            .archive
+            .as_ref()
+            .and_then(|archive| archive.data_version().ok());
+        let result = handle.write_high_labeled(label, op)?;
+        let after_gen = handle.generation();
+        if before_dv == Some(self.outside.version)
+            && after_gen == before_gen + 1
+            && let Some(after_dv) = self
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.data_version().ok())
+        {
+            self.outside.version = after_dv;
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_test_archive(&mut self, archive: Archive) -> Result<()> {
+        let writer = ArchiveWriter::from_archive(archive)?;
+        self.writer_handle = Some(writer.handle());
+        self.writer = Some(writer);
+        self.archive = Some(Archive::open_read_only_searchable(&self.root)?);
+        Ok(())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -334,7 +381,11 @@ impl Mail {
     /// Start background query, smart-count, backfill, and FTS5 indexing threads.
     /// On failure, affected work falls back inline.
     pub(super) fn start_background(&mut self) {
-        match crate::search_worker::SearchIndexer::start(self.root.clone()) {
+        let Some(writer) = self.writer_handle.clone() else {
+            tracing::warn!("archive writer unavailable; background workers not started");
+            return;
+        };
+        match crate::search_worker::SearchIndexer::start(self.root.clone(), writer.clone()) {
             Ok(indexer) => {
                 // Switch provider:mail's own search.sqlite3 handle to strictly read-only
                 // so `SearchIndexer` owns the single RW connection to search.sqlite3.
@@ -351,7 +402,7 @@ impl Mail {
                 tracing::warn!(%error, "search indexer did not start; indexing inline");
             },
         }
-        match background::Worker::start(self.root.clone()) {
+        match background::Worker::start(self.root.clone(), writer) {
             Ok(worker) => self.background = Some(worker),
             Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
         }
@@ -427,12 +478,14 @@ impl Mail {
     }
 
     fn index_pending(&mut self) -> Result<bool> {
-        let (Some(archive), Some(index)) = (&self.archive, &mut self.index) else {
+        let (Some(archive), Some(index), Some(writer)) =
+            (&self.archive, &mut self.index, &self.writer_handle)
+        else {
             return Ok(false);
         };
         // A failed journal acknowledgment can still follow a successful index
         // commit, so discard the cached match set on errors as well.
-        let result = crate::local::index_batch(&self.root, archive, index);
+        let result = crate::local::index_batch_with_writer(&self.root, archive, writer, index);
         if !matches!(result, Ok(false)) {
             self.prepared_search = None;
         }
@@ -457,7 +510,9 @@ impl Mail {
                 .archive()?
                 .live_summary(id)?
                 .is_some_and(|summary| summary.unread);
-            self.archive_mut()?.set_flag(id, "seen", true)?;
+            self.write_high("select_mark_read", move |archive| {
+                archive.set_flag(id, "seen", true)
+            })?;
             self.flush_messages(&[id])?;
             if was_unread {
                 // Shown at once; the background recount confirms it.
@@ -811,20 +866,30 @@ impl Mail {
             moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), raw)?
                 .message_id
         };
-        let id = self.archive_mut()?.queue_with_message_id(
-            &draft,
-            account,
-            &blob,
-            recipients,
-            message_id.as_deref(),
-        )?;
+        let draft_for_queue = draft.clone();
+        let account_owned = account.to_owned();
+        let recipients_owned = recipients.to_vec();
+        let id = self.write_high("queue_outbox", move |archive| {
+            archive.queue_with_message_id(
+                &draft_for_queue,
+                &account_owned,
+                &blob,
+                &recipients_owned,
+                message_id.as_deref(),
+            )
+        })?;
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
             self.draft = None;
         }
         self.outbox_before = None;
         self.outbox_history.clear();
         if send {
-            self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
+            let writer = self.writer_handle()?;
+            self.launch(move |root, _| {
+                Ok(moonmail_network::send_queued_with_writer(
+                    &root, id, writer,
+                )?)
+            })?;
         } else {
             self.status = "Queued locally. Open Outbox to send, edit, or cancel.".into();
         }
@@ -900,25 +965,28 @@ impl Mail {
                     self.job.is_none(),
                     "Wait for the current Sync before retrying"
                 );
-                self.archive()?.retry_draft_upload(&text("message_id"))?;
+                let message_id = text("message_id");
+                self.write_high("retry_draft_upload", move |archive| {
+                    archive.retry_draft_upload(&message_id)
+                })?;
             },
             "expunge_dismiss" => {
-                self.archive_mut()?.finish_expunge(
-                    message
-                        .get("id")
-                        .and_then(Data::as_i64)
-                        .context("Missing operation")?,
-                    "dismissed",
-                )?;
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Missing operation")?;
+                self.write_high("expunge_dismiss", move |archive| {
+                    archive.finish_expunge(id, "dismissed")
+                })?;
             },
             "expunge_retry" => {
-                self.archive_mut()?.finish_expunge(
-                    message
-                        .get("id")
-                        .and_then(Data::as_i64)
-                        .context("Missing operation")?,
-                    "queued",
-                )?;
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Missing operation")?;
+                self.write_high("expunge_retry", move |archive| {
+                    archive.finish_expunge(id, "queued")
+                })?;
             },
             "folder_create" | "folder_rename" | "folder_delete" | "folder_cancel"
             | "folder_dismiss" => self.handle_folder_edit(&action, &message)?,
@@ -935,19 +1003,16 @@ impl Mail {
                 if let Some(expected) = message.get("id").and_then(Data::as_i64) {
                     anyhow::ensure!(expected == id.0 as i64, "Thread selection changed");
                 }
-                let count = self
-                    .archive_mut()?
-                    .set_thread_seen(id, action == "thread_read")?;
+                let seen = action == "thread_read";
+                let count = self.write_high("set_thread_seen", move |archive| {
+                    archive.set_thread_seen(id, seen)
+                })?;
                 self.flush_messages(&[id])?;
                 self.selected = Some(self.archive()?.detail(id)?);
                 self.refresh()?;
                 self.status = format!(
                     "{count} thread messages marked {} across all folders",
-                    if action == "thread_read" {
-                        "read"
-                    } else {
-                        "unread"
-                    }
+                    if seen { "read" } else { "unread" }
                 );
             },
             "selection_flag" => {
@@ -957,7 +1022,11 @@ impl Mail {
                     .get("value")
                     .and_then(Data::as_bool)
                     .context("Choose a flag value")?;
-                let count = self.archive_mut()?.set_flags(&ids, &text("kind"), value)?;
+                let kind = text("kind");
+                let ids_for_write = ids.clone();
+                let count = self.write_high("selection_flag", move |archive| {
+                    archive.set_flags(&ids_for_write, &kind, value)
+                })?;
                 self.flush_messages(&ids)?;
                 self.refresh()?;
                 // Refresh displayed flags without turning an explicit unread
@@ -1009,14 +1078,17 @@ impl Mail {
                 };
                 let source = self.query.mailbox;
                 let copying = action == "choose_copy" || action == "copy_messages";
-                let count = if self.query.unified_inbox {
-                    self.archive_mut()?
-                        .queue_inbox_transfers(&ids, target, copying)?
-                } else if copying {
-                    self.archive_mut()?.queue_copies(&ids, source, target)?
-                } else {
-                    self.archive_mut()?.queue_moves(&ids, source, target)?
-                };
+                let unified_inbox = self.query.unified_inbox;
+                let ids_for_write = ids.clone();
+                let count = self.write_high("queue_transfers", move |archive| {
+                    if unified_inbox {
+                        archive.queue_inbox_transfers(&ids_for_write, target, copying)
+                    } else if copying {
+                        archive.queue_copies(&ids_for_write, source, target)
+                    } else {
+                        archive.queue_moves(&ids_for_write, source, target)
+                    }
+                })?;
                 self.flush_messages(&ids)?;
                 self.checked.clear();
                 self.refresh()?;
@@ -1045,7 +1117,9 @@ impl Mail {
                             .any(|folder| folder.id == id && folder.account == account),
                     "Choose a folder on a connected IMAP account"
                 );
-                self.archive()?.set_sync_enabled(id, enabled)?;
+                self.write_high("folder_sync", move |archive| {
+                    archive.set_sync_enabled(id, enabled)
+                })?;
                 self.workers.flush(&account);
                 self.refresh()?;
             },
@@ -1063,7 +1137,9 @@ impl Mail {
                     "default" => None,
                     _ => bail!("Choose Archive, Trash, Sent, Junk, or server default"),
                 };
-                self.archive_mut()?.set_mailbox_role(id, role)?;
+                self.write_high("folder_role", move |archive| {
+                    archive.set_mailbox_role(id, role)
+                })?;
                 self.status = "Folder role saved".into();
             },
             "cancel_move" | "dismiss_move" => {
@@ -1071,11 +1147,14 @@ impl Mail {
                     .get("id")
                     .and_then(Data::as_i64)
                     .context("Choose a mail operation")?;
-                if action == "cancel_move" {
-                    self.archive()?.cancel_move(id)?;
-                } else {
-                    self.archive()?.dismiss_unknown_move(id)?;
-                }
+                let cancel = action == "cancel_move";
+                self.write_high("move_operation_update", move |archive| {
+                    if cancel {
+                        archive.cancel_move(id)
+                    } else {
+                        archive.dismiss_unknown_move(id)
+                    }
+                })?;
                 self.status = "Mail operation updated".into();
             },
             "fonts_load" => {
@@ -1417,11 +1496,10 @@ impl Mail {
                     } else {
                         false
                     };
-                    self.archive_mut()?.set_flag(
-                        id,
-                        if action == "star" { "flagged" } else { "seen" },
-                        value,
-                    )?;
+                    let kind = if action == "star" { "flagged" } else { "seen" };
+                    self.write_high("toggle_flag", move |archive| {
+                        archive.set_flag(id, kind, value)
+                    })?;
                     self.flush_messages(&[id])?;
                     self.selected = Some(self.archive()?.detail(id)?);
                     self.refresh()?;
@@ -1476,7 +1554,12 @@ impl Mail {
                     .get("id")
                     .and_then(Data::as_i64)
                     .context("Missing outbox id")?;
-                self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    Ok(moonmail_network::send_queued_with_writer(
+                        &root, id, writer,
+                    )?)
+                })?;
             },
             "sync" => {
                 self.start_sync()?;
@@ -1511,23 +1594,32 @@ impl Mail {
                 };
                 anyhow::ensure!(paths.len() == 1, "Choose one Maildir root");
                 let path = PathBuf::from(paths[0].as_str().context("Invalid Maildir path")?);
-                self.launch(move |root, _| crate::live_maildir::attach(&root, &path))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    crate::live_maildir::attach_with_writer(&root, &path, &writer)
+                })?;
                 self.status = "Connecting live Maildir…".into();
             },
             "msgvault_remove" => {
                 let account = text("account");
-                self.launch(move |root, _| {
-                    Archive::open(&root)?.remove_msgvault(&account)?;
+                let writer = self.writer_handle()?;
+                self.launch(move |_, _| {
+                    writer.write_high_labeled("remove_msgvault", move |archive| {
+                        archive.remove_msgvault(&account)
+                    })?;
                     Ok(())
                 })?;
                 self.status = "Removing msgvault account…".into();
             },
             "msgvault_restore" => {
-                self.launch(move |root, _| {
-                    Archive::open(&root)?.forget_removed_msgvault()?;
+                let writer = self.writer_handle()?;
+                self.launch(move |_, _| {
+                    writer.write_high_labeled("forget_removed_msgvault", |archive| {
+                        archive.forget_removed_msgvault()
+                    })?;
                     let database = crate::msgvault::locate()
                         .context("No msgvault archive found in $MSGVAULT_HOME or ~/.msgvault")?;
-                    crate::msgvault::detect(&root, &database)?;
+                    crate::msgvault::detect_with_writer(&database, &writer)?;
                     Ok(())
                 })?;
                 self.status = "Looking for msgvault accounts…".into();
@@ -1538,14 +1630,15 @@ impl Mail {
                 };
                 anyhow::ensure!(paths.len() == 1, "Choose one mail source");
                 let path = PathBuf::from(paths[0].as_str().context("Invalid import path")?);
+                let writer = self.writer_handle()?;
                 self.launch(move |root, _| {
-                    crate::mail_import::from_path(&path, &root)?;
+                    crate::mail_import::from_path_with_writer(&path, &root, writer)?;
                     Ok(())
                 })?;
                 self.status = "Importing local mail…".into();
             },
             "reindex" => {
-                self.archive()?.reset_index()?;
+                self.write_high("reindex", |archive| archive.reset_index())?;
                 self.wake_background_workers();
                 self.status = "Rebuilding search in bounded batches…".into();
             },
@@ -1559,22 +1652,35 @@ impl Mail {
 impl Mail {
     fn start_maildir(&mut self) -> Result<()> {
         if self.maildir.is_none() && !self.archive()?.maildir_accounts()?.is_empty() {
-            self.maildir = Some(crate::live_maildir::Worker::start(self.root.clone())?);
+            self.maildir = Some(crate::live_maildir::Worker::start(
+                self.root.clone(),
+                self.writer_handle()?,
+            )?);
         }
         if self.msgvault.is_none() && !self.archive()?.msgvault_accounts()?.is_empty() {
-            self.msgvault = Some(crate::msgvault::Worker::start(self.root.clone())?);
+            self.msgvault = Some(crate::msgvault::Worker::start(
+                self.root.clone(),
+                self.writer_handle()?,
+            )?);
         }
         Ok(())
     }
 
     fn initialize(&mut self) -> Result<()> {
-        let archive = Archive::open(&self.root)?;
+        // Start the single in-process prioritized ArchiveWriter thread first
+        // (runs schema migrations before returning), then open provider:mail's
+        // own Archive connection strictly read-only (with TEMP search tables).
+        let writer = ArchiveWriter::start(&self.root)?;
+        let handle = writer.handle();
+        let archive = Archive::open_read_only_searchable(&self.root)?;
         self.preferences = crate::fonts::Preferences::load(&self.root)?;
 
         self.query.threaded = self.preferences.threaded;
-        self.index = Some(crate::local::open_index(&self.root, &archive)?);
+        self.index = Some(crate::local::open_index_with_writer(&self.root, &handle)?);
         self.boxes.styles = crate::mailbox_styles::Styles::load(&self.root)?;
         self.draft = archive.latest_draft()?;
+        self.writer_handle = Some(handle);
+        self.writer = Some(writer);
         self.archive = Some(archive);
         #[cfg(not(test))]
         self.start_background();

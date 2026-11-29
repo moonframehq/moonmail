@@ -65,6 +65,69 @@ impl Archive {
         Ok(())
     }
 
+    /// Pure read of the mailbox's current `inventory_generation` and checkpoint
+    /// before starting a network scan off the writer thread.
+    pub fn mailbox_inventory_base(&self, mailbox: i64) -> Result<(i64, Option<SyncCheckpoint>)> {
+        let generation: i64 = self.connection.query_row(
+            "SELECT inventory_generation FROM mailboxes WHERE id=?1",
+            [mailbox],
+            |row| row.get(0),
+        )?;
+        Ok((generation, self.sync_checkpoint(mailbox)?))
+    }
+
+    /// Initialize temporary staging tables using a `base_generation` captured
+    /// before the network scan began.
+    pub fn begin_mailbox_inventory_with_base(
+        &self,
+        mailbox: i64,
+        base_generation: i64,
+    ) -> Result<()> {
+        self.begin_sync_inventory()?;
+        self.connection.execute(
+            "INSERT INTO sync_base VALUES (?1,?2)",
+            params![mailbox, base_generation],
+        )?;
+        Ok(())
+    }
+
+    /// Current `inventory_generation` for `mailbox`.
+    pub fn mailbox_inventory_generation(&self, mailbox: i64) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT inventory_generation FROM mailboxes WHERE id=?1",
+            [mailbox],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Publish checkpoint when every required UID has a durable occurrence and
+    /// `inventory_generation` still equals `generation`.
+    pub fn publish_sync_checkpoint_for_generation(
+        &self,
+        mailbox: i64,
+        epoch: u32,
+        upper: u32,
+        generation: i64,
+        modseq: u64,
+        required_uids: &[u32],
+    ) -> Result<()> {
+        let mut check = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM occurrences WHERE mailbox_id=?1 AND epoch=?2 AND uid=?3)",
+        )?;
+        for uid in required_uids {
+            let exists: bool = check.query_row(params![mailbox, epoch, uid], |row| row.get(0))?;
+            if !exists {
+                return Ok(());
+            }
+        }
+        self.connection.execute(
+            "UPDATE mailboxes SET highest_modseq=?2, inventory_upper=?3
+             WHERE id=?1 AND epoch=?4 AND inventory_generation=?5",
+            params![mailbox, modseq.to_be_bytes(), upper, epoch, generation],
+        )?;
+        Ok(())
+    }
+
     /// Freeze the local generation before SELECT. Another worker completing
     /// an inventory invalidates this scan, even when both started without a cursor.
     pub fn begin_mailbox_inventory(&self, mailbox: i64) -> Result<Option<SyncCheckpoint>> {

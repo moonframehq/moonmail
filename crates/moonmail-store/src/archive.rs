@@ -75,6 +75,7 @@ impl StoredMime {
 enum Source<'a> {
     Regular,
     Staged,
+    StagedGeneration(i64),
     Maildir(&'a crate::MaildirLocation),
 }
 
@@ -487,6 +488,24 @@ impl Archive {
         )
     }
 
+    /// Commit an already-prepared staged message against an explicit
+    /// `inventory_generation` without requiring connection-local `TEMP`
+    /// inventory tables on the shared writer connection.
+    pub fn ingest_stored_for_generation(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        keywords: &[String],
+        gmail: Option<&crate::GmailMetadata>,
+        generation: i64,
+    ) -> Result<MessageId> {
+        self.insert_parsed(
+            incoming,
+            &crate::keywords::normalize(keywords)?,
+            gmail,
+            Source::StagedGeneration(generation),
+        )
+    }
+
     /// Commit an already-prepared Maildir message without doing blob I/O or MIME
     /// parsing on the SQLite writer thread.
     pub fn ingest_stored_maildir(
@@ -547,17 +566,30 @@ impl Archive {
             .map(String::as_str)
             .unwrap_or(incoming.origin);
         let transaction = self.connection.transaction()?;
-        if matches!(source, Source::Staged) {
-            let current: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_scope c JOIN mailboxes m ON m.id=c.mailbox
-                JOIN sync_inventory s ON s.uid=?3 WHERE c.mailbox=?1 AND c.epoch=?2 AND c.complete=1
-                AND s.size IS NOT NULL AND c.generation=m.inventory_generation)",
-                params![incoming.mailbox, incoming.epoch, incoming.uid],
-                |row| row.get(0),
-            )?;
-            if !current {
-                return Err(Error::Invalid("Download inventory was superseded"));
-            }
+        match source {
+            Source::Staged => {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_scope c JOIN mailboxes m ON m.id=c.mailbox
+                    JOIN sync_inventory s ON s.uid=?3 WHERE c.mailbox=?1 AND c.epoch=?2 AND c.complete=1
+                    AND s.size IS NOT NULL AND c.generation=m.inventory_generation)",
+                    params![incoming.mailbox, incoming.epoch, incoming.uid],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Err(Error::Invalid("Download inventory was superseded"));
+                }
+            },
+            Source::StagedGeneration(generation) => {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=?1 AND epoch=?2 AND inventory_generation=?3)",
+                    params![incoming.mailbox, incoming.epoch, generation],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Err(Error::Invalid("Download inventory was superseded"));
+                }
+            },
+            Source::Regular | Source::Maildir(_) => {},
         }
         let existing: Option<i64> = transaction
             .query_row(

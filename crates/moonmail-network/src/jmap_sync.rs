@@ -4,6 +4,7 @@ use {
     crate::{
         Error, Result,
         jmap::{Client, JmapError, field},
+        store::SyncStore,
     },
     moonmail_core::MailboxRole,
     moonmail_store::{Archive, FileBlobs, JmapFolder},
@@ -67,7 +68,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
 }
 
 impl Client {
-    fn refresh_folders(&self, archive: &mut Archive, account: &str) -> Result<()> {
+    fn refresh_folders(&self, store: &mut SyncStore<'_>, account: &str) -> Result<()> {
         let result = self.method(
             "Mailbox/get",
             json!({"properties":["id","parentId","name","role"]}),
@@ -96,7 +97,11 @@ impl Client {
                 role: folder.role.as_deref().and_then(MailboxRole::parse),
             });
         }
-        archive.jmap_folders(account, &rows, field(&result, "state")?)?;
+        let state = field(&result, "state")?.to_owned();
+        let account = account.to_owned();
+        store.write_low("jmap_folders", move |archive| {
+            archive.jmap_folders(&account, &rows, &state)
+        })?;
         Ok(())
     }
     pub fn sync(
@@ -104,22 +109,40 @@ impl Client {
         account: &str,
         archive: &mut Archive,
         blobs: &FileBlobs,
+        progress: impl FnMut(String),
+        stop: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut store = SyncStore::direct(archive);
+        self.sync_store(account, &mut store, blobs, progress, stop)
+    }
+
+    pub(crate) fn sync_store(
+        &self,
+        account: &str,
+        store: &mut SyncStore<'_>,
+        blobs: &FileBlobs,
         mut progress: impl FnMut(String),
         stop: impl Fn() -> bool,
     ) -> Result<()> {
         cancel(&stop)?;
-        let (folders, state) = archive.bound_jmap_states(account, &self.account)?;
+        let (folders, state) = {
+            let account_owned = account.to_owned();
+            let remote = self.account.clone();
+            store.write_low("bound_jmap_states", move |archive| {
+                archive.bound_jmap_states(&account_owned, &remote)
+            })?
+        };
         // An interrupted initial scan may have encountered a newly created mailbox.
         if folders.is_none() || state.is_none() {
-            self.refresh_folders(archive, account)?;
+            self.refresh_folders(store, account)?;
         }
-        if archive.mail_edits_pending(account)? {
-            self.flush_edits(account, archive, &stop)?;
+        if store.reader().mail_edits_pending(account)? {
+            self.flush_edits(account, store, &stop)?;
         }
         let mut sync = Sync {
             client: self,
             account,
-            archive,
+            store,
             blobs,
             stop: &stop,
         };
@@ -135,31 +158,34 @@ impl Client {
                 Ok(true) => {},
                 Err(Error::Jmap(JmapError::StateExpired)) if !rebuilt => {
                     rebuilt = true;
-                    self.refresh_folders(sync.archive, account)?;
+                    self.refresh_folders(sync.store, account)?;
                     sync.initial()?;
                 },
                 Err(e) => return Err(e),
             }
         }
-        sync.archive.reconcile_sent(account)?;
+        let account_owned = account.to_owned();
+        sync.store.write_low("reconcile_sent", move |archive| {
+            archive.reconcile_sent(&account_owned)
+        })?;
         Ok(())
     }
 }
 
-struct Sync<'a, F> {
+struct Sync<'a, 'b, F> {
     client: &'a Client,
     account: &'a str,
-    archive: &'a mut Archive,
+    store: &'a mut SyncStore<'b>,
     blobs: &'a FileBlobs,
     stop: &'a F,
 }
-impl<F: Fn() -> bool> Sync<'_, F> {
+impl<F: Fn() -> bool> Sync<'_, '_, F> {
     fn initial(&mut self) -> Result<()> {
         let baseline = self
             .client
             .method("Email/get", json!({"ids":[],"properties":["id"]}))?;
-        let state = field(&baseline, "state")?;
-        self.archive.begin_jmap_inventory()?;
+        let state = field(&baseline, "state")?.to_owned();
+        let mut seen_ids = Vec::new();
         let mut position = 0;
         let mut query_state = None;
         loop {
@@ -183,18 +209,28 @@ impl<F: Fn() -> bool> Sync<'_, F> {
             {
                 return Err(JmapError::Protocol.into());
             }
-            self.apply(&ids, result, true)?;
+            self.apply(&ids, result, Some(&mut seen_ids))?;
             if ids.is_empty() {
                 break;
             }
             position += ids.len();
         }
-        self.archive
-            .checkpoint_jmap(self.account, state, None, &[], true)?;
+        let account = self.account.to_owned();
+        self.store
+            .write_low("checkpoint_jmap_initial", move |archive| {
+                archive.checkpoint_jmap_with_seen(
+                    &account,
+                    &state,
+                    None,
+                    &[],
+                    true,
+                    Some(&seen_ids),
+                )
+            })?;
         Ok(())
     }
     fn delta(&mut self) -> Result<bool> {
-        let (folders, email) = self.archive.jmap_states(self.account)?;
+        let (folders, email) = self.store.reader().jmap_states(self.account)?;
         let folders = folders.ok_or(JmapError::Protocol)?;
         let email = email.ok_or(JmapError::Protocol)?;
         let account = &self.client.account;
@@ -231,33 +267,40 @@ impl<F: Fn() -> bool> Sync<'_, F> {
                     })
                 });
         let folder_checkpoint = if folder_changes.new_state != folders && !counts_only {
-            self.client.refresh_folders(self.archive, self.account)?;
+            self.client.refresh_folders(self.store, self.account)?;
             None
         } else {
-            Some(folder_changes.new_state.as_str())
+            Some(folder_changes.new_state.clone())
         };
         let mut destroyed = changes.destroyed;
         destroyed.extend(self.apply(
             &changes.created,
             replies.next().ok_or(JmapError::Protocol)?,
-            false,
+            None,
         )?);
         destroyed.extend(self.apply(
             &changes.updated,
             replies.next().ok_or(JmapError::Protocol)?,
-            false,
+            None,
         )?);
         if changes.new_state != email
-            || folder_checkpoint.is_some_and(|new| new != folders)
+            || folder_checkpoint
+                .as_deref()
+                .is_some_and(|new| new != folders)
             || !destroyed.is_empty()
         {
-            self.archive.checkpoint_jmap(
-                self.account,
-                &changes.new_state,
-                folder_checkpoint,
-                &destroyed,
-                false,
-            )?;
+            let account = self.account.to_owned();
+            let new_state = changes.new_state.clone();
+            self.store
+                .write_low("checkpoint_jmap_delta", move |archive| {
+                    archive.checkpoint_jmap(
+                        &account,
+                        &new_state,
+                        folder_checkpoint.as_deref(),
+                        &destroyed,
+                        false,
+                    )
+                })?;
         }
         Ok(changes.has_more_changes || (counts_only && folder_changes.has_more_changes))
     }

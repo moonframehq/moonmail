@@ -54,6 +54,7 @@ impl Workers {
         root: &std::path::Path,
         accounts: Vec<Account>,
         minutes: u16,
+        writer: Option<&ArchiveWriterHandle>,
     ) -> Result<()> {
         self.retiring.retain(|(_, worker)| !worker.finished());
         let (offline, accounts): (Vec<_>, Vec<_>) =
@@ -80,7 +81,13 @@ impl Workers {
                     .iter()
                     .any(|(email, _)| *email == account.email)
             {
-                let worker = LiveAccount::start(root.to_owned(), account.clone(), minutes)?;
+                let writer = writer.context("Archive writer is starting")?;
+                let worker = LiveAccount::start_with_writer(
+                    root.to_owned(),
+                    account.clone(),
+                    minutes,
+                    writer.clone(),
+                )?;
                 self.accounts.insert(
                     account.email.clone(),
                     Connection {
@@ -182,10 +189,12 @@ impl Workers {
 impl Mail {
     pub(super) fn configure_workers(&mut self) -> Result<()> {
         if !self.demo {
+            let writer = self.writer_handle.as_ref();
             self.workers.configure(
                 &self.root,
                 Account::load_all(&self.root)?,
                 self.preferences.sync_minutes,
+                writer,
             )?;
         }
         Ok(())

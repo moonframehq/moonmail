@@ -68,8 +68,10 @@ impl Mail {
                         .collect::<Result<Vec<_>>>()?,
                     _ => anyhow::bail!("Invalid saved search sources"),
                 };
-                self.archive_mut()?
-                    .save_search_from(name, &source, &predicate, &sources)?;
+                let name = name.to_owned();
+                self.write_high("save_search", move |archive| {
+                    archive.save_search_from(&name, &source, &predicate, &sources)
+                })?;
                 if let Some(worker) = &self.background {
                     worker.wake_smart_counts();
                 }
@@ -84,7 +86,7 @@ impl Mail {
             },
             "search_delete" => {
                 let id = id()?;
-                self.archive()?.delete_search(id)?;
+                self.write_high("delete_search", move |archive| archive.delete_search(id))?;
                 if let Some(worker) = &self.background {
                     worker.wake_smart_counts();
                 }
@@ -158,20 +160,20 @@ mod tests {
         assert_eq!(mail.page.rows.len(), 2);
         assert!(mail.query.mailbox.is_none());
         let id = mail.page.rows[0].id;
-        mail.archive_mut()?.set_flag(id, "seen", true)?;
+        mail.write_high("test_set_flag", move |archive| {
+            archive.set_flag(id, "seen", true)
+        })?;
         mail.refresh()?;
         assert_eq!(mail.page.rows.len(), 1);
-        let parent = mail.archive_mut()?.save_search(
-            "Parent",
-            "from:alice",
-            &moonmail_search::parse_query("from:alice")?,
-        )?;
-        let child = mail.archive_mut()?.save_search_from(
-            "Child",
-            source,
-            &moonmail_search::parse_query(source)?,
-            &[parent],
-        )?;
+        let parent_pred = moonmail_search::parse_query("from:alice")?;
+        let parent = mail.write_high("test_save_parent", move |archive| {
+            archive.save_search("Parent", "from:alice", &parent_pred)
+        })?;
+        let child_pred = moonmail_search::parse_query(source)?;
+        let child_source = source.to_owned();
+        let child = mail.write_high("test_save_child", move |archive| {
+            archive.save_search_from("Child", &child_source, &child_pred, &[parent])
+        })?;
         mail.handle(data(json!({"action":"search_open","id":child})))?;
         assert_eq!(mail.page.rows.len(), 1);
         // A separate worker may edit the source. Refresh resolves the source

@@ -144,10 +144,10 @@ impl Mail {
         self.view.notice.clear();
         match result {
             Ok(message) => {
-                if let Err(error) = self
-                    .archive()
-                    .and_then(|archive| Ok(archive.record_attachments(id, message.has_files)?))
-                {
+                let has_files = message.has_files;
+                if let Err(error) = self.write_high("record_attachments", move |archive| {
+                    archive.record_attachments(id, has_files)
+                }) {
                     tracing::warn!("attachment flag not recorded: {error}");
                 }
                 self.attachments = message.attachments.clone();
@@ -361,7 +361,10 @@ impl Mail {
                             ..Default::default()
                         };
                         // A draft only: the user reviews and sends it themselves.
-                        self.archive()?.save_draft(&draft)?;
+                        let draft_to_save = draft.clone();
+                        self.write_high("save_unsubscribe_draft", move |archive| {
+                            archive.save_draft(&draft_to_save)
+                        })?;
                         self.draft = Some(draft);
                         self.draft_before = None;
                     },

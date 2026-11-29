@@ -23,7 +23,7 @@ fn reader_actions_bind_links_to_selection_and_rebuild_html_without_remote_fetche
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     mail.select(id, true)?;
     assert_eq!(mail.reader_link_target(id, 0)?, "https://example.org/docs");
@@ -189,7 +189,7 @@ fn remote_image_consent_follows_selection_and_saved_settings_in_both_readers() -
             )?);
         }
         mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-        mail.archive = Some(archive);
+        mail.attach_test_archive(archive)?;
         mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
         mail.preferences.reader_renderer = renderer;
         mail.image_state.test_download = Some(download);

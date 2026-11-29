@@ -17,7 +17,10 @@ fn account_selection_preserves_content_and_freezes_the_selected_sender() -> Resu
         signature: "Configured signature".into(),
         ..Default::default()
     };
-    mail.archive_mut()?.save_identity(&identity)?;
+    let identity_to_save = identity.clone();
+    mail.write_high("test_save_identity", move |archive| {
+        archive.save_identity(&identity_to_save)
+    })?;
     mail.handle(data(json!({"action":"compose"})))?;
     let mut original = mail.draft.clone().context("missing draft")?;
     original.recipients = "peer@example.org".into();
@@ -27,7 +30,10 @@ fn account_selection_preserves_content_and_freezes_the_selected_sender() -> Resu
     original.body = "Hand-edited body and signature".into();
     original.reply_id = "parent@example.org".into();
     original.references = vec!["ancestor@example.org".into()];
-    mail.archive()?.save_draft(&original)?;
+    let original_to_save = original.clone();
+    mail.write_high("test_save_draft", move |archive| {
+        archive.save_draft(&original_to_save)
+    })?;
     mail.handle(data(json!({"action":"draft_open","id":original.id})))?;
     let file = dir.path().join("synthetic.txt");
     std::fs::write(&file, b"Synthetic attachment")?;
@@ -62,7 +68,10 @@ fn account_selection_preserves_content_and_freezes_the_selected_sender() -> Resu
     // Editing or deleting configuration never changes the frozen draft sender,
     // and the menu must not check a row that now represents a different sender.
     identity.address = "changed@example.org".into();
-    mail.archive_mut()?.save_identity(&identity)?;
+    let identity_to_save = identity.clone();
+    mail.write_high("test_save_identity", move |archive| {
+        archive.save_identity(&identity_to_save)
+    })?;
     assert!(
         mail.snapshot()?["from_accounts"]
             .as_array()
@@ -70,8 +79,11 @@ fn account_selection_preserves_content_and_freezes_the_selected_sender() -> Resu
             .iter()
             .all(|choice| choice["current"] == false)
     );
-    mail.archive()?
-        .delete_identity(&identity.account, &identity.id)?;
+    let del_account = identity.account.clone();
+    let del_id = identity.id.clone();
+    mail.write_high("test_delete_identity", move |archive| {
+        archive.delete_identity(&del_account, &del_id)
+    })?;
     drop(mail);
     let mut mail = Mail::new(dir.path().to_owned(), true);
     mail.initialize()?;
@@ -112,7 +124,10 @@ fn legacy_blank_account_requires_an_explicit_from_selection() -> Result<()> {
         recipients: "peer@example.org".into(),
         ..Default::default()
     };
-    mail.archive()?.save_draft(&draft)?;
+    let draft_to_save = draft.clone();
+    mail.write_high("test_save_draft", move |archive| {
+        archive.save_draft(&draft_to_save)
+    })?;
     mail.handle(data(json!({"action":"draft_open","id":draft.id})))?;
     assert!(
         mail.handle(data(json!({"action":"queue_only","id":draft.id})))

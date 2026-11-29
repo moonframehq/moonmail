@@ -196,10 +196,12 @@ impl Mail {
     /// no query worker does it.
     pub(super) fn backfill_lists(&mut self) -> Result<bool> {
         let blobs = FileBlobs::new(&self.root);
-        let Some(archive) = &mut self.archive else {
+        let (Some(archive), Some(writer)) = (&self.archive, &self.writer_handle) else {
             return Ok(false);
         };
-        Ok(background::backfill_lists(archive, &blobs)?)
+        Ok(background::backfill_lists_via_writer(
+            archive, writer, &blobs,
+        )?)
     }
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
@@ -266,7 +268,9 @@ impl Mail {
                 let mut total = moonmail_store::MarkedRead::default();
                 let mailboxes = self.archive()?.mailboxes()?;
                 for id in folders {
-                    let marked = self.archive_mut()?.mark_mailbox_read(id)?;
+                    let marked = self.write_high("mark_mailbox_read", move |archive| {
+                        archive.mark_mailbox_read(id)
+                    })?;
                     total.marked += marked.marked;
                     total.skipped += marked.skipped;
                     if let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
@@ -307,13 +311,13 @@ impl Mail {
                         .and_then(Data::as_i64)
                         .context("Missing confirmation scope")
                 };
-                let count = self.archive_mut()?.queue_empty_mailbox(
-                    &account,
-                    number("id")?,
-                    &name,
-                    number("epoch")?.try_into()?,
-                    number("upper")?.try_into()?,
-                )?;
+                let id = number("id")?;
+                let epoch: u32 = number("epoch")?.try_into()?;
+                let upper: u32 = number("upper")?.try_into()?;
+                let account_for_write = account.clone();
+                let count = self.write_high("queue_empty_mailbox", move |archive| {
+                    archive.queue_empty_mailbox(&account_for_write, id, &name, epoch, upper)
+                })?;
                 self.workers.flush(&account);
                 self.status = format!("{count} permanent deletions queued for Sync");
             },

@@ -127,11 +127,40 @@ impl Mail {
                             .selected
                             .as_ref()
                             .context("Select a message to reply to")?;
-                        let headers = self.archive()?.reply_headers(
-                            detail.summary.id,
-                            &moonmail_mime::StalwartParser::default(),
-                            &FileBlobs::new(&self.root),
-                        )?;
+                        let detail_id = detail.summary.id;
+                        let headers = match self.archive()?.cached_reply_headers(detail_id)? {
+                            Some(headers) => headers,
+                            None => {
+                                let blob = self.archive()?.message_blob(detail_id)?;
+                                let raw = FileBlobs::new(&self.root).get(&blob)?;
+                                let parsed = moonmail_core::MimeParser::parse(
+                                    &moonmail_mime::StalwartParser::default(),
+                                    &raw,
+                                )?;
+                                let addresses = moonmail_core::ReplyAddresses::from(&parsed);
+                                let refs = parsed.references.clone();
+                                let irt = parsed.in_reply_to.clone();
+                                let addrs = addresses.clone();
+                                self.write_high("cache_reply_headers", move |archive| {
+                                    archive.cache_reply_headers(
+                                        detail_id,
+                                        &refs,
+                                        irt.as_deref(),
+                                        &addrs,
+                                    )
+                                })?;
+                                moonmail_core::ReplyHeaders {
+                                    message_id: parsed.message_id,
+                                    references: parsed.references,
+                                    in_reply_to: parsed.in_reply_to,
+                                    addresses,
+                                }
+                            },
+                        };
+                        let detail = self
+                            .selected
+                            .as_ref()
+                            .context("Select a message to reply to")?;
                         let original = self.archive()?.message_account(detail.summary.id)?;
                         let account = if moonmail_network::validate_address(&original).is_ok() {
                             original
@@ -175,7 +204,10 @@ impl Mail {
                     self.copy_forward_attachments(&mut draft, id)?;
                 }
                 draft.id = uuid::Uuid::new_v4().to_string();
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
                 self.draft_before = None;
                 self.suggestions = None;
@@ -188,7 +220,10 @@ impl Mail {
                     "A redirect resends the original as it is"
                 );
                 draft.markdown = !draft.markdown;
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
             },
             "draft_open" => {
@@ -223,7 +258,10 @@ impl Mail {
                 // together. Edited text, signatures, recipients and files stay.
                 draft.account = account;
                 draft.identity = identity;
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
                 self.status = "Sending account saved".into();
             },
@@ -242,14 +280,20 @@ impl Mail {
                         )
                     };
                 }
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
                 self.status =
                     "Sender saved. Signature text changes only when explicitly inserted.".into();
             },
             "draft_discard" => {
                 let id = text("id");
-                self.archive()?.discard_draft(&id)?;
+                let id_for_write = id.clone();
+                self.write_high("discard_draft", move |archive| {
+                    archive.discard_draft(&id_for_write)
+                })?;
                 if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
                     self.draft = None;
                 }
@@ -285,7 +329,10 @@ impl Mail {
                         "body" => draft.body = text("value"),
                         _ => return Ok(()),
                     }
-                    self.archive()?.save_draft(&draft)?;
+                    let draft_to_save = draft.clone();
+                    self.write_high("save_draft", move |archive| {
+                        archive.save_draft(&draft_to_save)
+                    })?;
                     self.draft = Some(draft);
                 }
             },

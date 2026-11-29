@@ -12,7 +12,7 @@ use {
         BlobStore, MailQuery, MailRepository, Mailbox, RelatedPage, RelatedQuery, ViewFilter,
     },
     moonmail_search::SqliteIndex,
-    moonmail_store::{Archive, FileBlobs, ScopeCount},
+    moonmail_store::{Archive, ArchiveWriterHandle, FileBlobs, ScopeCount},
     std::{
         path::{Path, PathBuf},
         sync::mpsc::{self, RecvTimeoutError},
@@ -82,7 +82,7 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(root: PathBuf) -> std::io::Result<Self> {
+    pub fn start(root: PathBuf, writer: ArchiveWriterHandle) -> std::io::Result<Self> {
         let (queries, query_inbox) = mpsc::channel();
         let (related, related_inbox) = mpsc::channel();
         let (smart, smart_inbox) = mpsc::channel();
@@ -109,7 +109,7 @@ impl Worker {
 
         std::thread::Builder::new()
             .name("moonmail-backfill".into())
-            .spawn(move || run_backfill(&root, &backfill_inbox, &outbox))?;
+            .spawn(move || run_backfill(&root, writer, &backfill_inbox, &outbox))?;
 
         Ok(Self {
             queries,
@@ -275,16 +275,14 @@ pub(super) fn compute_smart_counts(
 }
 
 /// Dedicated `BackfillWorker` thread for List-Id backfill.
-fn run_backfill(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Sender<Reply>) {
+fn run_backfill(
+    root: &Path,
+    writer: ArchiveWriterHandle,
+    inbox: &mpsc::Receiver<()>,
+    outbox: &mpsc::Sender<Reply>,
+) {
     let Some(reader) = open_read_only(root, "backfill") else {
         return;
-    };
-    let mut writer = match Archive::open(root) {
-        Ok(archive) => archive,
-        Err(error) => {
-            tracing::warn!(%error, "backfill worker could not open archive");
-            return;
-        },
     };
     let blobs = FileBlobs::new(root);
     let mut active = true;
@@ -306,7 +304,7 @@ fn run_backfill(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Sender<R
         if !active {
             continue;
         }
-        match backfill_lists_split(&reader, &mut writer, &blobs) {
+        match backfill_lists_via_writer(&reader, &writer, &blobs) {
             Ok(true) => {
                 if outbox.send(Reply::ListsBackfilled).is_err() {
                     return;
@@ -340,10 +338,10 @@ fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store:
     })
 }
 
-/// Read pending List-Id work via `reader`, inspect blobs off-DB, and commit via `writer`.
-fn backfill_lists_split(
+/// Read pending List-Id work via `reader`, inspect blobs off-DB, and commit via `writer` (`write_low`).
+pub(super) fn backfill_lists_via_writer(
     reader: &Archive,
-    writer: &mut Archive,
+    writer: &ArchiveWriterHandle,
     blobs: &FileBlobs,
 ) -> moonmail_store::Result<bool> {
     let start = Instant::now();
@@ -368,37 +366,9 @@ fn backfill_lists_split(
         };
         batch.push((id, list));
     }
-    writer.record_list_backfill(&batch)?;
-    crate::perf::record("worker.list_backfill", start);
-    Ok(true)
-}
-
-/// Index List-Id for messages stored before it existed, one bounded batch.
-/// Returns false when nothing is left. Used by synchronous tests.
-pub(super) fn backfill_lists(
-    archive: &mut Archive,
-    blobs: &FileBlobs,
-) -> moonmail_store::Result<bool> {
-    let start = Instant::now();
-    let work = archive.list_backfill_work(BACKFILL_BATCH)?;
-    if work.is_empty() {
-        return Ok(false);
-    }
-    let mut batch = Vec::with_capacity(work.len());
-    for (id, blob) in work {
-        if !batch.is_empty() && start.elapsed() >= BACKFILL_BUDGET {
-            break;
-        }
-        let list = match BlobStore::get(blobs, &blob) {
-            Ok(raw) => moonmail_store::extract_list_id(&raw),
-            Err(error) => {
-                tracing::warn!(message_id = id.0, %error, "List-Id backfill skipped");
-                None
-            },
-        };
-        batch.push((id, list));
-    }
-    archive.record_list_backfill(&batch)?;
+    writer.write_low_labeled("list_backfill", move |archive| {
+        archive.record_list_backfill(&batch)
+    })?;
     crate::perf::record("worker.list_backfill", start);
     Ok(true)
 }

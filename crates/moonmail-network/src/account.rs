@@ -325,7 +325,7 @@ impl Account {
 
     fn check_transport_change(&self, root: &Path, previous: &Self) -> Result<()> {
         if previous.transport != self.transport && root.join("archive.sqlite3").exists() {
-            let archive = moonmail_store::Archive::open(root)?;
+            let archive = moonmail_store::Archive::open_read_only(root)?;
             if archive.mail_edits_pending(&self.email)?
                 || !archive.pending_sent_copies(&self.email)?.is_empty()
             {

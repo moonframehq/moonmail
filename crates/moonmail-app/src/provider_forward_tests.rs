@@ -30,7 +30,7 @@ fn forwarding_preserves_files_but_starts_a_new_conversation_without_hidden_recip
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.selected = Some(mail.archive()?.detail(id)?);
     mail.handle(data(json!({"action":"compose"})))?;
     let previous = mail.draft.as_ref().context("missing previous")?.id.clone();
@@ -98,7 +98,7 @@ fn oversized_forward_is_explicit_and_text_only_does_not_copy_files() -> Result<(
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.selected = Some(mail.archive()?.detail(id)?);
     assert!(mail.handle(data(json!({"action":"forward"}))).is_err());
     assert_eq!(mail.archive()?.draft_count()?, 0);

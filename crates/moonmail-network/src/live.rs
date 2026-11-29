@@ -1,9 +1,9 @@
 //! A worker owns one account, its authenticated session and its SQLite connection.
 //! Commands are level-triggered: many edits require only one pass over the journal.
 use {
-    crate::{Account, Auth, Error, Keychain, Result, RustImap},
+    crate::{Account, Auth, Error, Keychain, Result, RustImap, store::SyncStore},
     imap::types::UnsolicitedResponse,
-    moonmail_store::Archive,
+    moonmail_store::ArchiveWriterHandle,
     std::{
         path::{Path, PathBuf},
         sync::{
@@ -51,7 +51,21 @@ pub struct LiveAccount {
 
 impl LiveAccount {
     pub fn start(root: PathBuf, account: Account, minutes: u16) -> Result<Self> {
-        Self::start_with(root, account, minutes, |account| {
+        Self::start_with_optional_writer(root, account, minutes, None, |account| {
+            RustImap::connect(account, &Auth::new(Keychain).credentials_for(account)?)
+        })
+    }
+
+    /// Start a live account worker that routes all `archive.sqlite3` writes
+    /// through the shared in-process `writer` (`write_low`), keeping its own
+    /// archive handle strictly read-only.
+    pub fn start_with_writer(
+        root: PathBuf,
+        account: Account,
+        minutes: u16,
+        writer: ArchiveWriterHandle,
+    ) -> Result<Self> {
+        Self::start_with_optional_writer(root, account, minutes, Some(writer), |account| {
             RustImap::connect(account, &Auth::new(Keychain).credentials_for(account)?)
         })
     }
@@ -61,6 +75,27 @@ impl LiveAccount {
         root: PathBuf,
         account: Account,
         minutes: u16,
+        connect: impl Fn(&Account) -> Result<RustImap> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_optional_writer(root, account, minutes, None, connect)
+    }
+
+    /// Testable variant with both a custom connector and an explicit `ArchiveWriterHandle`.
+    pub fn start_with_writer_and_connect(
+        root: PathBuf,
+        account: Account,
+        minutes: u16,
+        writer: ArchiveWriterHandle,
+        connect: impl Fn(&Account) -> Result<RustImap> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_optional_writer(root, account, minutes, Some(writer), connect)
+    }
+
+    fn start_with_optional_writer(
+        root: PathBuf,
+        account: Account,
+        minutes: u16,
+        writer: Option<ArchiveWriterHandle>,
         connect: impl Fn(&Account) -> Result<RustImap> + Send + 'static,
     ) -> Result<Self> {
         let (events, receiver) = mpsc::channel();
@@ -79,7 +114,7 @@ impl LiveAccount {
         let owner = control.clone();
         let worker = thread::Builder::new()
             .name("moonmail-account".into())
-            .spawn(move || owner.run(&root, &account, connect))?;
+            .spawn(move || owner.run(&root, &account, writer, connect))?;
         Ok(Self {
             control,
             events: receiver,
@@ -145,7 +180,13 @@ impl Control {
     fn emit(&self, status: LiveStatus) {
         let _ = self.events.send(status);
     }
-    fn run(&self, root: &Path, account: &Account, connect: impl Fn(&Account) -> Result<RustImap>) {
+    fn run(
+        &self,
+        root: &Path,
+        account: &Account,
+        writer: Option<ArchiveWriterHandle>,
+        connect: impl Fn(&Account) -> Result<RustImap>,
+    ) {
         if crate::mailbox_schedule::wait(account, self.minutes.load(Ordering::Acquire)).is_none() {
             self.emit(LiveStatus::Manual);
             while self.command() == NONE {
@@ -167,9 +208,14 @@ impl Control {
                 SYNC => failures = 0,
                 _ => {},
             }
-            if let Err(error) =
-                self.connected(root, account, &connect, &mut failures, &mut refreshes)
-            {
+            if let Err(error) = self.connected(
+                root,
+                account,
+                writer.clone(),
+                &connect,
+                &mut failures,
+                &mut refreshes,
+            ) {
                 if self.command() >= PAUSE {
                     continue;
                 }
@@ -191,11 +237,17 @@ impl Control {
         }
     }
 
-    fn connected_jmap(&self, root: &Path, account: &Account, failures: &mut u32) -> Result<()> {
+    fn connected_jmap(
+        &self,
+        root: &Path,
+        account: &Account,
+        writer: Option<ArchiveWriterHandle>,
+        failures: &mut u32,
+    ) -> Result<()> {
         let secret = Auth::new(Keychain).credentials_for(account)?;
         let mut client = Arc::new(crate::jmap::Client::connect(account, &secret)?);
         let mut refreshed = false;
-        let mut archive = Archive::open(root)?;
+        let mut store = SyncStore::open(root, writer)?;
         let blobs = moonmail_store::FileBlobs::new(root);
         let mut watcher = None;
         loop {
@@ -209,9 +261,9 @@ impl Control {
                 return Ok(());
             }
             self.emit(LiveStatus::Syncing);
-            let result = client.sync(
+            let result = client.sync_store(
                 &account.email,
-                &mut archive,
+                &mut store,
                 &blobs,
                 |_| {},
                 || self.command() >= PAUSE,
@@ -266,6 +318,7 @@ impl Control {
         &self,
         root: &Path,
         account: &Account,
+        writer: Option<ArchiveWriterHandle>,
         connect: &impl Fn(&Account) -> Result<RustImap>,
         failures: &mut u32,
         refreshes: &mut crate::mailbox_schedule::Refreshes,
@@ -281,12 +334,17 @@ impl Control {
         self.emit(LiveStatus::Syncing);
         let mut first = true;
         if account.transport == crate::Transport::Jmap {
-            return self.connected_jmap(root, account, failures);
+            return self.connected_jmap(root, account, writer, failures);
         }
         let mut imap = connect(account)?;
         let idle = imap.session.capabilities()?.has_str("IDLE");
-        let mut archive = Archive::open(root)?;
-        archive.invalidate_jmap(&account.email)?;
+        let mut store = SyncStore::open(root, writer)?;
+        {
+            let email = account.email.clone();
+            store.write_low("invalidate_jmap", move |archive| {
+                archive.invalidate_jmap(&email)
+            })?;
+        }
         loop {
             if self.command() == FLUSH {
                 thread::sleep(Duration::from_millis(200));
@@ -315,7 +373,7 @@ impl Control {
                 root,
                 account,
                 &mut imap,
-                &mut archive,
+                &mut store,
                 |_| {},
                 || self.command() >= PAUSE,
                 || self.command() == FLUSH,
@@ -333,8 +391,8 @@ impl Control {
             // Reconcile INBOX once when entering IDLE to cover arrivals during that work.
             imap.session.take_all_unsolicited().for_each(drop);
             let mut changed = true;
-            if archive.has_queued_keywords(&account.email)?
-                || archive.has_queued_moves(&account.email)?
+            if store.reader().has_queued_keywords(&account.email)?
+                || store.reader().has_queued_moves(&account.email)?
             {
                 continue;
             }
@@ -355,7 +413,7 @@ impl Control {
                         match crate::sync::sync_folder(
                             &mut imap,
                             account,
-                            &mut archive,
+                            &mut store,
                             &moonmail_store::FileBlobs::new(root),
                             &inbox,
                             |_| {},
@@ -367,8 +425,8 @@ impl Control {
                             Err(e) => return Err(e.into()),
                         }
                         changed = imap.session.take_all_unsolicited().any(mailbox_changed);
-                        if archive.has_queued_keywords(&account.email)?
-                            || archive.has_queued_moves(&account.email)?
+                        if store.reader().has_queued_keywords(&account.email)?
+                            || store.reader().has_queued_moves(&account.email)?
                         {
                             break;
                         }

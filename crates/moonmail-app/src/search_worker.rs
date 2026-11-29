@@ -7,7 +7,7 @@
 use {
     moonmail_core::{BlobStore, IndexChange, SearchIndex},
     moonmail_search::SqliteIndex,
-    moonmail_store::{Archive, FileBlobs},
+    moonmail_store::{Archive, ArchiveWriterHandle, FileBlobs},
     std::{
         path::{Path, PathBuf},
         sync::mpsc::{self, RecvTimeoutError},
@@ -38,12 +38,12 @@ pub struct SearchIndexer {
 }
 
 impl SearchIndexer {
-    pub fn start(root: PathBuf) -> std::io::Result<Self> {
+    pub fn start(root: PathBuf, writer: ArchiveWriterHandle) -> std::io::Result<Self> {
         let (commands, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("moonmail-search-index".into())
-            .spawn(move || run(&root, &inbox, &outbox))?;
+            .spawn(move || run(&root, writer, &inbox, &outbox))?;
         Ok(Self {
             commands,
             events,
@@ -85,7 +85,7 @@ fn wait_for_work(inbox: &mpsc::Receiver<Command>, timeout: Duration) -> bool {
 
 fn index_one_batch(
     reader: &Archive,
-    ack: &Archive,
+    writer: &ArchiveWriterHandle,
     blobs: &FileBlobs,
     index: &mut SqliteIndex,
 ) -> anyhow::Result<bool> {
@@ -109,12 +109,20 @@ fn index_one_batch(
             .map(|entry| IndexChange::Upsert(entry.id, &entry.document))
             .collect::<Vec<_>>(),
     )?;
-    ack.acknowledge_index(last.sequence)?;
+    let sequence = last.sequence;
+    writer.write_low_labeled("search_index_ack", move |archive| {
+        archive.acknowledge_index(sequence)
+    })?;
     crate::perf::record("worker.search_index", start);
     Ok(true)
 }
 
-fn run(root: &Path, inbox: &mpsc::Receiver<Command>, outbox: &mpsc::Sender<IndexerEvent>) {
+fn run(
+    root: &Path,
+    writer: ArchiveWriterHandle,
+    inbox: &mpsc::Receiver<Command>,
+    outbox: &mpsc::Sender<IndexerEvent>,
+) {
     let reader = match Archive::open_read_only(root) {
         Ok(archive) => archive,
         Err(error) => {
@@ -123,15 +131,15 @@ fn run(root: &Path, inbox: &mpsc::Receiver<Command>, outbox: &mpsc::Sender<Index
             return;
         },
     };
-    let ack = match Archive::open(root) {
-        Ok(archive) => archive,
-        Err(error) => {
-            tracing::warn!(%error, "search indexer could not open archive for cursor ack");
-            let _ = outbox.send(IndexerEvent::Error(format!("{error:#}")));
-            return;
-        },
-    };
-    let mut index = match crate::local::open_index(root, &ack) {
+    let search_path = root.join("search.sqlite3");
+    if !search_path.exists()
+        && let Err(error) = writer.write_low_labeled("reset_index", |archive| archive.reset_index())
+    {
+        tracing::warn!(%error, "search indexer could not reset search cursor");
+        let _ = outbox.send(IndexerEvent::Error(format!("{error:#}")));
+        return;
+    }
+    let mut index = match SqliteIndex::open(&search_path) {
         Ok(index) => index,
         Err(error) => {
             tracing::warn!(%error, "search indexer could not open search.sqlite3");
@@ -146,7 +154,7 @@ fn run(root: &Path, inbox: &mpsc::Receiver<Command>, outbox: &mpsc::Sender<Index
         if should_stop(inbox) {
             break;
         }
-        match index_one_batch(&reader, &ack, &blobs, &mut index) {
+        match index_one_batch(&reader, &writer, &blobs, &mut index) {
             Ok(true) => {
                 dirty = true;
                 // Keep draining bounded batches while work remains.

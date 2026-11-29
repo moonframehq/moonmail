@@ -193,6 +193,28 @@ impl Archive {
         destroyed: &[String],
         full: bool,
     ) -> Result<()> {
+        self.checkpoint_jmap_with_seen(account, state, folder_state, destroyed, full, None)
+    }
+
+    /// Commit JMAP checkpoint; when `seen` is `Some`, stage the full seen-ID
+    /// set atomically inside this transaction so concurrent accounts sharing a
+    /// single writer connection never collide on `temp.jmap_inventory`.
+    pub fn checkpoint_jmap_with_seen(
+        &mut self,
+        account: &str,
+        state: &str,
+        folder_state: Option<&str>,
+        destroyed: &[String],
+        full: bool,
+        seen: Option<&[String]>,
+    ) -> Result<()> {
+        if let Some(ids) = seen {
+            self.begin_jmap_inventory()?;
+            for chunk in ids.chunks(500) {
+                let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                self.stage_jmap_ids(&refs)?;
+            }
+        }
         let tx = self.connection.transaction()?;
         if full {
             tx.execute("DELETE FROM occurrences WHERE message_id IN (SELECT id FROM messages WHERE account=?1 AND origin LIKE 'jmap:%' AND substr(origin,6) NOT IN (SELECT id FROM jmap_inventory))",[account])?;

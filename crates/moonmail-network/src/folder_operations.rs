@@ -1,7 +1,7 @@
 use {
-    crate::{FolderOutcome, IncomingMail, RemoteFolder, SyncError},
+    crate::{FolderOutcome, IncomingMail, RemoteFolder, SyncError, store::SyncStore},
     moonmail_core::FolderChange,
-    moonmail_store::{Archive, FolderOperation},
+    moonmail_store::FolderOperation,
     std::collections::BTreeSet,
 };
 
@@ -65,19 +65,22 @@ pub(crate) fn apply<I: IncomingMail>(
     incoming: &mut I,
     account: &str,
     folders: &[RemoteFolder],
-    archive: &mut Archive,
+    store: &mut SyncStore<'_>,
     progress: &mut impl FnMut(String),
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool, SyncError<I::Error>> {
-    let Some(operation) = archive.pending_folder_edit(account)? else {
+    let Some(operation) = store.reader().pending_folder_edit(account)? else {
         return Ok(false);
     };
     crate::sync::check_cancel(cancelled)?;
     if !valid_namespace(&operation, folders) {
-        archive.fail_folder_edit(
-            operation.id,
-            "Folder names or hierarchy changed since queuing; no command was sent",
-        )?;
+        let op_id = operation.id;
+        store.write_low("fail_folder_edit", move |archive| {
+            archive.fail_folder_edit(
+                op_id,
+                "Folder names or hierarchy changed since queuing; no command was sent",
+            )
+        })?;
         return Ok(false);
     }
     for member in &operation.members {
@@ -88,10 +91,13 @@ pub(crate) fn apply<I: IncomingMail>(
                 .map_err(SyncError::Incoming)?
                 != member.epoch
         {
-            archive.fail_folder_edit(
-                operation.id,
-                "Source UIDVALIDITY changed since queuing; no command was sent",
-            )?;
+            let op_id = operation.id;
+            store.write_low("fail_folder_edit", move |archive| {
+                archive.fail_folder_edit(
+                    op_id,
+                    "Source UIDVALIDITY changed since queuing; no command was sent",
+                )
+            })?;
             return Ok(false);
         }
     }
@@ -104,28 +110,37 @@ pub(crate) fn apply<I: IncomingMail>(
         FolderChange::Delete { name } => format!("Deleting folder {name}"),
     });
     crate::sync::check_cancel(cancelled)?;
-    if !archive.claim_folder_edit(operation.id)? {
+    let op_id = operation.id;
+    if !store.write_low("claim_folder_edit", move |archive| {
+        archive.claim_folder_edit(op_id)
+    })? {
         return Ok(false);
     }
     match incoming.edit_folder(&operation.change) {
         Ok(FolderOutcome::Applied) => {
-            archive.finish_folder_edit(
-                &operation,
-                "done",
-                "Server acknowledged folder change; folder refresh follows",
-            )?;
+            store.write_low("finish_folder_edit", move |archive| {
+                archive.finish_folder_edit(
+                    &operation,
+                    "done",
+                    "Server acknowledged folder change; folder refresh follows",
+                )
+            })?;
             Ok(true)
         },
         Ok(FolderOutcome::Unsupported) => {
-            archive.finish_folder_edit(
-                &operation,
-                "failed",
-                "Adapter does not support folder changes; no command was sent",
-            )?;
+            store.write_low("finish_folder_edit", move |archive| {
+                archive.finish_folder_edit(
+                    &operation,
+                    "failed",
+                    "Adapter does not support folder changes; no command was sent",
+                )
+            })?;
             Ok(false)
         },
         Err(error) => {
-            archive.finish_folder_edit(&operation,"unknown","Folder command failed or its response was lost. Sync and inspect names and contents before dismissing; no automatic retry.")?;
+            store.write_low("finish_folder_edit", move |archive| {
+                archive.finish_folder_edit(&operation, "unknown", "Folder command failed or its response was lost. Sync and inspect names and contents before dismissing; no automatic retry.")
+            })?;
             Err(SyncError::Incoming(error))
         },
     }
