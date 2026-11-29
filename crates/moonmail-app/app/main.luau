@@ -408,45 +408,32 @@ local function identities_view(state, mail)
 	return ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 end
 
+-- Menu commands that start a draft (or a redirect) from the selected message.
+local COMPOSE_FROM_MESSAGE = { reply = true, reply_all = true, reply_list = true, forward = true, forward_text = true, forward_attachment = true, redirect = true }
+local GUIDE = "https://github.com/moonframehq/moonmail/blob/main/docs/guide.md"
+local HELP_LINKS = { ["help-guide"] = GUIDE, ["help-shortcuts"] = GUIDE .. "#keyboard-shortcuts", ["help-issue"] = "https://github.com/moonframehq/moonmail/issues" }
+
 return mod {
 	window = { size = { width = 1500, height = 940 }, titlebar = "hidden", traffic_lights = { x = 20, y = 20 } },
 	about = { version = "0.1", description = "Local-first mail, with Correspondence." },
+	-- MailMate's order: File, Edit, View, Mailbox, Message, Window, Help.
+	-- Moonframe adds the standard Edit items and its View items; macOS lists
+	-- the open windows in Window.
 	menus = {
-		{ title = "Mail", items = {
-			{ label = "Settings…", msg = "open", to = "settings", shortcut = "secondary-," },
-			{ label = "Compose", msg = "compose", shortcut = "secondary-n" },
-			{ label = "Reply", msg = "reply" },
-			{ label = "Reply All", msg = "reply_all" },
-			{ label = "Forward", msg = "forward", shortcut = "secondary-shift-f" },
-			{ label = "Forward text only", msg = "forward_text" },
+		{ title = "File", items = {
+			{ label = "New Message", msg = "compose", shortcut = "secondary-n" },
 			{ label = "Drafts", msg = "drafts" },
-			{ label = "Identities & signatures", msg = "identities" },
-			{ label = "Saved searches…", msg = "searches" },
-			{ label = "Mailing Lists", msg = "lists" },
-			{ label = "Mark All as Read", msg = { action = "mark_mailbox_read" }, to = "provider:mail" },
-			{ label = "Search", msg = "focus-search", shortcut = "secondary-f" },
-			{ label = "Go to mailbox…", msg = "mailbox-chooser", shortcut = "secondary-l" },
-			{ label = "Move to mailbox…", msg = "move-chooser", shortcut = "secondary-shift-m" },
-			{ label = "Copy to mailbox…", msg = "copy-chooser", shortcut = "secondary-alt-m" },
-			{ label = "Manage folders…", msg = "folders" },
-			{ label = "Tags & keywords…", msg = "tags" },
-			{ label = "Folder-entry rules…", msg = "rules" },
-			{ label = "Connect live Maildir…", msg = "connect-maildir" },
-			{ label = "Import mail file…", msg = "import-file" },
-			{ label = "Import mail folder…", msg = "import-folder" },
-			{ label = "Export selected originals…", msg = "export-selected" },
-			{ label = "Archive selected", msg = { action = "archive_messages" }, shortcut = "secondary-shift-a" },
-			{ label = "Mark unread", msg = { action = "unread" }, shortcut = "secondary-shift-u" },
-			{ label = "Sync", msg = { action = "sync" }, to = "provider:mail", shortcut = "secondary-r" },
-			{ label = "Stop Sync", msg = { action = "cancel_sync" }, to = "provider:mail" },
-			{ label = "Next Message", msg = { action = "move", value = "down" }, shortcut = "secondary-down" },
-			{ label = "Previous Message", msg = { action = "move", value = "up" }, shortcut = "secondary-up" },
-			{ label = "Next unread", msg = { action = "seek_unread", value = "down" }, shortcut = "secondary-alt-down" },
-			{ label = "Previous unread", msg = { action = "seek_unread", value = "up" }, shortcut = "secondary-alt-up" },
-			{ label = "Next thread", msg = { action = "seek_thread", value = "down" }, shortcut = "secondary-shift-down" },
-			{ label = "Previous thread", msg = { action = "seek_thread", value = "up" }, shortcut = "secondary-shift-up" },
-			{ label = "Mark entire thread read", msg = { action = "thread_read" } },
-			{ label = "Mark entire thread unread", msg = { action = "thread_unread" } },
+			"-",
+			{ label = "Import Mail File…", msg = "import-file" },
+			{ label = "Import Mail Folder…", msg = "import-folder" },
+			{ label = "Connect Live Maildir…", msg = "connect-maildir" },
+			{ label = "Export Selected Originals…", msg = "export-selected" },
+			"-",
+			{ label = "Identities & Signatures…", msg = "identities" },
+			{ label = "Settings…", msg = "open", to = "settings", shortcut = "secondary-," },
+		} },
+		{ title = "Edit", items = {
+			{ label = "Find…", msg = "focus-search", shortcut = "secondary-f" },
 		} },
 		{ title = "View", items = {
 			{ label = "Message List on Top", msg = { action = "list_position", value = "top" }, to = "provider:mail" },
@@ -470,6 +457,52 @@ return mod {
 			{ label = "Show Raw Message", msg = { action = "reader_source", value = "raw" }, to = "provider:mail", shortcut = "secondary-alt-u" },
 			{ label = "Show HTML Source", msg = { action = "reader_source", value = "html" }, to = "provider:mail" },
 		} },
+		{ title = "Mailbox", items = {
+			{ label = "Go to Mailbox…", msg = "mailbox-chooser", shortcut = "secondary-l" },
+			{ label = "Mark All as Read", msg = { action = "mark_mailbox_read" }, to = "provider:mail" },
+			"-",
+			{ label = "Sync", msg = { action = "sync" }, to = "provider:mail", shortcut = "secondary-r" },
+			{ label = "Stop Sync", msg = { action = "cancel_sync" }, to = "provider:mail" },
+			"-",
+			{ label = "Saved Searches…", msg = "searches" },
+			{ label = "Mailing Lists", msg = "lists" },
+			{ label = "Manage Folders…", msg = "folders" },
+			{ label = "Tags & Keywords…", msg = "tags" },
+			{ label = "Folder-Entry Rules…", msg = "rules" },
+		} },
+		{ title = "Message", items = {
+			{ label = "Reply", msg = "reply" },
+			{ label = "Reply All", msg = "reply_all" },
+			{ label = "Reply to List", msg = "reply_list" },
+			{ label = "Forward", msg = "forward", shortcut = "secondary-shift-f" },
+			{ label = "Forward Text Only", msg = "forward_text" },
+			{ label = "Forward as Attachment", msg = "forward_attachment" },
+			{ label = "Redirect…", msg = "redirect" },
+			"-",
+			{ label = "Move to Mailbox…", msg = "move-chooser", shortcut = "secondary-shift-m" },
+			{ label = "Copy to Mailbox…", msg = "copy-chooser", shortcut = "secondary-alt-m" },
+			{ label = "Archive", msg = { action = "archive_messages" }, shortcut = "secondary-shift-a" },
+			"-",
+			{ label = "Mark as Unread", msg = { action = "unread" }, shortcut = "secondary-shift-u" },
+			{ label = "Mark Entire Thread Read", msg = { action = "thread_read" } },
+			{ label = "Mark Entire Thread Unread", msg = { action = "thread_unread" } },
+			"-",
+			{ label = "Next Message", msg = { action = "move", value = "down" }, shortcut = "secondary-down" },
+			{ label = "Previous Message", msg = { action = "move", value = "up" }, shortcut = "secondary-up" },
+			{ label = "Next Unread", msg = { action = "seek_unread", value = "down" }, shortcut = "secondary-alt-down" },
+			{ label = "Previous Unread", msg = { action = "seek_unread", value = "up" }, shortcut = "secondary-alt-up" },
+			{ label = "Next Thread", msg = { action = "seek_thread", value = "down" }, shortcut = "secondary-shift-down" },
+			{ label = "Previous Thread", msg = { action = "seek_thread", value = "up" }, shortcut = "secondary-shift-up" },
+		} },
+		{ title = "Window", items = {
+			{ label = "Minimize", command = "minimize", shortcut = "secondary-m" },
+			{ label = "Zoom", command = "maximize" },
+		} },
+		{ title = "Help", items = {
+			{ label = "Moonmail Guide", msg = "help-guide" },
+			{ label = "Keyboard Shortcuts", msg = "help-shortcuts" },
+			{ label = "Report an Issue…", msg = "help-issue" },
+		} },
 	},
 	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false } end,
 	update = function(state, msg)
@@ -482,10 +515,11 @@ return mod {
 				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
 				if mapped then return state, { { to = "provider:mail", msg = { action = mapped, value = msg.value } } } end
 				if ({ archive_messages = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true })[msg.action] then return state end
-			elseif msg == "reply" or msg == "reply_all" or msg == "forward" or msg == "forward_text" or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
+			elseif COMPOSE_FROM_MESSAGE[msg] or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
 		end
-		if msg == "compose" or msg == "reply" or msg == "reply_all" or msg == "forward" or msg == "forward_text" then
+		if msg == "compose" or COMPOSE_FROM_MESSAGE[msg] then
 			return state, { { to = "provider:mail", msg = { action = msg } } }
+		elseif HELP_LINKS[msg] then return state, { { to = "app:open", msg = HELP_LINKS[msg] } }
 		elseif msg == "settings" then return state, { { to = "settings", msg = "open" } }
 		elseif msg == "connect-first-account" then return state, { { to = "settings", msg = "connect-first-account" } }
 		elseif msg == "toggle-sidebar" then state.sidebar_hidden = not state.sidebar_hidden

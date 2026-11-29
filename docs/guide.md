@@ -64,7 +64,7 @@ Server folder delimiters and non-selectable structural parents are preserved.
 After a complete successful server folder list, vanished folders leave navigation
 and their remote occurrences/pending flags retire together. Original mail remains
 archived; failed folder lists do not retire anything.
-**Mail → Manage folders…** creates folders, renames a subtree, or deletes a named
+**Mailbox → Manage Folders…** creates folders, renames a subtree, or deletes a named
 leaf and its server contents. Deletion requires typing its full name; downloaded
 original bytes remain archived. INBOX is protected. Remote changes queue for Sync,
 revalidate namespace membership and UIDVALIDITY, and preserve mailbox IDs and role
@@ -83,7 +83,7 @@ the selected messages. Flags update every live occurrence and queue remote inten
 atomically; a pending transfer on any selected message rejects the entire batch.
 These actions affect checked representatives, not hidden thread replies.
 
-**Mail → Mark All as Read** (also in **Move & folders**) marks every unread
+**Mailbox → Mark All as Read** (also in **Move & folders**) marks every unread
 message in the selected folder read, or in every account's Inbox when the unified
 **Inbox** is selected, beyond the 75-row page and the 100-message selection limit.
 Other folders' copies of the same message are marked too, as a single-message edit
@@ -98,7 +98,7 @@ Unread or Flagged filter when one applies. Unread counts messages, as the sideba
 does; **All Messages** shows a message filed in two folders once. Counting stops at
 10,000 to stay quick in very large archives and then reads `10000+`.
 
-**Mailing Lists** (in the sidebar's Views and the Mail menu) groups live mail by
+**Mailing Lists** (in the sidebar's Views and the Mailbox menu) groups live mail by
 its `List-Id` header across accounts, largest first, with message and unread
 counts; the largest 200 are shown. Click a list to search it with `list:`. The
 header is read when a message is stored. Mail stored by an earlier version is
@@ -109,7 +109,7 @@ view fills in after an upgrade. Navigation never reads message bodies.
 and a symbol from a fixed set. The choice is a preference on this Mac (in
 `mailbox-styles.json` beside the archive) and changes only the sidebar.
 
-**Mail → Tags & keywords…** adds/removes an IMAP keyword on up to 100 selected
+**Mailbox → Tags & Keywords…** adds/removes an IMAP keyword on up to 100 selected
 messages, across their live folder occurrences. Wire names are case-insensitive
 ASCII atoms (up to 255 bytes); Unicode friendly labels are account-local mappings.
 Renaming a label does not rename the server keyword. The reader selection's keyword
@@ -127,7 +127,7 @@ to 128 keywords per occurrence. Transfers wait for earlier keyword intent; block
 edits fail a queued transfer before dispatch. Cancel that failed transfer and queue
 it again after resolving the keyword operation.
 
-**Mail → Folder-entry rules…** configures up to 100 ordered filing rules for
+**Mailbox → Folder-Entry Rules…** configures up to 100 ordered filing rules for
 physical folders. New rules start disabled in the editor. Conditions accept
 metadata fields (`account:`, `in:`, `is:`, `keyword:`, `tag:`, `sender-address:`,
 `recipient-address:`, `after:`, `before:`)
@@ -160,7 +160,7 @@ automatically retried: sync, inspect both folders, then dismiss the record.
 Existing read/star intent is applied before moving; new flag edits wait until the
 move finishes or is cancelled. Local demo/import moves apply immediately.
 
-**Copy here** and **Mail → Copy to mailbox…** use the same account/source checks and
+**Copy here** and **Message → Copy to Mailbox…** use the same account/source checks and
 durable journal, retaining the source. Standalone COPY works without UIDPLUS;
 acknowledged copies without a UID mapping complete and are discovered by ordinary
 sync. Lost acknowledgments remain unknown and never repeat automatically. Repeated
@@ -212,7 +212,7 @@ a managed block in `~/.config/moonmail/style.luau` (`moonmail-demo` for the demo
 or the `--user` directory); other user styling is preserved. `XDG_CONFIG_HOME`
 overrides the config base directory.
 ⌘N composes, ⌘F focuses search, ⌘R syncs, and ⌘↑/↓ navigates messages across
-main-list page boundaries. First / Previous / Next page controls preserve the
+main-list page boundaries (see [Menus and keyboard shortcuts](#keyboard-shortcuts)). First / Previous / Next page controls preserve the
 current folder, filter, search, grouping and sort order.
 Search is submitted with Enter or the Search button; clear the field and submit
 to restore the current folder. Drafts save locally as you type.
@@ -284,8 +284,8 @@ marks the current message unread.
 **⌘⌥↑/↓** seeks unread messages in the current folder/search/flag scope without
 wrapping. In grouped mode it advances to the previous/next unread conversation,
 expands it, and selects its earliest matching unread member, even beyond the first
-100 replies. **⌘⇧↑/↓** moves between threads and enables grouped view. The Mail menu
-also offers **Mark entire thread read/unread**: this affects all live members across
+100 replies. **⌘⇧↑/↓** moves between threads and enables grouped view. The Message menu
+also offers **Mark Entire Thread Read/Unread**: this affects all live members across
 folders in that account, independent of the displayed page or search filter. A
 pending/uncertain move on any member rejects the entire flag change atomically.
 
@@ -295,7 +295,7 @@ through the native save panel. The filename includes its local message ID.
 Existing files are never replaced; MIME headers, attachments and line endings
 are preserved exactly. Importing the exported `.eml` recovers those original bytes.
 
-**Mail → Export selected originals…** exports up to 100 selected messages to a new
+**File → Export Selected Originals…** exports up to 100 selected messages to a new
 private subfolder of a chosen directory. Each `.eml` preserves exact original bytes;
 `manifest.json` records IDs, filenames, SHA-256 hashes and sizes and is written last.
 `moonmail export-many DIRECTORY ID [ID ...]` does the same from the CLI. Repeated
@@ -373,6 +373,43 @@ preparation without queuing a partial message.
 The sparkle button at the top right opens Moonframe's **Make it yours** dialog:
 describe a change or inspect an element, then use an installed ACP coding agent
 to edit the app. Development UI changes reload in the running window.
+
+<a id="keyboard-shortcuts"></a>
+
+### Menus and keyboard shortcuts
+
+The menu bar follows MailMate's order: **File**, **Edit**, **View**,
+**Mailbox**, **Message**, **Window** and **Help**. Each item shows its
+shortcut, and the shortcut works wherever the item does.
+
+| Menu | Item | Shortcut |
+| --- | --- | --- |
+| File | Settings… | ⌘, |
+| File | New Message | ⌘N |
+| Edit | Undo, Redo, Cut, Copy, Paste, Select All | ⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌘A |
+| Edit | Find… (the search field) | ⌘F |
+| View | MailMate, Mail.app and Moonmail layouts | ⌘1, ⌘2, ⌘3 |
+| View | Toggle Sidebar, Toggle Assistant | ⌥⌘S, ⌘J |
+| View | Actual Size, Zoom In, Zoom Out | ⌘0, ⌘=, ⌘- |
+| View | Show Raw Message | ⌥⌘U |
+| Mailbox | Go to Mailbox… | ⌘L |
+| Mailbox | Sync | ⌘R |
+| Message | Forward | ⇧⌘F |
+| Message | Move to Mailbox…, Copy to Mailbox… | ⇧⌘M, ⌥⌘M |
+| Message | Archive, Mark as Unread | ⇧⌘A, ⇧⌘U |
+| Message | Next/Previous Message, Unread, Thread | ⌘↓/↑, ⌥⌘↓/↑, ⇧⌘↓/↑ |
+| Window | Minimize | ⌘M |
+
+**Window** also offers Zoom and lists the open windows (the main window and
+each composer). **Help** opens this guide and the issue tracker in the browser.
+
+Edit's items act on the focused text field, or on the message text when the
+reader has focus. **Settings…** sits in File because Moonframe owns the
+application menu. Moonframe's developer tools (View → Components…, Reload
+Modules, Undo Last Change, Inspect Element, Developer Tools, Slow Animations)
+are hidden in a bundled app: turn on **Moonmail → Developer Mode** to show
+them; the choice is kept. A `just run` build from source starts with them on,
+and `--release` or `--dev` overrides the choice for one run.
 
 ## Connect email accounts
 
@@ -649,12 +686,66 @@ cancelled, and unknown outcomes cannot be retried or returned to drafts.
 
 **Forward** creates an independent draft with empty recipients, public original
 headers and quoted text, and copied attachments. It starts a new conversation
-without reply ancestry or hidden recipients. **Mail → Forward text only** omits
+without reply ancestry or hidden recipients. **Message → Forward Text Only** omits
 files when desired or when the original exceeds the draft's attachment limits.
 Forwarded text is capped at 64,000 characters with an explicit truncation notice.
 
-Connect up to 32 accounts in **Settings → Internet Accounts**. The first connected
-account is the default for new messages. The compact **From** menu lists connected
+**Message → Forward as Attachment** attaches the whole original instead: its
+archived bytes, verified against their SHA-256, go in as a `message/rfc822`
+part named after its subject (`Release plan.eml`), so the recipient opens it
+as a message with its own headers and attachments. It must fit the 25 MiB
+draft limit. The bytes are not changed: an original SMTP can carry as it is
+(CRLF line ends, no NUL, lines up to 998 bytes) goes unencoded (`7bit` or
+`8bit`); any other, such as a bare-LF mbox import, goes base64-encoded. Any `.eml` file you attach goes as
+`message/rfc822` the same way.
+
+**Message → Reply to List** answers a mailing-list message at its
+`List-Post` address (RFC 2369): To is the list alone and Cc is empty, with a
+reply's subject, quote and threading. A message without List-Post (or with
+`List-Post: NO`) reports that there is no list to reply to.
+
+**Message → Redirect…** (MailMate's Bounce) resends the selected message
+unchanged to new recipients. The composer shows only From, To, Cc and Bcc.
+Sending prepends Resent-Date, Resent-From, Resent-To, Resent-Cc and
+Resent-Message-ID (RFC 5322 §3.6.6) to the original's verified bytes; its
+From, Subject, Date, Message-ID, body and attachments stay the original's,
+so replies go to the original sender. Bcc recipients are only in the
+envelope. The envelope sender (SMTP `MAIL FROM`, or JMAP's `mailFrom`) is the
+redirecting account or identity, the address in Resent-From, never the
+original sender: the account's server authenticates the submission, SPF and
+DMARC are the account's own, and bounces come back to it. Recipients' servers
+may still judge the original From's DMARC policy, so some redirects of mail
+from strict domains can be refused or filed as junk. The original's
+Return-Path and Delivered-To trace headers are dropped (a kept Delivered-To
+can look like a mail loop), and line endings become CRLF. Redirect drafts
+stay local and are not uploaded to the server's Drafts folder. Because a
+redirect keeps the original Message-ID, its Outbox entry does not track a
+sent copy by that ID.
+
+**Markdown.** The **Plain text** button in the composer's footer switches a
+draft to **Markdown** (and back); the choice is saved with the draft. A
+Markdown message is `multipart/alternative`: the text/plain part is exactly
+what you typed, and a text/html part is rendered from it as GitHub-flavored
+Markdown (headings, emphasis, lists, quotes, code, tables, links). CommonMark
+joins a single line break into a space in the HTML; leave a blank line, or end
+a line with two spaces, to break it. Raw HTML you type is escaped, never sent
+as HTML, and only safe link protocols become links. Plain-text drafts stay
+text/plain only.
+
+**Recipient suggestions.** Typing in To, Cc or Bcc lists matching addresses
+under the field: the address or the sender's display name contains what you
+typed since the last comma. People you have written to come first, then the
+newest correspondence. Suggestions come from the newest 20,000 messages in
+the archive, so older-only correspondents are not offered; your own accounts
+and identities, and addresses already in the field, are left out. ↑/↓ choose,
+Return or Tab inserts `"Name" <address>, `, Escape or a click elsewhere
+dismisses. Display names come from messages the person sent; someone you only
+wrote to shows by address. macOS Contacts are not consulted yet.
+
+Connect up to 32 accounts in **Settings → Internet Accounts**. A new message is
+from the account of the selected mailbox or account in the sidebar; in the
+unified Inbox, from the selected message's account. Otherwise (no selection,
+a saved search, or a local folder) the first connected account is the default. The compact **From** menu lists connected
 accounts and their configured aliases, with checkmarks, arrow/Enter navigation,
 Escape dismissal, and **Manage accounts…**. Selecting a row saves the sending
 account and alias together; its account supplies the credentials and SMTP settings.
@@ -664,7 +755,7 @@ entries. Sending requires their original account to be reconnected; drafts can
 instead choose a different From account. Legacy blank-account drafts require an
 explicit From selection. No default-account substitution occurs for outbox items.
 
-**Mail → Identities & signatures** manages up to 32 sending identities per account:
+**File → Identities & Signatures…** manages up to 32 sending identities per account:
 display name, address, optional Reply-To, and a plain-text signature (16 KiB).
 Choose an account to edit, then **Make default** for new messages, or the **From**
 row in a draft to select a sender explicitly. Replies prefer a configured identity addressed in To/Cc (or
@@ -939,7 +1030,7 @@ detection off entirely.
 ## Share a live Maildir with Mutt and mbsync
 
 1. Run your existing mbsync channel to populate its local Maildir. For example, if the channel is named `work`, run `mbsync work`. Use a local filesystem with stable inode numbers and atomic exclusive rename support.
-2. In Moonmail, choose **Mail → Connect live Maildir…** and select the Maildir or the directory containing that account’s Maildirs. Its folders appear in the sidebar under **Maildir** followed by the selected path. Moonmail remembers the connection across launches.
+2. In Moonmail, choose **File → Connect Live Maildir…** and select the Maildir or the directory containing that account’s Maildirs. Its folders appear in the sidebar under **Maildir** followed by the selected path. Moonmail remembers the connection across launches.
 3. Open the same mailbox in Mutt, for example `mutt -f ~/Mail/work/INBOX` if that directory contains `cur` and `new`. Deliver, move or expunge mail in Mutt or through mbsync. Moonmail scans on launch and two seconds after each background pass. Mutt may need a mailbox check or sync to publish its edits.
 4. Mark a message read, unread or starred in Moonmail. The worker merges that change into the current filename, preserves other flag letters and the opaque comma suffix, and moves changed files from `new` into `cur`. The reader’s mark-as-read preference applies here too. Queued edits survive quitting the app. Run mbsync on your usual schedule to exchange those flags with the server.
 
@@ -983,7 +1074,7 @@ still held by a linked msgvault database remain in that external database and mu
 be backed up separately. Backups are not encrypted by Moonmail; use encrypted
 storage or a separate encryption tool to protect them.
 
-Use **Mail → Import mail file…** or **Import mail folder…** to copy a snapshot
+Use **File → Import Mail File…** or **Import Mail Folder…** to copy a snapshot
 in the background. Choose a destination archive outside the source tree. Import
 commits one message at a time, up to 64 MiB each. After an error, fix the source
 copy and retry. Identical bytes share a local message across mailboxes.
@@ -1028,6 +1119,11 @@ live views; original bytes remain in the archive.
 
 ## Current limits
 
+- Composition: recipient suggestions read the newest 20,000 messages and not
+  macOS Contacts. Markdown is the only rich-text mode; there is no WYSIWYG editor.
+  Redirect keeps the original From, so strict DMARC domains can be refused.
+- A menu shortcut changed while a `just run` build reloads its modules works at
+  once, but the menu shows its old key until the app restarts.
 - Up to 32 accounts per archive; macOS Keychain persistence only. Google browser sign-in uses a packaged or imported client. Microsoft uses an imported desktop client. No POP3/EWS support.
 - Sync fixes the UID upper bound at SELECT. Full inventories use UID SEARCH and
   fetch metadata for up to 700 existing UIDs per command. With CONDSTORE, matching

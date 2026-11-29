@@ -19,7 +19,7 @@ pub fn copy_attachments(
         attachments.len() <= moonmail_store::MAX_DRAFT_ATTACHMENTS
             && attachments.iter().map(|item| item.bytes).sum::<u64>()
                 <= moonmail_store::MAX_ATTACHMENT_BYTES,
-        "Forward exceeds 16 files or 25 MiB; use Mail → Forward text only instead"
+        "Forward exceeds 16 files or 25 MiB; use Message → Forward Text Only instead"
     );
     let blobs = FileBlobs::attachments(root);
     for item in attachments {

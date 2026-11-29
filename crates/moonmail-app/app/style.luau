@@ -23,6 +23,11 @@ return style {
 		-- Keep the composer controls at interface size in the narrow sidebar.
 		[".agent-chat-bottom"] = { size = "normal" },
 		[".compose-window"] = { background = "background" },
+		[".compose-suggestions"] = { padding = 4 },
+		[".compose-suggestion"] = { padding = { 0, 8 }, radius = 6 },
+		[".compose-suggestion:hover"] = { background = "accent/10" },
+		[".compose-suggestion:selected"] = { background = "accent/18" },
+		[".compose-redirect"] = { padding = { 18, 24 } },
 		[".drafts-heading"] = { padding = { 0, 16 }, gap = 10 },
 		[".compose-toolbar"] = { padding = { 0, 18 }, gap = 8, background = "chrome", border = "bottom", border_color = "border" },
 		[".compose-send-group"] = { background = "#2469e8", color = "#ffffff", border = "all", border_color = "#2462cf", radius = 8, clip = true, shadow = "0 2px 4px #2469e830" },

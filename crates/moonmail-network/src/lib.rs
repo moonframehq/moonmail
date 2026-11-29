@@ -1,6 +1,7 @@
 //! Connection-owning mail workers and provider authentication.
 mod account;
 mod account_connection;
+mod attached_message;
 mod auth;
 mod certificate_probe;
 mod certificate_trust;
@@ -29,9 +30,11 @@ mod jmap_writes;
 mod keywords;
 mod live;
 mod mailbox_schedule;
+mod markdown;
 mod message_id;
 mod moves;
 mod recipients;
+mod redirect;
 mod remote_drafts;
 mod sent_copy;
 mod sent_verification;
@@ -47,14 +50,14 @@ pub use {
         CertificateError, CertificatePin, certificate_refused, fingerprint,
         smtp_certificate_refused,
     },
-    composition::{ReplyMode, compose_reply, compose_reply_with_identities},
+    composition::{ReplyMode, compose_list_reply, compose_reply, compose_reply_with_identities},
     credentials::{CredentialStore, Keychain, KeychainError},
     delivery::{
         DeliveryError, DeliveryResult, send_queued, send_queued_with, send_smtp_with,
         transmit_queued,
     },
     error::{Error, Result},
-    forwarding::compose_forward,
+    forwarding::{attached_message_name, compose_forward, compose_forward_as_attachment},
     identities::{choose_identity, insert_signature, validate_identity},
     incoming::{
         CopyOutcome, DraftAppend, ExpungeOutcome, FolderOutcome, IncomingMail, InventoryBatch,
@@ -64,6 +67,8 @@ pub use {
     jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},
     mailbox_schedule::MAX_MINUTES as MAX_SCHEDULE_MINUTES,
+    recipients::editable as editable_recipients,
+    redirect::prepare_redirect,
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
     sent_verification::{SentCopyCheck, check_sent_copy, repair_sent_copy, verify_sent_copy},

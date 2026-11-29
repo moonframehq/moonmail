@@ -5,6 +5,18 @@ use {
 };
 
 impl Archive {
+    /// The account that owns mailbox `id`, if it is still active.
+    pub fn mailbox_account(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT account FROM mailboxes WHERE id=?1 AND active=1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn mailbox_server_role(&self, id: i64, role: Option<MailboxRole>) -> Result<()> {
         self.connection.execute(
             "UPDATE mailboxes SET server_role=?2 WHERE id=?1",

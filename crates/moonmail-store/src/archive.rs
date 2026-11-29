@@ -87,7 +87,7 @@ impl Archive {
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=33 => {},
+            1..=34 => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -225,6 +225,18 @@ impl Archive {
         }
         if version < 33 {
             transaction.execute_batch(include_str!("lists.sql"))?;
+        }
+        if version < 34 {
+            // Composer modes. A rewound archive may have the columns already.
+            let has_markdown: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('drafts') WHERE name='markdown')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_markdown {
+                transaction.execute_batch(include_str!("composer.sql"))?;
+            }
+            transaction.execute_batch("PRAGMA user_version=34;")?;
         }
         transaction.commit()?;
         connection.execute_batch(

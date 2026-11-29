@@ -78,7 +78,7 @@ pub(crate) fn header_addresses(
 
 /// Editable recipient text. Quote display-name commas/quotes and remove decoded
 /// header controls so it can be safely round-tripped through the compose fields.
-pub(crate) fn editable(addresses: &[MailboxAddress]) -> String {
+pub fn editable(addresses: &[MailboxAddress]) -> String {
     addresses
         .iter()
         .map(

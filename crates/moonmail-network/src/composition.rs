@@ -94,6 +94,33 @@ pub fn compose_reply_with_identities(
             "Reply has more than 100 recipients; compose a smaller recipient list",
         ));
     }
+    let mut draft = reply_draft(detail, headers, account);
+    draft.recipients = editable(&to);
+    draft.cc = editable(&cc);
+    Ok(draft)
+}
+
+/// A reply to a mailing list (Message → Reply to List): To is the list's
+/// List-Post address alone and Cc is empty; the subject, quote and threading
+/// headers are a reply's. The caller reads `list` from the original's
+/// List-Post header.
+pub fn compose_list_reply(
+    detail: &MailDetail,
+    headers: ReplyHeaders,
+    account: &str,
+    list: &str,
+) -> Result<Draft> {
+    if !account.is_empty() {
+        validate_address(account)?;
+    }
+    validate_address(list)?;
+    let mut draft = reply_draft(detail, headers, account);
+    draft.recipients = list.to_owned();
+    Ok(draft)
+}
+
+/// A reply's subject, quoted body and threading, with no recipients yet.
+fn reply_draft(detail: &MailDetail, headers: ReplyHeaders, account: &str) -> Draft {
     let mut references = headers.references;
     if references.is_empty() {
         references.extend(headers.in_reply_to);
@@ -113,7 +140,7 @@ pub fn compose_reply_with_identities(
     let mut body = format!(
         "\n\nOn {}, {} wrote:\n",
         detail.summary.date_label,
-        editable(&addresses.from)
+        editable(&headers.addresses.from)
     );
     for line in quote.lines() {
         body.push_str("> ");
@@ -123,14 +150,12 @@ pub fn compose_reply_with_identities(
     if quote.len() < detail.text.len() {
         body.push_str("> [Quoted text truncated]\n");
     }
-    Ok(Draft {
-        recipients: editable(&to),
-        cc: editable(&cc),
+    Draft {
         account: account.to_owned(),
         subject,
         body,
         reply_id: headers.message_id.unwrap_or_default(),
         references,
         ..Default::default()
-    })
+    }
 }

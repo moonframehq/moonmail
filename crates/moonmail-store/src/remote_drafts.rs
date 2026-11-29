@@ -12,13 +12,14 @@ pub struct RemoteDraftSource {
 
 impl Archive {
     /// Read one candidate. The upload claim rejects intervening edits.
+    /// Redirects stay local: a server draft could not carry their source.
     pub fn dirty_draft(&mut self, account: &str, after: i64) -> Result<Option<(Draft, i64)>> {
         let candidate = self
             .connection
             .query_row(
                 "SELECT id,updated
                  FROM drafts
-                 WHERE account=?1 AND dirty
+                 WHERE account=?1 AND dirty AND redirect_json IS NULL
                  AND updated>?2
                  AND NOT EXISTS(SELECT 1
                  FROM draft_uploads

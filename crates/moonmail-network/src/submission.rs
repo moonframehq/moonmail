@@ -398,6 +398,11 @@ fn build_message(
     if draft.subject.chars().any(char::is_control) {
         return Err(Error::Invalid("Subject cannot contain control characters"));
     }
+    if draft.redirect.is_some() {
+        return Err(Error::Invalid(
+            "A redirect resends its original message; prepare it as a redirect",
+        ));
+    }
     let mut builder = mail_builder::MessageBuilder::new()
         .subject(draft.subject.as_str())
         .message_id(crate::message_id::message_id(
@@ -407,6 +412,9 @@ fn build_message(
                 .map_or(account.email.as_str(), |identity| identity.address.as_str()),
         ))
         .text_body(draft.body.as_str());
+    if draft.markdown {
+        builder = builder.html_body(crate::markdown::html_alternative(&draft.body)?);
+    }
     if let Some(identity) = &draft.identity {
         crate::validate_identity(identity)?;
         // An unnamed identity for the account's own address takes the account's name.
@@ -443,11 +451,15 @@ fn build_message(
         builder = builder.cc(header_addresses(&cc));
     }
     for (attachment, bytes) in draft.attachments.iter().zip(attachments) {
-        builder = builder.attachment(
-            "application/octet-stream",
-            attachment.name.as_str(),
-            bytes.as_slice(),
-        );
+        builder = if crate::attached_message::is_message(&attachment.name) {
+            crate::attached_message::attach(builder, &attachment.name, bytes)
+        } else {
+            builder.attachment(
+                "application/octet-stream",
+                attachment.name.as_str(),
+                bytes.as_slice(),
+            )
+        };
     }
     // Bcc exists solely in the durable envelope; never attach it to the builder.
     let references = reply_references(draft)?;

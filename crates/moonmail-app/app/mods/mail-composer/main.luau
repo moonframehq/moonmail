@@ -45,6 +45,16 @@ return mod {
 			state.from_open = false
 			return state, { { to = "settings", msg = "open-accounts" } }
 		elseif msg == "toggle-send" then state.send_options = not state.send_options
+		elseif type(msg) == "table" and msg.suggest then
+			if msg.suggest == "choose" then
+				state.suggest_index = 1
+				return state, { { to = "app:edit", msg = msg.edit } }
+			elseif msg.suggest == "dismiss" then state.suggest_dismissed = msg.key
+			else
+				local index = if state.suggest_key == msg.key then state.suggest_index or 1 else 1
+				state.suggest_key = msg.key
+				state.suggest_index = ((index - 1 + (if msg.suggest == "up" then -1 else 1)) % math.max(msg.count or 1, 1)) + 1
+			end
 		elseif msg == "save-close" and state.draft_id then
 			return state, { { to = "provider:mail", msg = { action = "draft_close", id = state.draft_id } } }
 		elseif msg == "send" and state.draft_id and state.can_send then

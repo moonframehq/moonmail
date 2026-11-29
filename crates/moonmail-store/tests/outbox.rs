@@ -22,6 +22,8 @@ fn draft(id: &str) -> Draft {
             bytes: 7,
         }],
         identity: None,
+        markdown: false,
+        redirect: None,
     }
 }
 

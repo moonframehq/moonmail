@@ -25,6 +25,11 @@ mod attachments;
 #[cfg(feature = "capture")]
 #[path = "provider_capture.rs"]
 mod capture;
+#[path = "provider_compose.rs"]
+mod compose;
+#[cfg(test)]
+#[path = "provider_compose_tests.rs"]
+mod compose_tests;
 #[path = "provider_drafts.rs"]
 mod drafts;
 #[cfg(test)]
@@ -121,6 +126,7 @@ pub struct Mail {
     composers: Option<crate::composer_windows::Windows>,
     draft: Option<Draft>,
     draft_before: Option<DraftCursor>,
+    suggestions: Option<compose::Suggestions>,
     outbox_before: Option<i64>,
     outbox_history: Vec<Option<i64>>,
     outbox_show_history: bool,
@@ -196,6 +202,7 @@ impl Mail {
             composers: None,
             draft: None,
             draft_before: None,
+            suggestions: None,
             outbox_before: None,
             outbox_history: Vec::new(),
             outbox_show_history: false,
@@ -393,6 +400,7 @@ impl Mail {
             "discovery":self.discovery,"discovering":self.discovery_job.is_some(),"discovery_error":self.discovery_error,
         });
         snapshot["action_scope"] = json!(self.action_scope());
+        snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
         snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
         snapshot["scrambled"] = json!(self.scrambled);
@@ -581,20 +589,30 @@ impl Mail {
             Account::load_for(&self.root, &draft.account)?
                 .context("Reconnect this draft's sending account or choose another From account")?
         };
-        let (raw, recipients) = moonmail_network::prepare_message_with_attachments(
-            &account,
-            &draft,
-            &FileBlobs::attachments(&self.root),
-        )?;
+        let (raw, recipients) = if draft.redirect.is_some() {
+            self.prepare_redirect(&account, &draft)?
+        } else {
+            moonmail_network::prepare_message_with_attachments(
+                &account,
+                &draft,
+                &FileBlobs::attachments(&self.root),
+            )?
+        };
         let blob = FileBlobs::new(&self.root).put(&raw)?;
-        let parsed =
-            moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), &raw)?;
+        // A redirect keeps the original's Message-ID, which already names a
+        // message in the archive: its sent copy is not tracked by that ID.
+        let message_id = if draft.redirect.is_some() {
+            None
+        } else {
+            moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), &raw)?
+                .message_id
+        };
         let id = self.archive_mut()?.queue_with_message_id(
             &draft,
             &account.email,
             &blob,
             &recipients,
-            parsed.message_id.as_deref(),
+            message_id.as_deref(),
         )?;
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
             self.draft = None;
@@ -627,6 +645,7 @@ impl Mail {
                 | "draft_identity"
                 | "draft_account"
                 | "draft_signature"
+                | "draft_markdown"
                 | "queue"
                 | "queue_only"
         ) {
@@ -1198,8 +1217,9 @@ impl Mail {
                     self.refresh()?;
                 }
             },
-            "compose" | "reply" | "reply_all" | "forward" | "forward_text" | "draft"
-            | "draft_open" | "draft_close" | "draft_discard" | "drafts_next" | "drafts_first" => {
+            "compose" | "reply" | "reply_all" | "forward" | "forward_text" | "reply_list"
+            | "forward_attachment" | "redirect" | "draft" | "draft_markdown" | "draft_open"
+            | "draft_close" | "draft_discard" | "drafts_next" | "drafts_first" => {
                 self.handle_draft(&action, &message)?
             },
             "attachments" | "attachment_preview" | "attachment_save" | "message_save"

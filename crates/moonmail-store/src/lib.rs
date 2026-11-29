@@ -25,6 +25,7 @@ mod partitions;
 mod predicates;
 mod queries;
 mod reader_metadata;
+mod recipient_suggestions;
 mod relationships;
 mod remote_drafts;
 mod replies;
@@ -48,7 +49,7 @@ pub use {
     demo::seed_demo,
     drafts::{
         Draft, DraftAttachment, DraftCursor, DraftPage, DraftSummary, MAX_ATTACHMENT_BYTES,
-        MAX_DRAFT_ATTACHMENTS,
+        MAX_DRAFT_ATTACHMENTS, RedirectSource,
     },
     error::{Error, IngestError, Result, SearchError},
     expunge::{DeletionTarget, RemoteOperation},
@@ -64,6 +65,7 @@ pub use {
     operations::PendingFlag,
     outbox::{OutboxItem, OutboxPage},
     partitions::{PartitionBucket, PartitionField, PartitionPage},
+    recipient_suggestions::{RecipientSuggestion, SUGGESTION_WINDOW},
     remote_drafts::RemoteDraftSource,
     requests::AgentRequest,
     rules::{KeywordRule, KeywordRuleRun},
