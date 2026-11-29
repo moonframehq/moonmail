@@ -265,3 +265,24 @@ fn correspondence_reserves_space_for_old_and_retired_anchors() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn concurrent_open_initializes_wal_without_database_busy() -> Result {
+    let dir = tempfile::tempdir()?;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| -> Result {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let root = dir.path();
+            let barrier = barrier.clone();
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                Archive::open(root).map(|_| ())
+            }));
+        }
+        for handle in handles {
+            handle.join().map_err(|_| "archive opener panicked")??;
+        }
+        Ok(())
+    })
+}
