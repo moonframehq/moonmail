@@ -689,7 +689,7 @@ return mod {
 					else ui.column { grow = true, ui.browser { id = "outbox-body", url = preview.url } },
 				}
 			else
-				reader = ui.column { grow = true, justify = "center", align = "center", ui.text { if #(mail.outbox or {}) == 0 then "Outbox is empty" else "Select a message", tone = "muted" } }
+				reader = ui.column { grow = true, justify = "center", align = "center", ui.text { if #(mail.outbox or {}) > 0 then "Select a message" elseif mail.outbox_show_history then "Outbox is empty" else "Outbox is empty. Verified messages are in sent history.", tone = "muted" } }
 			end
 		elseif state.pane == "links" then
 			local links = mail.reader_links or { items = {} }
@@ -811,7 +811,7 @@ return mod {
 		end
 		local no_action = not selected or mail.selected_moving
 		local no_bulk = outgoing or not selected and (mail.checked_count or 0) == 0
-		local count = if outgoing then mail.outbox_count or 0 else mail.page_count or 0
+		local count = if outgoing then (if mail.outbox_show_history then mail.outbox_count else mail.outbox_pending_count) or 0 else mail.page_count or 0
 		local scope_unread = if mail.unified_inbox then mail.inbox_unread or 0 else total_unread
 		local count_summary = if outgoing then tostring(count) .. (if count == 1 then " message" else " messages") else tostring(mail.page_count or 0) .. (if mail.threaded then " threads" else " messages") .. (if scope_unread > 0 then " · " .. tostring(scope_unread) .. " unread" else "")
 		local items, anchor, key, threaded = mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded
@@ -832,8 +832,11 @@ return mod {
 		end
 		local shown = if outgoing then #items else mail.page_count or 0
 		local list_footer = ui.row { height = 26, class = "mail-table-footer", shrink = false, align = "center",
-			ui.text { tostring(shown) .. (if threaded then " threads" elseif shown == 1 then " message" else " messages") .. " shown", class = "muted" },
-			ui.spacer {}, action("First", if outgoing then "outbox_first" else "first"),
+			-- The Outbox footer trades the shown count for its history toggle.
+			if outgoing then action(if mail.outbox_show_history then "Hide sent history" else "Show sent history", "outbox_history")
+			else ui.text { tostring(shown) .. (if threaded then " threads" elseif shown == 1 then " message" else " messages") .. " shown", class = "muted" },
+			ui.spacer {},
+			action("First", if outgoing then "outbox_first" else "first"),
 			ui.button { label = "Previous", small = true, disabled = not (if outgoing then mail.outbox_previous else mail.previous), msg = { action = if outgoing then "outbox_previous" else "previous" }, to = "provider:mail" },
 			ui.button { label = "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_next" else "next" }, to = "provider:mail" },
 		}

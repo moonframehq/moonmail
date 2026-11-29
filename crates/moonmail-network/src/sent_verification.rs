@@ -4,7 +4,7 @@ use {
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MailboxRole},
     moonmail_store::{Archive, FileBlobs},
-    std::path::Path,
+    std::{collections::BTreeSet, path::Path},
 };
 
 /// Entry point for an explicit Outbox repair, also safe beside the running app.
@@ -28,7 +28,34 @@ pub fn repair_sent_copy(root: &Path, id: i64) -> Result<()> {
     verify_sent_copy(&mut incoming, &account, &archive, &FileBlobs::new(root), id)
 }
 
-/// Find the frozen Message-ID in the live Sent folder. An acknowledged or
+/// What one check observed in the live Sent folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentCopyCheck {
+    /// Exactly one message with the frozen Message-ID is visible in Sent.
+    Verified,
+    /// The server acknowledged our APPEND, but the copy could not be read back yet.
+    Filed,
+    /// No copy is visible, and an earlier filing attempt forbids filing again.
+    Absent,
+}
+
+/// How many of the newest Sent messages are read when the server's SEARCH misses
+/// the copy. Stalwart 0.15.5 returns no results for `SEARCH HEADER Message-ID`
+/// although the header is present, so SEARCH alone cannot prove absence.
+const RECENT_SCAN: u32 = 500;
+/// Only the Message-ID header is fetched while looking for a copy.
+const HEADER_QUERY: &str = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
+
+/// Where a copy filed by this check should appear: the UIDPLUS APPENDUID and the
+/// folder's UIDNEXT before APPEND, each paired with its UIDVALIDITY.
+#[derive(Default)]
+struct Hint {
+    appended: Option<(u32, u32)>,
+    from_uid: Option<(u32, u32)>,
+}
+
+/// Find the frozen Message-ID in the live Sent folder, filing the frozen bytes
+/// once if it is absent and no earlier attempt was made. An acknowledged or
 /// uncertain APPEND can only be observed, even after a process restart.
 pub fn verify_sent_copy(
     incoming: &mut RustImap,
@@ -37,6 +64,26 @@ pub fn verify_sent_copy(
     blobs: &FileBlobs,
     id: i64,
 ) -> Result<()> {
+    match check_sent_copy(incoming, account, archive, blobs, id)? {
+        SentCopyCheck::Verified => Ok(()),
+        SentCopyCheck::Filed => Err(Error::Invalid(
+            "Server acknowledged filing; the Sent copy is awaiting verification",
+        )),
+        SentCopyCheck::Absent => Err(Error::Invalid(
+            "No matching Sent copy is currently visible. A previous filing attempt cannot be repeated automatically.",
+        )),
+    }
+}
+
+/// Like [`verify_sent_copy`], but reports a copy that is not visible yet as an
+/// outcome instead of an error, so Sync can continue with other messages.
+pub fn check_sent_copy(
+    incoming: &mut RustImap,
+    account: &Account,
+    archive: &Archive,
+    blobs: &FileBlobs,
+    id: i64,
+) -> Result<SentCopyCheck> {
     let item = archive.outbox_item(id)?;
     if item.account != account.email || item.state != "sent" || account.transport != Transport::Imap
     {
@@ -77,72 +124,165 @@ pub fn verify_sent_copy(
         return Err(Error::Invalid("Choose one Sent folder for this account"));
     }
     let message_id = format!("<{mid}>");
-    incoming.session.examine(&folder)?;
-    if matching_copy(incoming, &message_id)? {
-        return archive.observed_sent_copy(id, &folder).map_err(Into::into);
+    let before = incoming.session.examine(&folder)?;
+    if find_copy(incoming, &message_id, &before, &Hint::default())? {
+        archive.observed_sent_copy(id, &folder)?;
+        return Ok(SentCopyCheck::Verified);
     }
     if !matches!(item.sent_copy_state.as_str(), "pending" | "verify") {
-        return Err(Error::Invalid(
-            "No matching Sent copy is currently visible. A previous filing attempt cannot be repeated automatically.",
-        ));
+        return Ok(SentCopyCheck::Absent);
     }
     let raw = blobs.get(&item.blob)?;
     if !archive.claim_sent_copy(id, &folder)? {
         return if archive.outbox_item(id)?.sent_copy_state == "verified" {
-            Ok(())
+            Ok(SentCopyCheck::Verified)
         } else {
             Err(Error::Invalid(
                 "Sent copy state changed during verification; check Outbox",
             ))
         };
     }
-    if let Err(error) = incoming.append_sent(&folder, &raw) {
-        archive.sent_copy_result(
-            id,
-            "unknown",
-            "IMAP filing outcome unknown; check Sent before any further action",
-        )?;
-        return Err(error);
-    }
+    let receipt = match incoming
+        .session
+        .append(&folder, &raw)
+        .flag(imap::types::Flag::Seen)
+        .finish()
+    {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            archive.sent_copy_result(
+                id,
+                "unknown",
+                "IMAP filing outcome unknown; check Sent before any further action",
+            )?;
+            return Err(error.into());
+        },
+    };
     archive.sent_copy_result(id, "confirm", "Filed on server; awaiting read-back")?;
-    incoming.session.examine(&folder)?;
-    if !matching_copy(incoming, &message_id)? {
-        return Err(Error::Invalid(
-            "Server acknowledged filing; the Sent copy is awaiting verification",
-        ));
+    let hint = Hint {
+        appended: match (receipt.uid_validity, receipt.uids.as_deref()) {
+            (Some(epoch), Some([imap_proto::UidSetMember::Uid(uid)])) if epoch > 0 && *uid > 0 => {
+                Some((epoch, *uid))
+            },
+            _ => None,
+        },
+        from_uid: before.uid_validity.zip(before.uid_next),
+    };
+    let after = incoming.session.examine(&folder)?;
+    if !find_copy(incoming, &message_id, &after, &hint)? {
+        return Ok(SentCopyCheck::Filed);
     }
-    Ok(archive.observed_sent_copy(id, &folder)?)
+    archive.observed_sent_copy(id, &folder)?;
+    Ok(SentCopyCheck::Verified)
 }
 
-fn matching_copy(incoming: &mut RustImap, message_id: &str) -> Result<bool> {
-    let uids = incoming
-        .session
-        .uid_search(format!("HEADER Message-ID \"{message_id}\""))?;
-    let mut matches = uids.into_iter();
-    let Some(uid) = matches.next() else {
-        return Ok(false);
+/// Look for exactly one message whose Message-ID header equals `message_id` in
+/// the examined folder. SEARCH is tried first; when it finds nothing, the copy
+/// we filed (APPENDUID), then a bounded set of the newest messages, is read.
+fn find_copy(
+    incoming: &mut RustImap,
+    message_id: &str,
+    mailbox: &imap::types::Mailbox,
+    hint: &Hint,
+) -> Result<bool> {
+    let session = &mut incoming.session;
+    let epoch = mailbox.uid_validity;
+    let searched = match session.uid_search(format!("HEADER Message-ID \"{message_id}\"")) {
+        Ok(uids) => uids,
+        // A server may refuse HEADER search; the scan below still applies.
+        Err(imap::Error::No(_) | imap::Error::Bad(_)) => Default::default(),
+        Err(error) => return Err(error.into()),
     };
-    if matches.next().is_some() {
+    if searched.len() > 16 {
         return Err(Error::Invalid(
             "Multiple copies match in Sent; inspect the folder",
         ));
     }
-    // HEADER search is substring-based. Read back the actual header from the
-    // matched UID in the same selected mailbox before recording verification.
-    let fetched = incoming
-        .session
-        .uid_fetch(uid.to_string(), "(UID RFC822.HEADER)")?;
-    let raw = fetched
-        .iter()
-        .find(|f| f.uid == Some(uid))
-        .and_then(|f| f.header())
-        .ok_or(Error::Invalid("Sent copy disappeared during verification"))?;
-    let (headers, _) = mailparse::parse_headers(raw)
-        .map_err(|_| Error::Invalid("Unreadable headers in Sent copy"))?;
-    if headers.get_all_values("Message-ID") != [message_id] {
-        return Err(Error::Invalid(
-            "The Sent search result had a different Message-ID",
-        ));
+    let mut found = BTreeSet::new();
+    if !searched.is_empty() {
+        let set = searched
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        exact(
+            &session.uid_fetch(set, HEADER_QUERY)?,
+            message_id,
+            0,
+            &mut found,
+        )?;
     }
-    Ok(true)
+    if found.is_empty()
+        && let Some((appended_epoch, uid)) = hint.appended
+        && epoch == Some(appended_epoch)
+    {
+        exact(
+            &session.uid_fetch(uid.to_string(), HEADER_QUERY)?,
+            message_id,
+            uid,
+            &mut found,
+        )?;
+    }
+    if found.is_empty() && mailbox.exists > 0 {
+        match hint.from_uid {
+            // Read only what arrived since our APPEND began, when that is few.
+            Some((from_epoch, from))
+                if epoch == Some(from_epoch)
+                    && mailbox
+                        .uid_next
+                        .is_some_and(|next| next.saturating_sub(from) <= RECENT_SCAN) =>
+            {
+                exact(
+                    &session.uid_fetch(format!("{from}:*"), HEADER_QUERY)?,
+                    message_id,
+                    from,
+                    &mut found,
+                )?;
+            },
+            _ => {
+                let first = mailbox.exists.saturating_sub(RECENT_SCAN - 1).max(1);
+                exact(
+                    &session.fetch(format!("{first}:*"), HEADER_QUERY)?,
+                    message_id,
+                    0,
+                    &mut found,
+                )?;
+            },
+        }
+    }
+    match found.len() {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Invalid(
+            "Multiple copies match in Sent; inspect the folder",
+        )),
+    }
+}
+
+/// Collect the UIDs (at or above `min_uid`) whose only Message-ID header equals
+/// `message_id` exactly. HEADER search is substring-based, so every candidate
+/// is read back before it counts.
+fn exact(
+    fetched: &imap::types::Fetches,
+    message_id: &str,
+    min_uid: u32,
+    found: &mut BTreeSet<u32>,
+) -> Result<()> {
+    for fetch in fetched.iter() {
+        let (Some(uid), Some(raw)) = (fetch.uid, fetch.header()) else {
+            continue;
+        };
+        if uid < min_uid {
+            continue;
+        }
+        let (headers, _) = mailparse::parse_headers(raw)
+            .map_err(|_| Error::Invalid("Unreadable headers in Sent copy"))?;
+        let values = headers.get_all_values("Message-ID");
+        if let [value] = values.as_slice()
+            && value.trim() == message_id
+        {
+            found.insert(uid);
+        }
+    }
+    Ok(())
 }

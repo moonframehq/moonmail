@@ -22,6 +22,9 @@ pub struct Config {
     pub bind: IpAddr,
     pub ports: [u16; 4],
     pub server_sent: bool,
+    /// Make `SEARCH HEADER` return no results, as Stalwart 0.15.5 does for
+    /// `HEADER Message-ID`, so clients must find messages another way.
+    pub header_search_misses: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -29,6 +32,7 @@ impl Default for Config {
             bind: Ipv4Addr::LOCALHOST.into(),
             ports: [0; 4],
             server_sent: false,
+            header_search_misses: false,
         }
     }
 }
@@ -97,7 +101,7 @@ impl Server {
             ca_der,
             ca_pem,
             shared: Arc::new(Shared {
-                store: Mutex::new(Store::new(config.server_sent)),
+                store: Mutex::new(Store::new(config.server_sent, config.header_search_misses)),
                 tls: Arc::new(tls),
                 stop: AtomicBool::new(false),
                 sockets: Mutex::new(BTreeMap::new()),
@@ -248,6 +252,34 @@ mod tests {
             time::Instant,
         },
     };
+
+    #[test]
+    fn id_and_malformed_commands_are_answered_without_dropping_the_session() -> Result {
+        use std::io::Write;
+        let server = Server::start(Config::default())?;
+        let mut socket = TcpStream::connect(("127.0.0.1", server.endpoints.imap_starttls))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = BufReader::new(socket.try_clone()?);
+        let mut read = |line: &mut String| -> Result<String> {
+            line.clear();
+            reader.read_line(line)?;
+            Ok(line.clone())
+        };
+        let mut line = String::new();
+        assert!(read(&mut line)?.starts_with("* OK"));
+        socket.write_all(b"a1 CAPABILITY\r\n")?;
+        assert!(read(&mut line)?.contains(" ID"));
+        assert!(read(&mut line)?.starts_with("a1 OK"));
+        // MailMate and Apple Mail identify themselves before logging in.
+        socket.write_all(b"a2 ID (\"name\" \"Desktop client\" \"version\" \"2.0\")\r\n")?;
+        assert!(read(&mut line)?.starts_with("* ID (\"name\" \"moonmail-test-maild\""));
+        assert!(read(&mut line)?.starts_with("a2 OK"));
+        socket.write_all(b"a3 XUNKNOWN 1 2\r\n")?;
+        assert!(read(&mut line)?.starts_with("a3 BAD"));
+        socket.write_all(b"a4 NOOP\r\n")?;
+        assert!(read(&mut line)?.starts_with("a4 OK"));
+        Ok(())
+    }
 
     #[test]
     fn shutdown_interrupts_idle_sessions_and_releases_all_listeners() -> Result {

@@ -441,8 +441,15 @@ interrupted/ambiguous attempt becomes **unknown**, and is never automatically
 resent. Check your server's Sent folder before composing a replacement. SMTP
 acceptance does not prove final delivery.
 
+Like MailMate's, the Outbox empties on success: once the Sent copy is verified
+(or Sync finds it in Sent), the message leaves the default Outbox view and the
+sidebar count. **Show sent history** in the list footer shows every entry,
+including verified, cancelled and older untracked ones; **Hide sent history**
+returns to the messages that still need attention. The list updates as the
+Send worker and Sync record each step.
+
 **Queue only** freezes a message without starting a network operation. Outbox
-pages all records and lets you send queued messages, cancel queued/failed entries,
+history pages all records and lets you send queued messages, cancel queued/failed entries,
 or **Return to drafts**. Returning creates an independent draft with the original
 To/Cc/Bcc, body, reply ancestry, account, and attachment references, and atomically
 cancels the original. Older outbox entries without a compose snapshot cannot be
@@ -914,9 +921,21 @@ live views; original bytes remain in the archive.
   8 MiB combined PNG output, 4096×4096 dimensions, 32 MiB decoder allocation.
   Plain text remains selectable in the same stable webview.
 - No automatic SMTP retries. **Server settings → Sent messages** chooses provider-managed
-  copies (the Gmail default) or IMAP APPEND (other presets). For Fastmail SMTP, Moonmail verifies and files missing copies. After SMTP acceptance, Moonmail searches the
-  live Sent folder by Message-ID, files the frozen message if absent, and checks
-  the server again. This also runs when background Sync is paused.
+  copies (the Gmail default) or IMAP APPEND (other presets). For Fastmail SMTP, and
+  for IMAP APPEND accounts whose message has a tracked Message-ID, Moonmail verifies
+  and files missing copies. After SMTP acceptance, Moonmail looks for the
+  Message-ID in the live Sent folder, files the frozen message if absent, and
+  checks the server again. This also runs when background Sync is paused.
+  The lookup tries `SEARCH HEADER Message-ID` first. Some servers, including
+  Stalwart 0.15.5, return nothing for that search although the header is there,
+  so Moonmail then reads the copy at the UIDPLUS APPENDUID it just received, or
+  the Message-ID headers of the newest 500 Sent messages, and compares them
+  exactly. A copy older than those 500 on such a server is not found; an earlier
+  filing attempt is still never repeated, so this can only leave an entry
+  unverified, not file a duplicate. Before a first filing, a missed older
+  provider copy could lead to a second copy in Sent.
+  Sync checks pending and filed copies once per run and reports a copy that is not
+  visible yet in Outbox, not as a Sync failure.
   Outbox shows **Submitted** until a Sent copy is verified. For an older accepted
   message use **Check and file Sent copy**, or `moonmail verify-sent OUTBOX_ID`.
   Both operate only on the sender’s IMAP mailbox. Recipient delivery is separate. APPEND uses the

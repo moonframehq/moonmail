@@ -27,9 +27,10 @@ fn run() -> Result {
             },
             "--ephemeral-ports" => config.ports = [0; 4],
             "--server-sent" => config.server_sent = true,
+            "--no-header-search" => config.header_search_misses = true,
             "--help" => {
                 println!(
-                    "moonmail-test-maild [--bind IP] [--state DIR] [--ephemeral-ports] [--server-sent]\nEphemeral fixture accounts: alice@moonmail.test / bob@moonmail.test\nPassword: moonmail-test-only\nDefault ports: IMAPS 1993, SMTPS 1465, IMAP STARTTLS 1143, SMTP STARTTLS 1587\nWrites ca.der, ca.pem and ready.json; mail and TLS keys remain in memory."
+                    "moonmail-test-maild [--bind IP] [--state DIR] [--ephemeral-ports] [--server-sent] [--no-header-search]\nEphemeral fixture accounts: alice@moonmail.test / bob@moonmail.test\nPassword: moonmail-test-only\nDefault ports: IMAPS 1993, SMTPS 1465, IMAP STARTTLS 1143, SMTP STARTTLS 1587\n--no-header-search makes SEARCH HEADER match nothing, like Stalwart 0.15.5.\nWrites ca.der, ca.pem and ready.json; mail and TLS keys remain in memory."
                 );
                 return Ok(());
             },

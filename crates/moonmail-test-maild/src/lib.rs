@@ -1,5 +1,8 @@
 //! Ephemeral IMAP/SMTP fixture daemon. No DNS delivery or external services.
+mod fetch;
 mod imap;
+mod mime;
+mod search;
 mod server;
 mod smtp;
 mod store;

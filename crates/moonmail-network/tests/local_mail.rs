@@ -47,6 +47,18 @@ impl Fixture {
         Self::trusted(server, endpoints, ca, None)
     }
 
+    /// A local daemon whose `SEARCH HEADER` finds nothing, like Stalwart 0.15.5.
+    fn header_search_misses(server_sent: bool) -> Result<Self> {
+        let server = Server::start(Config {
+            server_sent,
+            header_search_misses: true,
+            ..Default::default()
+        })?;
+        let endpoints = server.endpoints.clone();
+        let ca = server.ca_der.clone();
+        Self::trusted(Some(server), endpoints, ca, None)
+    }
+
     fn stalwart(bearer: bool) -> Result<Self> {
         let path = PathBuf::from(
             std::env::var_os("MOONMAIL_STALWART_STATE")
@@ -377,7 +389,7 @@ fn round_trip(fixture: &Fixture, mode: TlsMode, server_sent: bool) -> Result {
         assert_eq!(item.sent_status, "visible");
         assert_eq!(
             item.sent_copy_state,
-            if server_sent { "server" } else { "saved" }
+            if server_sent { "server" } else { "verified" }
         );
     }
     if fixture.stalwart_credentials.is_some() {
@@ -452,6 +464,170 @@ fn fastmail_verifies_sent_with_and_without_server_filing() -> Result {
         sender.observe(&raw, MailboxRole::Sent)?;
         assert_eq!(archive.outbox_item(id)?.sent_status, "visible");
     }
+    Ok(())
+}
+
+#[test]
+fn sent_copy_is_verified_when_header_search_finds_nothing() -> Result {
+    // (provider, the server files its own copy)
+    for (provider, server_files) in [
+        (Provider::Other, false),
+        (Provider::Fastmail, false),
+        (Provider::Fastmail, true),
+    ] {
+        let fixture = Fixture::header_search_misses(server_files)?;
+        let mut sender = fixture.peer(0, TlsMode::Implicit)?;
+        sender.account.provider = provider;
+        let recipient = fixture.peer(1, TlsMode::Implicit)?;
+        let draft = Draft {
+            id: format!("search-{provider:?}-{server_files}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Header search misses".into(),
+            body: "Found without SEARCH".into(),
+            ..Default::default()
+        };
+        let mut session = fixture.session(&sender)?;
+        session.select("Sent")?;
+        // The daemon really hides the header from SEARCH.
+        let (id, raw) = sender.send(&fixture, &draft, false)?;
+        let mid = StalwartParser::default()
+            .parse(&raw)?
+            .message_id
+            .ok_or("missing Message-ID")?;
+        session.select("Sent")?;
+        assert!(
+            session
+                .uid_search(format!("HEADER Message-ID \"<{mid}>\""))?
+                .is_empty()
+        );
+        let archive = Archive::open(sender.root.path())?;
+        let item = archive.outbox_item(id)?;
+        assert_eq!(item.sent_copy_state, "verified");
+        assert_eq!(
+            item.sent_copy_detail,
+            if server_files {
+                "Existing copy verified in IMAP Sent"
+            } else {
+                "Filed and verified in IMAP Sent"
+            }
+        );
+        // A copy filed by the server is found, never appended a second time.
+        assert_eq!(session.examine("Sent")?.exists, 1);
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn check_sent_copy_finds_an_earlier_filing_without_header_search() -> Result {
+    let fixture = Fixture::header_search_misses(false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    for state in ["saved", "confirm", "unknown"] {
+        let draft = Draft {
+            id: format!("earlier-{state}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Filed earlier".into(),
+            body: "Already in Sent".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        // Reproduce an earlier filing whose read-back never happened: the
+        // APPENDUID is gone after a restart, so only the header scan remains.
+        archive.request_sent_verification(id)?;
+        assert!(archive.claim_sent_copy(id, "Sent")?);
+        fixture.incoming(&sender)?.append_sent("Sent", &raw)?;
+        archive.sent_copy_result(id, state, "Filed by an earlier version")?;
+        let before = fixture.session(&sender)?.examine("Sent")?.exists;
+        assert_eq!(archive.outbox_pending_count()?, 1);
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        let item = archive.outbox_item(id)?;
+        assert_eq!(item.sent_copy_state, "verified");
+        assert_eq!(item.sent_copy_detail, "Filed and verified in IMAP Sent");
+        assert_eq!(fixture.session(&sender)?.examine("Sent")?.exists, before);
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_client_commands_are_answered() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let mut session = fixture.session(&sender)?;
+    let raw = b"From: \"Alice A\" <alice@moonmail.test>\r\nTo: bob@moonmail.test\r\nSubject: Desktop\r\nMessage-ID: <desktop@moonmail.test>\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nPlain\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Rich</p>\r\n--b--\r\n";
+    session.append("INBOX", raw).finish()?;
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let id = text(session.run_command_and_read_response("ID (\"name\" \"client\")")?);
+    assert!(
+        id.contains("* ID (\"name\" \"moonmail-test-maild\""),
+        "{id}"
+    );
+    let lsub = text(session.run_command_and_read_response("LSUB \"\" \"*\"")?);
+    assert!(lsub.contains("* LSUB (\\Sent) \"/\" \"Sent\""), "{lsub}");
+    let delimiter = text(session.run_command_and_read_response("LIST \"\" \"\"")?);
+    assert!(
+        delimiter.contains("* LIST (\\Noselect) \"/\" \"\""),
+        "{delimiter}"
+    );
+    let status = text(
+        session
+            .run_command_and_read_response("STATUS INBOX (MESSAGES UIDNEXT UNSEEN UIDVALIDITY)")?,
+    );
+    assert!(
+        status.contains("MESSAGES 1 UIDNEXT 2 UNSEEN 1 UIDVALIDITY "),
+        "{status}"
+    );
+    session.examine("INBOX")?;
+    // Sequence-number FETCH with ENVELOPE, BODYSTRUCTURE and part sections.
+    let fetched = session.fetch(
+        "1",
+        "(ENVELOPE BODYSTRUCTURE BODY.PEEK[2] BODY.PEEK[HEADER.FIELDS (SUBJECT)])",
+    )?;
+    let message = fetched.iter().next().ok_or("missing message")?;
+    let envelope = message.envelope().ok_or("missing ENVELOPE")?;
+    assert_eq!(envelope.subject.as_deref(), Some(b"Desktop".as_slice()));
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(b"<desktop@moonmail.test>".as_slice())
+    );
+    let from = envelope
+        .from
+        .as_deref()
+        .and_then(<[_]>::first)
+        .ok_or("missing From")?;
+    assert_eq!(from.name.as_deref(), Some(b"Alice A".as_slice()));
+    assert_eq!(from.host.as_deref(), Some(b"moonmail.test".as_slice()));
+    assert!(matches!(
+        message.bodystructure(),
+        Some(imap_proto::BodyStructure::Multipart { .. })
+    ));
+    assert_eq!(
+        message.header(),
+        Some(b"Subject: Desktop\r\n\r\n".as_slice())
+    );
+    let part = imap_proto::SectionPath::Part(vec![2], None);
+    assert_eq!(message.section(&part), Some(b"<p>Rich</p>".as_slice()));
+    assert_eq!(
+        session.search("UNSEEN")?.into_iter().collect::<Vec<_>>(),
+        [1]
+    );
+    // EXAMINE is read-only: a non-PEEK fetch does not set \Seen.
+    session.fetch("1", "BODY[TEXT]")?;
+    assert_eq!(session.search("UNSEEN")?.len(), 1);
+    session.select("INBOX")?;
+    session.store("1", "+FLAGS (\\Flagged)")?;
+    assert_eq!(session.search("FLAGGED")?.len(), 1);
+    session.run_command_and_read_response("UNSELECT")?;
     Ok(())
 }
 
@@ -683,7 +859,8 @@ fn plaintext_auth_is_rejected_and_examine_cannot_mutate_flags() -> Result {
     session.examine("INBOX")?;
     assert!(session.uid_store("1", "+FLAGS (\\Seen)").is_err());
     session.select("INBOX")?;
-    assert!(session.uid_fetch("1", "(BODY[] ENVELOPE)").is_err());
+    // An unsupported item refuses the whole FETCH before BODY[] sets \Seen.
+    assert!(session.uid_fetch("1", "(BODY[] BINARY[1])").is_err());
     let messages = session.uid_fetch("1", "(UID FLAGS)")?;
     assert_eq!(messages.len(), 1);
     assert!(
@@ -695,7 +872,7 @@ fn plaintext_auth_is_rejected_and_examine_cannot_mutate_flags() -> Result {
             .contains(&imap::types::Flag::Seen)
     );
     assert!(
-        session.uid_fetch("999", "ENVELOPE").is_err(),
+        session.uid_fetch("999", "BINARY[1]").is_err(),
         "unsupported FETCH must not silently pass on empty results"
     );
     session.logout()?;

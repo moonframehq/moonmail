@@ -447,11 +447,17 @@ pub(crate) fn sync_session(
         &cancelled,
         writes_waiting,
     )?;
+    // A copy awaiting read-back stays pending; check each entry once per Sync.
+    let mut checked = std::collections::BTreeSet::new();
     loop {
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        let pending = archive.pending_sent_copies(&account.email)?;
+        let pending: Vec<_> = archive
+            .pending_sent_copies(&account.email)?
+            .into_iter()
+            .filter(|id| checked.insert(*id))
+            .collect();
         if pending.is_empty() {
             break;
         }

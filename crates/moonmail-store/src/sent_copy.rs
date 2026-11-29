@@ -29,7 +29,7 @@ impl Archive {
     }
 
     pub fn pending_sent_copies(&self, account: &str) -> Result<Vec<i64>> {
-        let mut query = self.connection.prepare("SELECT id FROM outbox WHERE account=?1 AND state='sent' AND sent_copy_state IN ('pending','verify','confirm') ORDER BY id LIMIT 50")?;
+        let mut query = self.connection.prepare("SELECT id FROM outbox WHERE account=?1 AND state='sent' AND sent_copy_state IN ('pending','verify','confirm') ORDER BY sent_copy_state='confirm',id LIMIT 50")?;
         Ok(query
             .query_map([account], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)

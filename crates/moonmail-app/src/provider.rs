@@ -110,6 +110,7 @@ pub struct Mail {
     draft_before: Option<DraftCursor>,
     outbox_before: Option<i64>,
     outbox_history: Vec<Option<i64>>,
+    outbox_show_history: bool,
     outbox_reader: outbox::OutboxReader,
     keyword_account: Option<String>,
     keyword_after: i64,
@@ -181,6 +182,7 @@ impl Mail {
             draft_before: None,
             outbox_before: None,
             outbox_history: Vec::new(),
+            outbox_show_history: false,
             outbox_reader: Default::default(),
             keyword_account: None,
             keyword_after: 0,
@@ -332,7 +334,7 @@ impl Mail {
 
     fn snapshot(&self) -> Result<serde_json::Value> {
         let archive = self.archive()?;
-        let outbox = archive.outbox_page(self.outbox_before, 50)?;
+        let outbox = archive.outbox_view(self.outbox_before, 50, self.outbox_show_history)?;
         let related = self.related_page()?;
         let mailboxes = archive.mailboxes()?;
         use std::hash::{Hash, Hasher};
@@ -383,6 +385,7 @@ impl Mail {
             .collect::<Vec<_>>());
         snapshot["outbox_reader"] = json!(self.outbox_reader);
         snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
+        snapshot["outbox_show_history"] = json!(self.outbox_show_history);
         if let Some(rows) = snapshot["outbox"].as_array_mut() {
             let accounts = Account::load_all(&self.root)?;
             for row in rows {
@@ -1184,7 +1187,7 @@ impl Mail {
             },
             "outbox_open" | "outbox_select" | "outbox_move" | "outbox_first"
             | "outbox_previous" | "outbox_next" | "outbox_cancel" | "outbox_edit"
-            | "outbox_retry" | "outbox_verify" | "outbox_sent" => {
+            | "outbox_retry" | "outbox_verify" | "outbox_sent" | "outbox_history" => {
                 self.handle_outbox(&action, &message)?
             },
             "queue" | "queue_only" => {

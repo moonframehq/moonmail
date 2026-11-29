@@ -127,7 +127,7 @@ fn lost_append_and_restart_require_observation_never_smtp_or_append_retry() -> R
         },
     )?;
     archive.reconcile_sent(&account.email)?;
-    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "saved");
+    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
     assert_eq!(archive.outbox_item(id)?.state, "sent");
     Ok(())
 }

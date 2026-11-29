@@ -76,8 +76,14 @@ impl Mail {
         Ok(())
     }
 
+    fn outbox_rows(&self) -> Result<moonmail_store::OutboxPage> {
+        Ok(self
+            .archive()?
+            .outbox_view(self.outbox_before, 50, self.outbox_show_history)?)
+    }
+
     fn navigate_outbox(&mut self, action: &str, message: &Data) -> Result<()> {
-        let page = self.archive()?.outbox_page(self.outbox_before, 50)?;
+        let page = self.outbox_rows()?;
         let mut last = false;
         let action = if action == "outbox_move" {
             let down = match message.get("value").and_then(Data::as_str) {
@@ -148,7 +154,7 @@ impl Mail {
             },
             _ => bail!("Unknown Outbox navigation action"),
         }
-        let rows = self.archive()?.outbox_page(self.outbox_before, 50)?.rows;
+        let rows = self.outbox_rows()?.rows;
         if let Some(row) = if last { rows.last() } else { rows.first() } {
             self.select_outbox(row.id)?;
         } else {
@@ -163,6 +169,13 @@ impl Mail {
             "outbox_open" | "outbox_move" | "outbox_first" | "outbox_previous" | "outbox_next"
         ) {
             return self.navigate_outbox(action, message);
+        }
+        if action == "outbox_history" {
+            // Verified messages leave the Outbox; history shows every entry.
+            self.outbox_show_history = !self.outbox_show_history;
+            self.outbox_before = None;
+            self.outbox_history.clear();
+            return self.navigate_outbox("outbox_open", message);
         }
         let id = message
             .get("id")

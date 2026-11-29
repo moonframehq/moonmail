@@ -34,11 +34,13 @@ pub(crate) struct Store {
     pub epoch: u32,
     pub accounts: BTreeMap<String, BTreeMap<String, Folder>>,
     pub server_sent: bool,
+    /// Imitate Stalwart 0.15.5: `SEARCH HEADER` matches nothing.
+    pub header_search_misses: bool,
     bytes: usize,
 }
 
 impl Store {
-    pub fn new(server_sent: bool) -> Self {
+    pub fn new(server_sent: bool, header_search_misses: bool) -> Self {
         let mut accounts = BTreeMap::new();
         for account in ACCOUNTS {
             accounts.insert(
@@ -63,6 +65,7 @@ impl Store {
             epoch: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1),
             accounts,
             server_sent,
+            header_search_misses,
             bytes: 0,
         }
     }
@@ -167,7 +170,7 @@ mod tests {
 
     #[test]
     fn delivery_preflights_all_targets_and_sent_before_publishing() -> Result {
-        let mut store = Store::new(true);
+        let mut store = Store::new(true, false);
         store.folder_mut(ACCOUNTS[1], "INBOX")?.next = u32::MAX;
         assert!(
             store
@@ -190,7 +193,7 @@ mod tests {
 
     #[test]
     fn quota_failure_is_atomic_and_expunge_reclaims_bytes_without_reusing_uids() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         let raw = vec![b'x'; MAX_MESSAGE];
         for _ in 0..32 {
             store.append(ACCOUNTS[0], "INBOX", &raw, BTreeSet::new())?;
@@ -213,7 +216,7 @@ mod tests {
 
     #[test]
     fn empty_messages_are_bounded_and_duplicate_recipients_deliver_once() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         store.deliver(
             ACCOUNTS[0],
             &[ACCOUNTS[1].into(), ACCOUNTS[1].into()],
@@ -238,7 +241,7 @@ mod modseq_tests {
 
     #[test]
     fn expunging_the_newest_message_advances_the_mailbox_clock() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         store.append(ACCOUNTS[0], "INBOX", b"one", BTreeSet::new())?;
         store.append(ACCOUNTS[0], "INBOX", b"two", BTreeSet::new())?;
         let before = store.folder(ACCOUNTS[0], "INBOX")?.highest_modseq;

@@ -30,6 +30,10 @@ pub struct OutboxPage {
 
 const SELECT: &str = "SELECT id,account,blob,sender,recipients,subject,state,detail,draft_json IS NOT NULL,sent_status,sent_message,sent_copy_state,sent_copy_detail,created,rfc_id FROM outbox";
 
+/// Entries the Outbox shows by default and counts in its badge.
+const PENDING: &str = "state IN ('queued','sending','failed','unknown')
+    OR (state='sent' AND rfc_id IS NOT NULL AND sent_copy_state!='verified' AND sent_status!='visible')";
+
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(OutboxItem, String)> {
     Ok((
         OutboxItem {
@@ -124,10 +128,23 @@ impl Archive {
 
     /// Metadata only; the recovery snapshot is read solely when editing.
     pub fn outbox_page(&self, before: Option<i64>, limit: usize) -> Result<OutboxPage> {
+        self.outbox_view(before, limit, true)
+    }
+
+    /// Without `history`, only entries that still need submission, Sent
+    /// verification or review, like a mail client's Outbox that empties on
+    /// success. Verified, cancelled and untracked entries remain in history.
+    pub fn outbox_view(
+        &self,
+        before: Option<i64>,
+        limit: usize,
+        history: bool,
+    ) -> Result<OutboxPage> {
         let limit = limit.clamp(1, 100);
-        let mut statement = self
-            .connection
-            .prepare(&format!("{SELECT} WHERE id < ?1 ORDER BY id DESC LIMIT ?2"))?;
+        let filter = if history { "1" } else { PENDING };
+        let mut statement = self.connection.prepare(&format!(
+            "{SELECT} WHERE id < ?1 AND ({filter}) ORDER BY id DESC LIMIT ?2"
+        ))?;
         let mut rows = statement
             .query_map(params![before.unwrap_or(i64::MAX), (limit + 1) as i64], row)?
             .map(|row| decode(row?))
@@ -154,9 +171,9 @@ impl Archive {
     /// Verified submissions remain available in the Outbox history.
     pub fn outbox_pending_count(&self) -> Result<u64> {
         Ok(self.connection.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE state IN ('queued','sending','failed','unknown')
-             OR (state='sent' AND rfc_id IS NOT NULL AND sent_copy_state!='verified' AND sent_status!='visible')",
-            [], |row| row.get::<_, i64>(0),
+            &format!("SELECT COUNT(*) FROM outbox WHERE {PENDING}"),
+            [],
+            |row| row.get::<_, i64>(0),
         )? as u64)
     }
 

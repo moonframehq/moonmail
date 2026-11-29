@@ -15,6 +15,7 @@ use {
             flag::{StoreResponse, StoreType},
             mailbox::Mailbox,
             sequence::{SeqOrUid, Sequence, SequenceSet},
+            status::StatusDataItemName,
         },
     },
     std::{
@@ -35,18 +36,36 @@ struct Session {
 pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
     wire.send("* OK Moonmail ephemeral test IMAP\r\n")?;
     let mut session = Session::default();
+    let mut malformed = 0;
     loop {
-        let command = command(wire)?;
+        let command = match command(wire)? {
+            Ok(command) => command,
+            // A syntax error is answered, not fatal (RFC 3501 7.1.5). Bound how
+            // many a single session may send.
+            Err(tag) => {
+                malformed += 1;
+                if malformed > 32 {
+                    wire.send("* BYE too many malformed commands\r\n")?;
+                    return Err(Error::Invalid("Too many malformed commands"));
+                }
+                wire.send(format!("{tag} BAD unsupported or malformed command\r\n"))?;
+                continue;
+            },
+        };
         let tag = command.tag.as_ref();
         match &command.body {
             CommandBody::Capability => {
                 wire.send(if wire.encrypted {
-                    "* CAPABILITY IMAP4rev1 UIDPLUS MOVE CONDSTORE IDLE\r\n"
+                    "* CAPABILITY IMAP4rev1 UIDPLUS MOVE CONDSTORE IDLE ID NAMESPACE UNSELECT\r\n"
                 } else {
-                    "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\n"
+                    "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED ID\r\n"
                 })?;
                 wire.send(format!("{tag} OK capabilities\r\n"))?;
             },
+            // RFC 2971: valid in any state. Client parameters are ignored.
+            CommandBody::Id { .. } => wire.send(format!(
+                "* ID (\"name\" \"moonmail-test-maild\" \"vendor\" \"Moonmail\")\r\n{tag} OK ID completed\r\n"
+            ))?,
             CommandBody::Logout => {
                 wire.send(format!("* BYE closing\r\n{tag} OK logout\r\n"))?;
                 return Ok(());
@@ -140,11 +159,14 @@ fn folder_state(folder: &crate::store::Folder) -> BTreeMap<u32, BTreeSet<String>
         .collect()
 }
 
-fn command(wire: &mut Wire) -> Result<Command<'static>> {
+/// The next command, or the tag of a complete but unparsable one (`*` when
+/// no tag is readable). Framing errors that prevent resynchronizing still end
+/// the session.
+fn command(wire: &mut Wire) -> Result<std::result::Result<Command<'static>, String>> {
     let mut data = wire.line(8192)?;
     for _ in 0..16 {
         match CommandCodec::default().decode_static(&data) {
-            Ok(([], command)) => return Ok(command),
+            Ok(([], command)) => return Ok(Ok(command)),
             Err(CommandDecodeError::LiteralFound { length, mode, .. }) => {
                 if data.len() + length as usize > crate::store::MAX_MESSAGE + 8192 {
                     return Err(Error::Invalid("Command too large"));
@@ -158,10 +180,27 @@ fn command(wire: &mut Wire) -> Result<Command<'static>> {
                 data.extend(wire.literal(length as usize)?);
                 data.extend(wire.line(8192)?);
             },
-            _ => return Err(Error::Invalid("Malformed or unsupported IMAP command")),
+            _ => return Ok(Err(tag_of(&data))),
         }
     }
     Err(Error::Invalid("Too many command literals"))
+}
+
+fn tag_of(line: &[u8]) -> String {
+    let tag = line
+        .split(|b| b.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag.iter().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b'+')
+        })
+    {
+        return "*".into();
+    }
+    String::from_utf8_lossy(tag).into_owned()
 }
 
 fn name(mailbox: &Mailbox<'_>) -> Result<String> {
@@ -173,7 +212,36 @@ fn name(mailbox: &Mailbox<'_>) -> Result<String> {
     }
 }
 
-fn matches(set: &SequenceSet, value: u32, largest: u32) -> bool {
+const FOLDERS: [(&str, &str); 6] = [
+    ("INBOX", ""),
+    ("Sent", "\\Sent"),
+    ("Archive", "\\Archive"),
+    ("Trash", "\\Trash"),
+    ("Junk", "\\Junk"),
+    ("Drafts", "\\Drafts"),
+];
+
+/// Indexes of the messages a UID or sequence-number set names.
+fn selection(folder: &crate::store::Folder, set: &SequenceSet, uid: bool) -> Vec<usize> {
+    let largest = if uid {
+        folder.messages.last().map_or(0, |m| m.uid)
+    } else {
+        u32::try_from(folder.messages.len()).unwrap_or(u32::MAX)
+    };
+    (0..folder.messages.len())
+        .filter(|&index| {
+            let value = if uid {
+                folder.messages[index].uid
+            } else {
+                u32::try_from(index + 1).unwrap_or(u32::MAX)
+            };
+            contains(set, value, largest)
+        })
+        .collect()
+}
+
+/// Whether `value` is in `set`, with `*` standing for `largest`.
+pub(crate) fn contains(set: &SequenceSet, value: u32, largest: u32) -> bool {
     let number = |n: &SeqOrUid| match n {
         SeqOrUid::Value(n) => n.get(),
         SeqOrUid::Asterisk => largest,
@@ -200,26 +268,100 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
         CommandBody::List {
             reference,
             mailbox_wildcard,
+        }
+        | CommandBody::Lsub {
+            reference,
+            mailbox_wildcard,
         } => {
             use imap_codec::imap_types::mailbox::ListMailbox;
             let pattern = match mailbox_wildcard {
                 ListMailbox::Token(t) => t.as_ref(),
                 ListMailbox::String(s) => s.as_ref(),
             };
-            if !name(reference)?.is_empty() || !matches!(pattern, b"*" | b"%") {
+            let kind = if matches!(command.body, CommandBody::Lsub { .. }) {
+                "LSUB"
+            } else {
+                "LIST"
+            };
+            if !name(reference)?.is_empty() {
                 return Err(Error::Invalid(
-                    "Fixture LIST supports only an empty reference and * or %",
+                    "Fixture LIST supports only an empty reference",
                 ));
             }
-            for (folder, role) in [
-                ("INBOX", ""),
-                ("Sent", "\\Sent"),
-                ("Archive", "\\Archive"),
-                ("Trash", "\\Trash"),
-                ("Junk", "\\Junk"),
-                ("Drafts", "\\Drafts"),
-            ] {
-                write!(out, "* LIST ({role}) \"/\" \"{folder}\"\r\n")?;
+            if pattern.is_empty() {
+                // RFC 3501: an empty pattern returns the hierarchy delimiter.
+                write!(out, "* {kind} (\\Noselect) \"/\" \"\"\r\n")?;
+            } else {
+                let all = matches!(pattern, b"*" | b"%");
+                let mut listed = false;
+                for (folder, role) in FOLDERS {
+                    if all || pattern.eq_ignore_ascii_case(folder.as_bytes()) {
+                        write!(out, "* {kind} ({role}) \"/\" \"{folder}\"\r\n")?;
+                        listed = true;
+                    }
+                }
+                if !all && !listed && pattern.iter().any(|b| matches!(b, b'*' | b'%')) {
+                    return Err(Error::Invalid(
+                        "Fixture LIST supports *, % or an exact folder name",
+                    ));
+                }
+            }
+        },
+        CommandBody::Namespace => out.extend_from_slice(b"* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n"),
+        // Every fixture folder is subscribed and cannot be unsubscribed.
+        CommandBody::Subscribe { mailbox } | CommandBody::Unsubscribe { mailbox } => {
+            store.folder(account, &name(mailbox)?)?;
+        },
+        CommandBody::Status {
+            mailbox,
+            item_names,
+        } => {
+            let folder_name = name(mailbox)?;
+            let folder = store.folder(account, &folder_name)?;
+            let mut values = Vec::new();
+            for item in item_names.as_ref() {
+                let count = |flag: &str| {
+                    folder
+                        .messages
+                        .iter()
+                        .filter(|m| m.flags.contains(flag))
+                        .count()
+                };
+                values.push(match item {
+                    StatusDataItemName::Messages => format!("MESSAGES {}", folder.messages.len()),
+                    StatusDataItemName::Recent => "RECENT 0".into(),
+                    StatusDataItemName::UidNext => format!("UIDNEXT {}", folder.next),
+                    StatusDataItemName::UidValidity => format!("UIDVALIDITY {}", store.epoch),
+                    StatusDataItemName::Unseen => {
+                        format!("UNSEEN {}", folder.messages.len() - count("\\Seen"))
+                    },
+                    StatusDataItemName::Deleted => format!("DELETED {}", count("\\Deleted")),
+                    StatusDataItemName::HighestModSeq => {
+                        format!("HIGHESTMODSEQ {}", folder.highest_modseq)
+                    },
+                    _ => return Err(Error::Invalid("Unsupported STATUS item")),
+                });
+            }
+            out.extend_from_slice(b"* STATUS ");
+            crate::mime::nstring(&mut out, Some(&folder_name));
+            write!(out, " ({})\r\n", values.join(" "))?;
+        },
+        CommandBody::Unselect if session.selected.is_some() => {
+            session.selected = None;
+        },
+        CommandBody::Close if session.selected.is_some() => {
+            // CLOSE silently removes \Deleted messages from a writable folder.
+            if let Some(folder) = session.selected.take()
+                && !session.readonly
+            {
+                let messages = &store.folder(account, &folder)?.messages;
+                let deleted: Vec<_> = (0..messages.len())
+                    .rev()
+                    .filter(|&i| messages[i].flags.contains("\\Deleted"))
+                    .collect();
+                for index in deleted {
+                    store.remove(account, &folder, index)?;
+                }
             }
         },
         CommandBody::Select { mailbox, .. } | CommandBody::Examine { mailbox, .. } => {
@@ -268,12 +410,7 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             )?;
             code = format!("[APPENDUID {} {uid}] ", store.epoch);
         },
-        CommandBody::Search {
-            criteria,
-            uid: true,
-            ..
-        } => {
-            use imap_codec::imap_types::search::SearchKey;
+        CommandBody::Search { criteria, uid, .. } => {
             let folder = store.folder(
                 account,
                 session
@@ -281,32 +418,19 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     .as_deref()
                     .ok_or(Error::Invalid("Select a mailbox"))?,
             )?;
-            let message_id = match criteria.as_ref() {
-                [SearchKey::All] => None,
-                [SearchKey::Header(name, value)]
-                    if name.as_ref().eq_ignore_ascii_case(b"Message-ID") =>
-                {
-                    Some(value.as_ref())
-                },
-                _ => return Err(Error::Invalid("Unsupported SEARCH criteria")),
-            };
+            let key = imap_codec::imap_types::search::SearchKey::And(criteria.clone());
+            let count = u32::try_from(folder.messages.len()).unwrap_or(u32::MAX);
+            let largest_uid = folder.messages.last().map_or(0, |m| m.uid);
             out.extend_from_slice(b"* SEARCH");
-            for message in &folder.messages {
-                let matches = message_id.is_none_or(|id| {
-                    message
-                        .raw
-                        .split(|&byte| byte == b'\n')
-                        .map(<[u8]>::trim_ascii_end)
-                        .take_while(|line| !line.is_empty())
-                        .any(|line| {
-                            line.split_at_checked(11).is_some_and(|(field, value)| {
-                                field.eq_ignore_ascii_case(b"Message-ID:")
-                                    && value.trim_ascii().eq_ignore_ascii_case(id)
-                            })
-                        })
-                });
-                if matches {
-                    write!(out, " {}", message.uid)?;
+            for (index, message) in folder.messages.iter().enumerate() {
+                let seq = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                let at = crate::search::Position {
+                    seq,
+                    count,
+                    largest_uid,
+                };
+                if crate::search::matches(&key, message, &at, store.header_search_misses)? {
+                    write!(out, " {}", if *uid { message.uid } else { seq })?;
                 }
             }
             out.extend_from_slice(b"\r\n");
@@ -314,39 +438,22 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
         CommandBody::Fetch {
             sequence_set,
             modifiers,
-            macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
-            uid: true,
-            ..
+            macro_or_item_names,
+            uid,
         } => {
             let since = match modifiers.as_slice() {
                 [] => None,
                 [FetchModifier::ChangedSince(value)] => Some(value.get()),
                 _ => return Err(Error::Invalid("Unsupported FETCH modifiers")),
             };
-            if items.len() > 16
-                || items
-                    .iter()
-                    .filter(|item| matches!(item, MessageDataItemName::BodyExt { .. }))
-                    .count()
-                    > 1
-                || items.iter().any(|item| {
-                    !matches!(
-                        item,
-                        MessageDataItemName::Uid
-                            | MessageDataItemName::Flags
-                            | MessageDataItemName::Rfc822Header
-                            | MessageDataItemName::Rfc822Size
-                            | MessageDataItemName::InternalDate
-                            | MessageDataItemName::BodyExt {
-                                section: None,
-                                partial: None,
-                                ..
-                            }
-                    )
-                })
-            {
+            let items: Vec<MessageDataItemName<'_>> = match macro_or_item_names {
+                MacroOrMessageDataItemNames::Macro(names) => names.expand(),
+                MacroOrMessageDataItemNames::MessageDataItemNames(items) => items.clone(),
+            };
+            if items.len() > 16 || !items.iter().all(crate::fetch::supported) {
                 return Err(Error::Invalid("Unsupported FETCH item"));
             }
+            let seen = !session.readonly && items.iter().any(crate::fetch::marks_seen);
             let folder = store.folder_mut(
                 account,
                 session
@@ -354,58 +461,32 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     .as_deref()
                     .ok_or(Error::Invalid("Select a mailbox"))?,
             )?;
-            let largest = folder.messages.last().map_or(0, |m| m.uid);
-            for (index, message) in folder
-                .messages
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, m)| matches(sequence_set, m.uid, largest))
-            {
+            let indexes = selection(folder, sequence_set, *uid);
+            // Render into a scratch buffer first: an unsupported section
+            // returns NO before any state changes or partial output.
+            let mut rendered = Vec::new();
+            for &index in &indexes {
+                let message = &folder.messages[index];
                 if since.is_some_and(|m| message.modseq <= m) {
                     continue;
+                }
+                let mut line = Vec::new();
+                for item in &items {
+                    crate::fetch::item(&mut line, message, item)?;
+                }
+                rendered.push((index, line));
+            }
+            for (index, line) in rendered {
+                let message = &mut folder.messages[index];
+                if seen && message.flags.insert("\\Seen".into()) {
+                    folder.highest_modseq += 1;
+                    message.modseq = folder.highest_modseq;
                 }
                 write!(out, "* {} FETCH (UID {}", index + 1, message.uid)?;
                 if since.is_some() {
                     write!(out, " MODSEQ ({})", message.modseq)?;
                 }
-                for item in items {
-                    match item {
-                        MessageDataItemName::Uid => {},
-                        MessageDataItemName::Flags => write!(
-                            out,
-                            " FLAGS ({})",
-                            message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
-                        )?,
-                        MessageDataItemName::Rfc822Header => {
-                            let end = message
-                                .raw
-                                .windows(4)
-                                .position(|w| w == b"\r\n\r\n")
-                                .map_or(message.raw.len(), |i| i + 4);
-                            write!(out, " RFC822.HEADER {{{end}}}\r\n")?;
-                            out.extend_from_slice(&message.raw[..end]);
-                        },
-                        MessageDataItemName::Rfc822Size => {
-                            write!(out, " RFC822.SIZE {}", message.raw.len())?
-                        },
-                        MessageDataItemName::InternalDate => {
-                            out.extend_from_slice(b" INTERNALDATE \"01-Jan-2026 00:00:00 +0000\"")
-                        },
-                        MessageDataItemName::BodyExt {
-                            section: None,
-                            partial: None,
-                            peek,
-                        } => {
-                            if !peek && !session.readonly && message.flags.insert("\\Seen".into()) {
-                                folder.highest_modseq += 1;
-                                message.modseq = folder.highest_modseq;
-                            }
-                            write!(out, " BODY[] {{{}}}\r\n", message.raw.len())?;
-                            out.extend_from_slice(&message.raw);
-                        },
-                        _ => return Err(Error::Invalid("Unsupported FETCH item")),
-                    }
-                }
+                out.extend_from_slice(&line);
                 out.extend_from_slice(b")\r\n");
             }
         },
@@ -414,7 +495,7 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             kind,
             response,
             flags,
-            uid: true,
+            uid,
             ..
         } if !session.readonly => {
             let folder = store.folder_mut(
@@ -424,16 +505,11 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     .as_deref()
                     .ok_or(Error::Invalid("Select a mailbox"))?,
             )?;
-            let largest = folder.messages.last().map_or(0, |m| m.uid);
             let flags: BTreeSet<String> = flags.iter().map(ToString::to_string).collect();
             // Stage every update so a quota rejection cannot partially change a UID set.
             let mut updates = Vec::new();
-            for (index, message) in folder
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| matches(sequence_set, m.uid, largest))
-            {
+            for index in selection(folder, sequence_set, *uid) {
+                let message = &folder.messages[index];
                 let mut updated = message.flags.clone();
                 match kind {
                     StoreType::Replace => updated = flags.clone(),
@@ -489,7 +565,7 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                 .messages
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| matches(sequence_set, m.uid, largest))
+                .filter(|(_, m)| contains(sequence_set, m.uid, largest))
                 .map(|(i, m)| (i, m.clone()))
                 .collect();
             if messages.len() != 1 {
@@ -518,7 +594,7 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             for index in (0..folder.messages.len()).rev() {
                 let message = &folder.messages[index];
                 if message.flags.contains("\\Deleted")
-                    && matches(sequence_set, message.uid, largest)
+                    && contains(sequence_set, message.uid, largest)
                 {
                     removed.push(index);
                 }

@@ -51,7 +51,7 @@ pub use {
     live::{LiveAccount, LiveStatus},
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
-    sent_verification::{repair_sent_copy, verify_sent_copy},
+    sent_verification::{SentCopyCheck, check_sent_copy, repair_sent_copy, verify_sent_copy},
     submission::{
         PrepareError, PreparedMessage, SmtpSubmission, Submission, SubmissionFailure, SubmitError,
         prepare_message, prepare_message_with_attachments,

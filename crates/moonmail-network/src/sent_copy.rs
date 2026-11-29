@@ -68,12 +68,14 @@ pub(crate) fn save_native(
 ) -> Result<()> {
     let item = archive.outbox_item(id)?;
     if item.account == account.email && item.state == "sent" {
+        // A tracked Message-ID lets every APPEND be checked first and read back
+        // after. A copy that is not visible yet stays in Outbox as unverified.
         match item.sent_copy_state.as_str() {
             "verify" | "confirm" => {
-                return crate::verify_sent_copy(incoming, account, archive, blobs, id);
+                return crate::check_sent_copy(incoming, account, archive, blobs, id).map(drop);
             },
-            "pending" if account.provider == crate::Provider::Fastmail && item.rfc_id.is_some() => {
-                return crate::verify_sent_copy(incoming, account, archive, blobs, id);
+            "pending" if item.rfc_id.is_some() => {
+                return crate::check_sent_copy(incoming, account, archive, blobs, id).map(drop);
             },
             "verified" => return Ok(()),
             _ => {},
