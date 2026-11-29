@@ -153,6 +153,32 @@ impl<C: CredentialStore> Auth<C> {
         self.save_static(email, token, "fastmail-jmap")
     }
 
+    /// The password or bearer token of a JMAP Other Mail Account. The account's
+    /// `jmap_auth` decides how it is presented.
+    pub fn jmap_secret(
+        &self,
+        email: &str,
+        secret: SecretString,
+    ) -> Result<(), AuthError<C::Error>> {
+        self.save_static(email, secret, "jmap")
+    }
+
+    /// Save the secret a JMAP or password login verified, in the record kind
+    /// that `credentials_for` binds to this account's transport.
+    pub fn save_login(
+        &self,
+        account: &crate::Account,
+        secret: SecretString,
+    ) -> Result<(), AuthError<C::Error>> {
+        if account.generic_jmap() {
+            self.jmap_secret(&account.email, secret)
+        } else if account.transport == crate::Transport::Jmap {
+            self.api_token(&account.email, secret)
+        } else {
+            self.password(&account.email, secret)
+        }
+    }
+
     fn save_static(
         &self,
         email: &str,
@@ -334,25 +360,34 @@ impl<C: CredentialStore> Auth<C> {
         let mut record: Record = serde_json::from_str(json.expose_secret())?;
         if !matches!(
             record.provider.as_str(),
-            "" | "fastmail" | "fastmail-jmap" | "google" | "microsoft"
+            "" | "fastmail" | "fastmail-jmap" | "jmap" | "google" | "microsoft"
         ) {
             return Err(AuthError::Protocol(
                 "Unrecognized credential provider; reconnect the account",
             ));
         }
         if !record.password.expose_secret().is_empty() {
-            let jmap = record.provider == "fastmail-jmap";
-            if jmap
-                != account.is_some_and(|a| {
-                    a.transport == crate::Transport::Jmap && a.provider == Provider::Fastmail
-                })
-            {
+            // A secret verified for one transport or server kind is never
+            // presented to another.
+            let expected = match account {
+                Some(a) if a.generic_jmap() => "jmap",
+                Some(a) if a.transport == crate::Transport::Jmap => "fastmail-jmap",
+                _ => "",
+            };
+            let kind = match record.provider.as_str() {
+                kind @ ("jmap" | "fastmail-jmap") => kind,
+                _ => "",
+            };
+            if kind != expected {
                 return Err(AuthError::Protocol(
                     "Reconnect with credentials for this transport",
                 ));
             }
             return Ok(LoginSecret {
-                bearer: jmap,
+                bearer: match account {
+                    Some(a) if a.generic_jmap() => a.jmap_auth == crate::JmapAuth::Bearer,
+                    _ => kind == "fastmail-jmap",
+                },
                 value: record.password.clone(),
             });
         }
@@ -655,6 +690,38 @@ mod tests {
             auth.credentials_for(&crate::Account::fastmail("me@example.org")?)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generic_jmap_secrets_are_bound_to_their_account_kind_and_auth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let record = |provider: &str| {
+            Auth::new(Stored(
+                serde_json::json!({
+                    "provider":provider, "password":"synthetic", "client_id":"",
+                    "access_token":"", "refresh_token":"", "expires_at":0, "refreshing":false
+                })
+                .to_string(),
+            ))
+        };
+        let mut account = crate::Account::preset(Provider::Other, "me@example.org")?;
+        account.transport = crate::Transport::Jmap;
+        account.jmap_url = "https://mail.example.org/.well-known/jmap".into();
+        assert!(record("jmap").credentials_for(&account)?.bearer);
+        account.jmap_auth = crate::JmapAuth::Basic;
+        assert!(!record("jmap").credentials_for(&account)?.bearer);
+        // A Fastmail API token, an IMAP password, and the reverse are refused.
+        assert!(record("fastmail-jmap").credentials_for(&account).is_err());
+        assert!(record("").credentials_for(&account).is_err());
+        let mut imap = crate::Account::preset(Provider::Other, "me@example.org")?;
+        imap.imap_host = "imap.example.org".into();
+        imap.smtp_host = "smtp.example.org".into();
+        assert!(record("jmap").credentials_for(&imap).is_err());
+        let mut fastmail = crate::Account::fastmail("me@example.org")?;
+        fastmail.transport = crate::Transport::Jmap;
+        assert!(record("jmap").credentials_for(&fastmail).is_err());
+        assert!(record("fastmail-jmap").credentials_for(&fastmail)?.bearer);
         Ok(())
     }
 

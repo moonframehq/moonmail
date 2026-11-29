@@ -85,6 +85,9 @@ impl Mail {
                 "" => account.sent_copy,
                 _ => bail!("Choose how Sent copies are saved"),
             };
+            if account.generic_jmap() {
+                crate::account_setup::apply_jmap(&mut account, value)?;
+            }
         }
         // OAuth grants must never be sent to manually substituted hosts.
         if action == "login" {
@@ -107,7 +110,7 @@ impl Mail {
             let auth = Auth::new(Keychain);
             let secret = if password_login {
                 moonmail_network::LoginSecret {
-                    bearer: account.transport == moonmail_network::Transport::Jmap,
+                    bearer: crate::account_setup::bearer(&account),
                     value: crate::account_setup::prompt_password(&email)?,
                 }
             } else {
@@ -121,11 +124,7 @@ impl Mail {
             let _ = progress.try_send(Event::Progress("Checking account authentication…".into()));
             moonmail_network::check_account(&account, &secret)?;
             if password_login {
-                if secret.bearer {
-                    auth.api_token(&email, secret.value)?;
-                } else {
-                    auth.password(&email, secret.value)?;
-                }
+                auth.save_login(&account, secret.value)?;
             }
             account.save(&root)?;
             Ok(())

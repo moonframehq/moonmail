@@ -1,4 +1,5 @@
-//! Blocking, bearer-authenticated JMAP connection for a network worker.
+//! Blocking JMAP connection for a network worker. Fastmail and any other
+//! RFC 8620/8621 server share this client; only standard capabilities are used.
 use {
     crate::{ExposeSecret, SecretString},
     reqwest::blocking::{Client as Http, RequestBuilder, Response},
@@ -10,7 +11,7 @@ use {
 
 pub(crate) const CORE: &str = "urn:ietf:params:jmap:core";
 pub(crate) const MAIL: &str = "urn:ietf:params:jmap:mail";
-const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+pub(crate) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub(crate) const SESSION: &str = "https://api.fastmail.com/jmap/session";
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +34,8 @@ pub enum JmapError {
     Rejected,
     #[error("Invalid or incomplete JMAP response")]
     Protocol,
+    #[error("This JMAP server does not offer {0}")]
+    Unsupported(&'static str),
 }
 pub(crate) type Result<T> = std::result::Result<T, JmapError>;
 
@@ -45,17 +48,40 @@ struct Session {
     event_source_url: String,
     primary_accounts: HashMap<String, String>,
     capabilities: HashMap<String, Value>,
+    #[serde(default)]
+    accounts: HashMap<String, Value>,
+}
+
+/// How each request authenticates. Secrets are exposed only to set the header.
+pub enum Credential {
+    Bearer(SecretString),
+    Basic {
+        username: String,
+        password: SecretString,
+    },
+}
+
+impl Credential {
+    fn apply(&self, request: RequestBuilder) -> RequestBuilder {
+        match self {
+            Self::Bearer(token) => request.bearer_auth(token.expose_secret()),
+            Self::Basic { username, password } => {
+                request.basic_auth(username, Some(password.expose_secret()))
+            },
+        }
+    }
 }
 
 pub struct Client {
     http: Http,
-    token: SecretString,
+    credential: Credential,
     origin: Url,
     session: Session,
     pub(crate) account: String,
     pub(crate) batch: usize,
     pub(crate) set_batch: u16,
     pub(crate) downloads: usize,
+    submission: bool,
 }
 
 pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -99,14 +125,21 @@ impl Client {
     pub fn fastmail(token: SecretString) -> Result<Self> {
         Self::discover(SESSION, token)
     }
-    /// The supplied session URL is the trust anchor. HTTP is limited to loopback fixtures.
+
+    /// Whether the session grants EmailSubmission for the mail account.
+    pub fn can_submit(&self) -> bool {
+        self.submission
+    }
+
+    /// Bearer-token discovery, as used by Fastmail API and OAuth tokens.
     pub fn discover(session_url: &str, token: SecretString) -> Result<Self> {
+        Self::discover_with(session_url, Credential::Bearer(token))
+    }
+
+    /// The supplied session URL is the trust anchor. HTTP is limited to loopback fixtures.
+    pub fn discover_with(session_url: &str, credential: Credential) -> Result<Self> {
         let origin = Url::parse(session_url).map_err(|_| JmapError::Protocol)?;
-        if !(origin.scheme() == "https"
-            || origin.scheme() == "http" && origin.host_str() == Some("127.0.0.1"))
-            || !origin.username().is_empty()
-            || origin.password().is_some()
-        {
+        if !crate::jmap_endpoint::allowed(&origin) {
             return Err(JmapError::Protocol);
         }
         let http = Http::builder()
@@ -114,8 +147,8 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let get = |url| {
-            http.get(url)
-                .bearer_auth(token.expose_secret())
+            credential
+                .apply(http.get(url))
                 .send()
                 .map_err(|e| JmapError::Http(e.without_url()))
         };
@@ -155,6 +188,18 @@ impl Client {
             .filter(|id| !id.is_empty())
             .ok_or(JmapError::Protocol)?
             .clone();
+        let granted = |capability: &str| {
+            session.capabilities.contains_key(capability)
+                && session.accounts.get(&account).is_some_and(|entry| {
+                    entry["accountCapabilities"]
+                        .as_object()
+                        .is_some_and(|c| c.contains_key(capability))
+                })
+        };
+        if !granted(MAIL) {
+            return Err(JmapError::Unsupported("JMAP Mail for this account"));
+        }
+        let submission = granted(SUBMISSION);
         let batch = session
             .capabilities
             .get(CORE)
@@ -172,13 +217,14 @@ impl Client {
             .clamp(1, 4) as usize;
         Ok(Self {
             http,
-            token,
+            credential,
             session,
             origin,
             account,
             batch,
             set_batch,
             downloads,
+            submission,
         })
     }
     fn endpoint(&self, template: &str, blob: &str) -> Result<Url> {
@@ -224,8 +270,8 @@ impl Client {
     }
     pub(crate) fn send(&self, request: RequestBuilder) -> Result<Response> {
         checked(
-            request
-                .bearer_auth(self.token.expose_secret())
+            self.credential
+                .apply(request)
                 .send()
                 .map_err(|e| e.without_url())?,
         )

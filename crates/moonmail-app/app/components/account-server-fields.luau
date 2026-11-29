@@ -1,11 +1,29 @@
 local function build(props)
 	local config, email = props.config or {}, props.email or ""
 	local rows = {}
-	if props.provider == "fastmail" then
+	if props.provider == "fastmail" or props.provider == "other" then
+		local transports = {}
 		for _, transport in { "imap", "jmap" } do
-			table.insert(rows, ui.button { label = string.upper(transport), small = true, variant = if config.transport == transport then "primary" else "ghost", msg = { account_field = "transport", value = transport }, to = "settings" })
+			table.insert(transports, ui.button { label = string.upper(transport), small = true, variant = if config.transport == transport then "primary" else "ghost", msg = { account_field = "transport", value = transport }, to = "settings" })
 		end
-		if config.transport == "jmap" then return ui.row { gap = "small", table.unpack(rows) } end
+		if config.transport == "jmap" and props.provider == "fastmail" then return ui.row { gap = "small", table.unpack(transports) } end
+		table.insert(rows, ui.row { gap = "small", table.unpack(transports) })
+		-- Any JMAP server: a session URL (or a host for /.well-known/jmap) and
+		-- password (Basic) or bearer-token authentication.
+		if config.transport == "jmap" then
+			local auth = config.jmap_auth or "bearer"
+			table.insert(rows, ui.column { gap = "small", shrink = false,
+				ui.text { "JMAP server", weight = "semibold", size = "small" },
+				ui.input { id = "server-jmap_url", value = config.jmap_url or "", placeholder = "mail.example.com or https://mail.example.com/.well-known/jmap", change = { account_field = "jmap_url" }, to = "settings" },
+				ui.row { align = "center", gap = "small",
+					ui.button { label = "Password", small = true, variant = if auth == "basic" then "primary" else "ghost", msg = { account_field = "jmap_auth", value = "basic" }, to = "settings" },
+					ui.button { label = "API token", small = true, variant = if auth == "bearer" then "primary" else "ghost", msg = { account_field = "jmap_auth", value = "bearer" }, to = "settings" },
+				},
+				if auth == "basic" then ui.input { id = "server-jmap_username", value = config.jmap_username or "", placeholder = "Username · " .. email, change = { account_field = "jmap_username" }, to = "settings" } else nil,
+				ui.text { "The server files sent mail in Sent itself. Moonmail needs its JMAP Mail and Submission capabilities.", tone = "muted", size = "small" },
+			})
+			return ui.column { gap = "normal", shrink = false, table.unpack(rows) }
+		end
 	end
 	for _, kind in { "imap", "smtp" } do
 		local host, port, username, tls = kind .. "_host", kind .. "_port", kind .. "_username", kind .. "_tls"

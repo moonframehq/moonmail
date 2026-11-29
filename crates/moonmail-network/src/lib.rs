@@ -19,6 +19,7 @@ mod imap_keywords;
 mod imap_tls;
 mod incoming;
 pub mod jmap;
+mod jmap_endpoint;
 mod jmap_push;
 mod jmap_submission;
 mod jmap_sync;
@@ -34,12 +35,14 @@ mod submission;
 mod sync;
 
 pub use {
-    account::{Account, Provider, SentCopy, TlsMode, Transport, validate_address},
+    account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
     account_connection::check_account,
     auth::{Auth, AuthError, LoginSecret, oauth_bearer},
     composition::{ReplyMode, compose_reply, compose_reply_with_identities},
     credentials::{CredentialStore, Keychain, KeychainError},
-    delivery::{DeliveryError, DeliveryResult, send_queued, send_smtp_with, transmit_queued},
+    delivery::{
+        DeliveryError, DeliveryResult, send_queued, send_queued_with, send_smtp_with, transmit_queued,
+    },
     error::{Error, Result},
     forwarding::compose_forward,
     identities::{choose_identity, insert_signature, validate_identity},
@@ -48,6 +51,7 @@ pub use {
         KeywordOutcome, MoveOutcome, RemoteFolder, RemoteMessage, RemoteSnapshot, RemoteUid,
         RustImap, ScanError, ScanOutcome,
     },
+    jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
@@ -57,6 +61,7 @@ pub use {
         prepare_message, prepare_message_with_attachments,
     },
     sync::{
-        SyncError, sync_account, sync_account_cancellable, synchronize, synchronize_cancellable,
+        SyncError, sync_account, sync_account_cancellable, sync_accounts_with, synchronize,
+        synchronize_cancellable,
     },
 };

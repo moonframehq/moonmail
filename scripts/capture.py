@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations"), default="mail", nargs="?")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
@@ -188,7 +188,7 @@ def main():
         marker = 'pane = "mail", rich ='
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
-        settings_views = ("settings", "fonts", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup")
+        settings_views = ("settings", "fonts", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
         pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns") else "compose" if args.view in ("forward", "identity-compose") else args.view
         if args.view == "inbox":
             subprocess.run([binary, "capture-snapshot", "inbox"], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -225,10 +225,12 @@ def main():
                 settings = settings.replace('page = "appearance", values', 'page = "account", values', 1)
                 snapshot = json.loads(subprocess.check_output([binary, "capture-snapshot", args.view], env=env, text=True, timeout=30))
                 settings = settings.replace("local mail = app.mail or {}", "local mail = " + luau(snapshot), 1)
-                if args.view in ("gmail-setup", "imap-setup"):
+                if args.view in ("gmail-setup", "imap-setup", "jmap-setup"):
                     provider = "google" if args.view == "gmail-setup" else "other"
                     email = "you@gmail.com" if provider == "google" else "you@example.org"
                     setup = 'state.add_account = true; state.email = ' + luau(email) + '; state.account_presets = mail.account_presets; choose_provider(state, ' + luau(provider) + ')'
+                    if args.view == "jmap-setup":
+                        setup += '; state.server_config.transport = "jmap"; state.server_config.jmap_auth = "basic"; state.server_config.jmap_url = "mail.example.org"'
                     settings = settings.replace("local v = state.values", setup + "\n\t\tlocal v = state.values", 1)
                 if args.view in ("add-account", "providers"):
                     settings = settings.replace('add_account = false, provider_list = false', 'add_account = true, provider_list = ' + ('true' if args.view == 'providers' else 'false'), 1)

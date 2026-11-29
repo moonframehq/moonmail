@@ -53,18 +53,24 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             let path = args
                 .get(1)
                 .context("Usage: moonmail connect ACCOUNT.json")?;
-            let account: Account = serde_json::from_slice(&std::fs::read(path)?)?;
+            let mut account: Account = serde_json::from_slice(&std::fs::read(path)?)?;
+            if account.generic_jmap() {
+                // Accept a bare host or a session URL, as the account form does.
+                account.jmap_url = moonmail_network::jmap_session_url(&account.jmap_url)?;
+            }
             account.check_registration(root)?;
+            let bearer = crate::account_setup::bearer(&account);
+            let prompt = match (account.transport, bearer) {
+                (moonmail_network::Transport::Imap, _) => "Mail server password: ",
+                (moonmail_network::Transport::Jmap, true) => "JMAP API token: ",
+                (moonmail_network::Transport::Jmap, false) => "JMAP password: ",
+            };
             let secret = moonmail_network::LoginSecret {
-                bearer: false,
-                value: rpassword::prompt_password("Mail server password: ")?.into(),
+                bearer,
+                value: rpassword::prompt_password(prompt)?.into(),
             };
             moonmail_network::check_account(&account, &secret)?;
-            if account.transport == moonmail_network::Transport::Jmap {
-                Auth::new(Keychain).api_token(&account.email, secret.value)?;
-            } else {
-                Auth::new(Keychain).password(&account.email, secret.value)?;
-            }
+            Auth::new(Keychain).save_login(&account, secret.value)?;
             account.save(root)?;
             println!(
                 "Connected {}. Run `just sync` to download mail.",

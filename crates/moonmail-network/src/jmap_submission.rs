@@ -43,6 +43,10 @@ impl Submission for Client {
         recipients: &[String],
         raw: &[u8],
     ) -> std::result::Result<(), Self::Error> {
+        // Checked before any request: a read-only grant must never upload a draft.
+        if !self.can_submit() {
+            return Err(JmapError::Unsupported("mail submission for this account").into());
+        }
         let identities = self.method("Identity/get", json!({}))?;
         let identity = lookup(&identities, "email", sender)?;
         let folders = self.method("Mailbox/get", json!({"properties":["id","role"]}))?;
@@ -99,7 +103,12 @@ impl Submission for Client {
 }
 
 impl Client {
+    /// Moonmail sends JMAP mail only through EmailSubmission, so a connected
+    /// account needs that capability and a sending identity for its address.
     pub fn check_identity(&self, address: &str) -> Result<()> {
+        if !self.can_submit() {
+            return Err(JmapError::Unsupported("mail submission for this account"));
+        }
         let identities = self.method("Identity/get", json!({}))?;
         lookup(&identities, "email", address)?;
         Ok(())

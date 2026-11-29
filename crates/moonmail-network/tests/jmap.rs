@@ -5,7 +5,7 @@ use {
     moonmail_core::{BlobStore, MailboxRole},
     moonmail_network::{
         SecretString, Submission, SubmissionFailure,
-        jmap::{Client, JmapError},
+        jmap::{Client, Credential, JmapError},
     },
     moonmail_store::{Archive, FileBlobs},
     serde_json::{Value, json},
@@ -35,6 +35,13 @@ fn json(v: Value) -> Reply {
 }
 fn server(
     count: usize,
+    serve: impl FnMut(usize, &str, Request) -> Reply + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    server_expecting("Bearer fixture", count, serve)
+}
+fn server_expecting(
+    authorization: &'static str,
+    count: usize,
     mut serve: impl FnMut(usize, &str, Request) -> Reply + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -46,12 +53,12 @@ fn server(
             stream
                 .set_read_timeout(Some(Duration::from_secs(4)))
                 .unwrap();
-            respond(stream, |r| serve(n, &base, r));
+            respond(stream, authorization, |r| serve(n, &base, r));
         }
     });
     (url, thread)
 }
-fn respond(mut stream: TcpStream, serve: impl FnOnce(Request) -> Reply) {
+fn respond(mut stream: TcpStream, authorization: &str, serve: impl FnOnce(Request) -> Reply) {
     let mut input = BufReader::new(&stream);
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
@@ -69,7 +76,7 @@ fn respond(mut stream: TcpStream, serve: impl FnOnce(Request) -> Reply) {
             len = v.trim().parse().unwrap();
         }
         if k.eq_ignore_ascii_case("authorization") {
-            auth = v.trim() == "Bearer fixture";
+            auth = v.trim() == authorization;
         }
     }
     assert!(auth);
@@ -84,12 +91,27 @@ fn respond(mut stream: TcpStream, serve: impl FnOnce(Request) -> Reply) {
     .unwrap();
     stream.write_all(&bytes).unwrap();
 }
-fn session(base: &str) -> Reply {
-    json(json!({
+const MAIL_CAPABILITY: &str = "urn:ietf:params:jmap:mail";
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+fn session_with(base: &str, granted: &[&str]) -> Reply {
+    let capabilities = granted
+        .iter()
+        .map(|c| (c.to_string(), json!({})))
+        .collect::<serde_json::Map<_, _>>();
+    let mut session = json!({
         "apiUrl":format!("{base}/api"),"downloadUrl":format!("{base}/download/{{accountId}}/{{blobId}}/{{name}}"),
         "uploadUrl":format!("{base}/upload/{{accountId}}"),"eventSourceUrl":format!("{base}/events?types={{types}}&closeafter={{closeafter}}"),
-        "primaryAccounts":{"urn:ietf:params:jmap:mail":"account"},"capabilities":{"urn:ietf:params:jmap:core":{"maxObjectsInGet":2,"maxObjectsInSet":2,"maxConcurrentRequests":2}}
-    }))
+        "primaryAccounts":{"urn:ietf:params:jmap:mail":"account"},
+        "accounts":{"account":{"name":ACCOUNT,"isPersonal":true,"isReadOnly":false,"accountCapabilities":capabilities}},
+        "capabilities":{"urn:ietf:params:jmap:core":{"maxObjectsInGet":2,"maxObjectsInSet":2,"maxConcurrentRequests":2}}
+    });
+    for capability in granted {
+        session["capabilities"][*capability] = json!({});
+    }
+    json(session)
+}
+fn session(base: &str) -> Reply {
+    session_with(base, &[MAIL_CAPABILITY, SUBMISSION])
 }
 fn response(call: &Value, mut data: Value) -> Value {
     assert_eq!(call[1]["accountId"], "account");
@@ -576,5 +598,59 @@ fn interrupted_two_blob_window_replays_from_the_durable_cursor() -> Result {
         assert_eq!(blobs.get(&archive.message_blob(id)?)?, MIME);
     }
     worker.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn basic_authentication_reaches_every_request() -> Result {
+    // "fixture-user:fixture" in Base64.
+    let (url, worker) =
+        server_expecting(
+            "Basic Zml4dHVyZS11c2VyOmZpeHR1cmU=",
+            2,
+            |n, base, r| match n {
+                0 => session(base),
+                _ => method(
+                    &r,
+                    "Identity/get",
+                    json!({"list":[{"id":"identity","email":ACCOUNT}]}),
+                ),
+            },
+        );
+    let client = Client::discover_with(
+        &url,
+        Credential::Basic {
+            username: "fixture-user".into(),
+            password: SecretString::from("fixture"),
+        },
+    )?;
+    assert!(client.can_submit());
+    client.check_identity(ACCOUNT)?;
+    worker.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn sessions_without_mail_or_submission_are_explicit() -> Result {
+    let (url, worker) = server(1, |_, base, _| session_with(base, &[SUBMISSION]));
+    assert!(matches!(
+        Client::discover(&url, "fixture".into()),
+        Err(JmapError::Unsupported(_))
+    ));
+    worker.join().unwrap();
+    // A read-only mail grant still syncs, but never uploads or submits.
+    let (url, worker) = server(1, |_, base, _| session_with(base, &[MAIL_CAPABILITY]));
+    let mut client = Client::discover(&url, "fixture".into())?;
+    worker.join().unwrap();
+    assert!(!client.can_submit());
+    assert!(matches!(
+        client.check_identity(ACCOUNT),
+        Err(JmapError::Unsupported(_))
+    ));
+    let refused = client.submit(ACCOUNT, &["b@example.test".into()], MIME);
+    assert_eq!(
+        Client::failure(&refused.unwrap_err()),
+        SubmissionFailure::NotSubmitted
+    );
     Ok(())
 }

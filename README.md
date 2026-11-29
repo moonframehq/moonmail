@@ -90,7 +90,7 @@ just ci
 
 - **Accounts**: up to 32, over IMAP and SMTP. Fastmail, Gmail, Microsoft,
   iCloud, Yahoo, AOL and custom servers, with credentials in macOS Keychain.
-  Fastmail also supports native JMAP sync and submission. [Setup and interop tests](docs/fastmail-testing.md).
+  Fastmail and other JMAP servers, such as Stalwart, also support native JMAP sync and submission. [JMAP servers](docs/guide.md#jmap-servers), [setup and interop tests](docs/fastmail-testing.md).
 - **Sync**: folders, flags and keywords, by hand or on a timer, with original
   messages kept byte for byte.
 - **Live Maildir** shares a local mail tree with Mutt and mbsync. Connect it from the Mail menu to follow deliveries, moves, expunges and flag changes. [Shared Maildir setup](docs/guide.md#share-a-live-maildir-with-mutt-and-mbsync).

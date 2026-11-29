@@ -2,7 +2,11 @@
 use {
     moonmail_core::{BlobStore, MailRepository, MailboxRole, MessageId, MimeParser},
     moonmail_mime::StalwartParser,
-    moonmail_network::{Account, SecretString, jmap::Client, prepare_message, transmit_queued},
+    moonmail_network::{
+        Account, Auth, CredentialStore, JmapAuth, KeychainError, LoginSecret, Provider,
+        SecretString, Transport, check_account, jmap::Client, jmap_session_url, prepare_message,
+        send_queued_with, sync_accounts_with, transmit_queued,
+    },
     moonmail_store::{Archive, Draft, FileBlobs, FolderEdit, MoveTarget},
     rusqlite::{Connection, OpenFlags, params},
     serde_json::Value,
@@ -243,6 +247,201 @@ fn two_account_round_trip() -> Result {
     println!(
         "Independent archive verified flags, keywords, folder edits, copy, archive, trash and destroy"
     );
+    Ok(())
+}
+
+/// Registered credentials for the app-level path, without the macOS Keychain.
+#[derive(Default)]
+struct Memory(std::sync::Mutex<std::collections::HashMap<String, SecretString>>);
+impl CredentialStore for Memory {
+    type Error = KeychainError;
+    type Guard = ();
+    fn lock(&self, _: &str) -> std::result::Result<(), KeychainError> {
+        Ok(())
+    }
+    fn load(&self, account: &str) -> std::result::Result<Option<SecretString>, KeychainError> {
+        Ok(self.records()?.get(account).cloned())
+    }
+    fn save(&self, account: &str, secret: &SecretString) -> std::result::Result<(), KeychainError> {
+        self.records()?.insert(account.into(), secret.clone());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> std::result::Result<(), KeychainError> {
+        self.records()?.remove(account);
+        Ok(())
+    }
+}
+impl Memory {
+    fn records(
+        &self,
+    ) -> std::result::Result<
+        std::sync::MutexGuard<'_, std::collections::HashMap<String, SecretString>>,
+        KeychainError,
+    > {
+        self.0
+            .lock()
+            .map_err(|_| KeychainError::Io(std::io::ErrorKind::Other.into()))
+    }
+}
+
+/// Register an Other Mail Account the way the account form and `moonmail
+/// connect` do: normalize the server, check it, then store secret and account.
+fn register(
+    root: &Path,
+    auth: &Auth<Memory>,
+    server: &str,
+    email: &str,
+    kind: JmapAuth,
+    secret: &str,
+) -> Result<Account> {
+    let mut account = Account::preset(Provider::Other, email)?;
+    account.transport = Transport::Jmap;
+    account.jmap_url = jmap_session_url(server)?;
+    account.jmap_auth = kind;
+    account.check_registration(root)?;
+    let secret = LoginSecret {
+        bearer: kind == JmapAuth::Bearer,
+        value: SecretString::from(std::env::var(secret).map_err(|_| "Missing fixture secret")?),
+    };
+    check_account(&account, &secret)?;
+    auth.save_login(&account, secret.value)?;
+    account.save(root)?;
+    Ok(account)
+}
+
+/// The app-level account path against a real server: registration with a bare
+/// server address, the connection check, sync of every account, Outbox send
+/// through EmailSubmission, and the server-filed Sent copy.
+#[test]
+#[ignore = "requires the two disposable accounts created by scripts/test_stalwart.py"]
+fn app_account_round_trip() -> Result {
+    let session = std::env::var("MOONMAIL_STALWART_URL")?;
+    let server = url::Url::parse(&session)?;
+    assert_eq!(server.host_str(), Some("127.0.0.1"));
+    // A bare origin discovers the session through /.well-known/jmap.
+    let origin = server.origin().ascii_serialization();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let auth = Auth::new(Memory::default());
+    // A wrong password fails the check and registers nothing.
+    let mut wrong = Account::preset(Provider::Other, ALICE)?;
+    wrong.transport = Transport::Jmap;
+    wrong.jmap_url = jmap_session_url(&origin)?;
+    wrong.jmap_auth = JmapAuth::Basic;
+    let rejected = LoginSecret {
+        bearer: false,
+        value: "not-the-password".into(),
+    };
+    assert!(check_account(&wrong, &rejected).is_err());
+    assert!(Account::load_all(root)?.is_empty());
+
+    let alice = register(
+        root,
+        &auth,
+        &origin,
+        ALICE,
+        JmapAuth::Basic,
+        "MOONMAIL_STALWART_ALICE_PASSWORD",
+    )?;
+    let bob = register(
+        root,
+        &auth,
+        &session,
+        BOB,
+        JmapAuth::Bearer,
+        "MOONMAIL_STALWART_BOB_TOKEN",
+    )?;
+    assert_eq!(Account::load_all(root)?.len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    sync_accounts_with(root, &auth, |_| {}, || Instant::now() >= deadline)?;
+
+    let run = uuid::Uuid::new_v4().to_string();
+    let draft = Draft {
+        id: run.clone(),
+        account: ALICE.into(),
+        recipients: BOB.into(),
+        subject: format!("App JMAP {run}"),
+        body: format!("Moonmail synthetic app round trip {run}"),
+        ..Default::default()
+    };
+    let blobs = FileBlobs::new(root);
+    let (raw, envelope) = prepare_message(&alice, &draft)?;
+    let rfc = StalwartParser::default()
+        .parse(&raw)?
+        .message_id
+        .ok_or("Missing frozen Message-ID")?;
+    let outbox = Archive::open(root)?.queue_with_message_id(
+        &draft,
+        ALICE,
+        &blobs.put(&raw)?,
+        &envelope,
+        Some(&rfc),
+    )?;
+    send_queued_with(root, outbox, &auth)?;
+    let archive = Archive::open(root)?;
+    assert_eq!(archive.outbox_item(outbox)?.state, "sent");
+    drop(archive);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    sync_accounts_with(root, &auth, |_| {}, || Instant::now() >= deadline)?;
+    let archive = Archive::open(root)?;
+    let (id, remote) = delivered(&archive, root, BOB, MailboxRole::Inbox, &rfc, &draft.body)?;
+    let (sent, _) = delivered(&archive, root, ALICE, MailboxRole::Sent, &rfc, &draft.body)?;
+    assert_eq!(
+        archive.message_blob(sent)?,
+        archive.outbox_item(outbox)?.blob,
+        "Sent MIME must match the frozen outbox bytes"
+    );
+    assert!(
+        archive.pending_sent_copies(ALICE)?.is_empty(),
+        "JMAP Sent copies are filed by the server"
+    );
+    println!("App path verified: registration, check, sync, send and Sent for two JMAP accounts");
+
+    // Queued flag, keyword, folder and move edits flush through the same sync.
+    let mut archive = archive;
+    archive.set_flag(id, "flagged", true)?;
+    archive.set_keywords(&[id], "project", true)?;
+    archive.queue_folder_edit(BOB, FolderEdit::Create("App filed".into()))?;
+    drop(archive);
+    let sync_all = || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        sync_accounts_with(root, &auth, |_| {}, || Instant::now() >= deadline)
+    };
+    sync_all()?;
+    let mut archive = Archive::open(root)?;
+    let (_, folder, _) = archive
+        .jmap_folder_map(BOB)?
+        .into_iter()
+        .find(|(_, _, name)| name == "App filed")
+        .ok_or("Missing created folder")?;
+    let inbox = archive.role_mailbox(BOB, MailboxRole::Inbox)?;
+    archive.queue_moves(&[id], Some(inbox), MoveTarget::Folder(folder))?;
+    drop(archive);
+    sync_all()?;
+    // An independent archive, connected the way the app connects, observes the server.
+    let observer = tempfile::tempdir()?;
+    let mut witness = Archive::open(observer.path())?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    Client::connect(&bob, &auth.credentials_for(&bob)?)?.sync(
+        BOB,
+        &mut witness,
+        &FileBlobs::new(observer.path()),
+        |_| {},
+        || Instant::now() >= deadline,
+    )?;
+    let observed = witness
+        .jmap_message(BOB, &remote)?
+        .ok_or("Missing observed email")?;
+    assert!(witness.detail(observed)?.summary.starred);
+    assert!(
+        witness
+            .message_keywords(observed)?
+            .iter()
+            .any(|k| k == "project")
+    );
+    assert_eq!(membership(observer.path(), observed)?, ["App filed"]);
+    println!("App sync flushed flag, keyword, folder creation and move edits");
     Ok(())
 }
 

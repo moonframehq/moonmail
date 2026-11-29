@@ -124,7 +124,7 @@ impl Client {
             stop: &stop,
         };
         if state.is_none() {
-            progress("Downloading Fastmail messages".into());
+            progress("Downloading JMAP messages".into());
             sync.initial()?;
         }
         let mut rebuilt = false;

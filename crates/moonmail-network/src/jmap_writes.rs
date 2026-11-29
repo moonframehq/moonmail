@@ -152,9 +152,8 @@ impl Client {
                 );
                 match result {
                     Ok(()) => archive.acknowledge_keyword(op.id)?,
-                    Err(JmapError::Rejected | JmapError::NotFound) => {
-                        archive.block_keyword(op.id, "Fastmail rejected the keyword change")?
-                    },
+                    Err(JmapError::Rejected | JmapError::NotFound) => archive
+                        .block_keyword(op.id, "The JMAP server rejected the keyword change")?,
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -258,9 +257,9 @@ impl Client {
 }
 fn operation_result(result: &Result<()>) -> (&'static str, &'static str) {
     match result {
-        Ok(()) => ("done", "Fastmail acknowledged the change"),
+        Ok(()) => ("done", "The JMAP server acknowledged the change"),
         Err(JmapError::Rejected | JmapError::NotFound | JmapError::Unauthorized) => {
-            ("failed", "Fastmail rejected the change")
+            ("failed", "The JMAP server rejected the change")
         },
         Err(_) => (
             "unknown",

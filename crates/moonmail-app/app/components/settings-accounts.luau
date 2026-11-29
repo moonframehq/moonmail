@@ -7,7 +7,7 @@ local PROVIDERS = {
 	{ id = "microsoft", name = "Microsoft 365 / Outlook", icon = "building-2", color = "#0078d4", detail = "OAuth · requires enabled IMAP and SMTP AUTH", oauth = true, client = true },
 	{ id = "yahoo", name = "Yahoo", icon = "mail", color = "#6001d2", detail = "Connect with an app password" },
 	{ id = "aol", name = "AOL", icon = "mail", color = "#555555", detail = "Connect with an app password" },
-	{ id = "other", name = "Other Mail Account", icon = "at-sign", color = "#868d98", detail = "Your IMAP and SMTP servers · TLS or STARTTLS" },
+	{ id = "other", name = "Other Mail Account", icon = "at-sign", color = "#868d98", detail = "Your IMAP and SMTP or JMAP server" },
 }
 local function find_provider(id)
 	for _, provider in PROVIDERS do if provider.id == id then return provider end end
@@ -71,13 +71,13 @@ return component {
 					if state.lookup_note then ui.text { state.lookup_note, tone = "muted", size = "small" } else nil,
 					if selected then ui.column { class = "mm-account-result",
 						ui.row { align = "center", badge(selected.icon, selected.color), ui.text { selected.name, weight = "semibold", size = "large" } },
-						ui.text { if selected.id == "fastmail" and (state.server_config or {}).transport == "jmap" then "Sync and send through Fastmail JMAP. Sign in with Fastmail or enter an API token with mail and submission access." elseif selected.id == "google" then "Read and reply through Gmail’s IMAP and SMTP services. Labels appear as mailboxes; All Mail is your archive." elseif selected.id == "microsoft" then "For accounts with IMAP and SMTP AUTH enabled. Uses delegated browser sign-in, not Exchange/EWS." elseif selected.id == "other" then "Enter your server settings below. Moonmail verifies IMAP and SMTP before connecting." else "Use browser sign-in where available, or enter an app password in a native secure dialog. Both mail services are checked before connecting.", tone = "muted", size = "small" },
+						ui.text { if selected.id == "fastmail" and (state.server_config or {}).transport == "jmap" then "Sync and send through Fastmail JMAP. Sign in with Fastmail or enter an API token with mail and submission access." elseif selected.id == "google" then "Read and reply through Gmail’s IMAP and SMTP services. Labels appear as mailboxes; All Mail is your archive." elseif selected.id == "microsoft" then "For accounts with IMAP and SMTP AUTH enabled. Uses delegated browser sign-in, not Exchange/EWS." elseif selected.id == "other" and (state.server_config or {}).transport == "jmap" then "Sync and send through your JMAP server. Moonmail checks its session, Mail and Submission capabilities, and your sending identity before connecting." elseif selected.id == "other" then "Enter your server settings below. Moonmail verifies IMAP and SMTP before connecting." else "Use browser sign-in where available, or enter an app password in a native secure dialog. Both mail services are checked before connecting.", tone = "muted", size = "small" },
 						if selected.client then ui.column { gap = "small",
 							ui.text { if selected.id == "google" then "Use Sign in with Google if your build includes a desktop client, or import your own." else "Import a registered desktop OAuth client once for this Mac.", tone = "muted", size = "small" },
 							ui.row { ui.button { label = "Import OAuth client…", small = true, msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo } },
 						} else nil,
 						ui.row { gap = "small", justify = "end",
-							if selected.id ~= "microsoft" then ui.button { label = if (state.server_config or {}).transport == "jmap" then "Use API token…" elseif selected.id == "other" then "Connect with password…" else "Use app password…", variant = if selected.oauth then "ghost" else "primary", msg = "connect-password", to = "settings", disabled = not can_connect } else nil,
+							if selected.id ~= "microsoft" then ui.button { label = if (state.server_config or {}).transport == "jmap" and not (selected.id == "other" and state.server_config.jmap_auth == "basic") then "Use API token…" elseif selected.id == "other" then "Connect with password…" else "Use app password…", variant = if selected.oauth then "ghost" else "primary", msg = "connect-password", to = "settings", disabled = not can_connect } else nil,
 							if selected.oauth then ui.button { label = "Sign in with " .. (if selected.id == "google" then "Google" elseif selected.id == "microsoft" then "Microsoft" else "Fastmail"), variant = "primary", msg = "connect-account", to = "settings", disabled = not can_connect } else nil,
 						},
 						ui.button { label = if state.server_settings then "Hide server settings" else "Server settings…", small = true, variant = "ghost", msg = "server-settings", to = "settings", disabled = busy },

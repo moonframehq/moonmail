@@ -20,6 +20,7 @@ local function choose_provider(state, provider, account)
 		smtp_host = account.smtp_host or "", smtp_port = tostring(account.smtp_port or 587), smtp_tls = account.smtp_tls or "starttls", smtp_username = account.smtp_username or "",
 		transport = account.transport or "imap",
 		sent_copy = account.sent_copy or "server",
+		jmap_url = account.jmap_url or "", jmap_auth = account.jmap_auth or "bearer", jmap_username = account.jmap_username or "",
 	}
 	state.server_settings = provider == "other"
 	if provider == "microsoft" and not editing then state.server_config.smtp_host = microsoft_smtp(state.email) end

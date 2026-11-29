@@ -296,7 +296,8 @@ records for custom domains using the system resolver. You can also **choose from
 a list** for custom domains. Presets cover Fastmail, Gmail/Google Workspace,
 Microsoft 365/Outlook, iCloud, Yahoo, and AOL. **Other Mail Account** accepts your
 IMAP/SMTP hosts, ports, separate login usernames, and implicit TLS or required
-STARTTLS. Both services must authenticate before an account is registered.
+STARTTLS, or a JMAP server (see [JMAP servers](#jmap-servers)). Both services
+must authenticate before an account is registered.
 **Check** verifies a connected account without sending mail; **Reconnect…** updates
 its credentials/settings. The offline demo never connects.
 
@@ -375,6 +376,54 @@ Custom `account.json` example (no password in this file):
  "imap_host":"imap.example.org","imap_port":993,"imap_tls":"implicit","imap_username":"you@example.org",
  "smtp_host":"smtp.example.org","smtp_port":587,"smtp_tls":"starttls","smtp_username":"you@example.org",
  "sent_copy":"append"}
+```
+
+### JMAP servers
+
+Any JMAP server (RFC 8620 and RFC 8621), such as Stalwart, can sync and send.
+Choose **Other Mail Account**, open **Server settings…**, and select **JMAP**.
+Enter the server's hostname, such as `mail.example.org`, or its full session URL.
+A hostname means `https://mail.example.org/.well-known/jmap`. Choose **Password**
+to sign in with Basic authentication, with an optional username (blank uses the
+email address), or **API token** for a bearer token. The secret is entered in the
+native secure dialog and kept in macOS Keychain, bound to this JMAP account: it is
+never offered to an IMAP server or to Fastmail.
+
+Before registering the account, Moonmail checks that:
+
+- the session URL uses `https://` (plain HTTP is accepted only for `127.0.0.1`
+  test fixtures) and has no embedded username or password;
+- the session grants `urn:ietf:params:jmap:mail` for the primary mail account
+  and `urn:ietf:params:jmap:submission` for the same account;
+- an Identity exists for the account's email address.
+
+Moonmail uses only the core, mail and submission capabilities, with no Fastmail
+extensions. It reads the server's `maxObjectsInGet`, `maxObjectsInSet` and
+`maxConcurrentRequests` limits (capped at 128, 128 and 4). Sending imports the
+frozen message into the Drafts mailbox and submits it with EmailSubmission. On
+success, the server moves it into Sent, so the server needs mailboxes with the
+`drafts` and `sent` roles. Moonmail never appends its own Sent copy for a JMAP
+account. Flags, keywords, moves, copies and folder create, rename and delete use
+`Email/set` and `Mailbox/set`. Automatic sync listens on the session's
+EventSource URL and also polls at the configured interval.
+
+Limits: API, upload, download and EventSource URLs must have the same origin as
+the session URL. Moonmail follows up to three redirects from the session URL,
+also within that origin. If `example.org/.well-known/jmap` redirects to another
+host, enter that host instead. JMAP accounts have no browser OAuth sign-in for
+servers other than Fastmail. As with Fastmail JMAP, sync covers the whole
+account: per-folder pause, editable remote drafts, and Empty Trash or Empty Junk
+need IMAP. A session that grants mail but not submission is refused, because
+Moonmail has no SMTP fallback for JMAP accounts.
+
+With the CLI, put the JMAP settings in `account.json` and run
+`just run connect /path/to/account.json`. The prompt asks for the JMAP password
+or API token. `jmap_auth` is `basic` or `bearer` (the default), and
+`jmap_username` is optional. `jmap_url` accepts a hostname or a session URL:
+
+```json
+{"email":"you@example.org","provider":"other","transport":"jmap",
+ "jmap_url":"mail.example.org","jmap_auth":"basic","jmap_username":"you"}
 ```
 
 ### Fastmail and credential lifecycle

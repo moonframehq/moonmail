@@ -53,6 +53,15 @@ pub fn transmit_queued<S: Submission, B: BlobStore>(
 }
 
 pub fn send_queued(root: &Path, id: i64) -> Result<()> {
+    send_queued_with(root, id, &Auth::new(Keychain))
+}
+
+/// Send one queued message with credentials from `auth`; see `send_queued`.
+pub fn send_queued_with<C>(root: &Path, id: i64, auth: &Auth<C>) -> Result<()>
+where
+    C: crate::CredentialStore,
+    Error: From<crate::AuthError<C::Error>>,
+{
     let archive = Archive::open(root)?;
     let item = archive.outbox_item(id)?;
     let account = Account::load_for(root, &item.account)?
@@ -63,9 +72,9 @@ pub fn send_queued(root: &Path, id: i64) -> Result<()> {
         ));
     }
     // Validate the item before touching credentials or refreshing a token.
-    let secret = Auth::new(Keychain).credentials_for(&account)?;
+    let secret = auth.credentials_for(&account)?;
     if account.transport == crate::Transport::Jmap {
-        let mut client = crate::jmap::Client::fastmail(secret.value)?;
+        let mut client = crate::jmap::Client::connect(&account, &secret)?;
         archive.prepare_sent_copy(id, false)?;
         transmit_queued(
             &archive,

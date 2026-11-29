@@ -25,6 +25,34 @@ pub fn provider(name: &str) -> Result<moonmail_network::Provider> {
     })
 }
 
+/// Fill an Other Mail Account's JMAP settings from the account form. The
+/// session URL is normalized here, so a bare host means its `/.well-known/jmap`.
+/// JMAP servers file Sent copies themselves through EmailSubmission.
+pub fn apply_jmap<'a>(
+    account: &mut moonmail_network::Account,
+    value: impl Fn(&'static str) -> &'a str,
+) -> Result<()> {
+    account.jmap_url = moonmail_network::jmap_session_url(value("jmap_url"))?;
+    account.jmap_auth = match value("jmap_auth") {
+        "" | "bearer" => moonmail_network::JmapAuth::Bearer,
+        "basic" => moonmail_network::JmapAuth::Basic,
+        _ => anyhow::bail!("Choose password or token authentication"),
+    };
+    account.jmap_username = value("jmap_username").trim().to_owned();
+    account.sent_copy = moonmail_network::SentCopy::Server;
+    Ok(())
+}
+
+/// Whether the secret a person enters is a bearer token rather than a password.
+pub fn bearer(account: &moonmail_network::Account) -> bool {
+    match account.transport {
+        moonmail_network::Transport::Imap => false,
+        moonmail_network::Transport::Jmap => {
+            !account.generic_jmap() || account.jmap_auth == moonmail_network::JmapAuth::Bearer
+        },
+    }
+}
+
 /// Use a native secure-entry dialog, rather than routing a password through the
 /// Luau workspace, view snapshots, input events, or persisted app state.
 #[cfg(target_os = "macos")]
@@ -164,6 +192,36 @@ mod tests {
         );
         assert!(discover("person@-option.test", false).is_err());
         assert!(discover("not an email", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jmap_form_settings_normalize_the_server_and_choose_the_secret_kind() -> Result<()> {
+        let mut account =
+            moonmail_network::Account::preset(moonmail_network::Provider::Other, "me@example.org")?;
+        account.transport = moonmail_network::Transport::Jmap;
+        let form = |auth: &'static str| {
+            move |key: &'static str| match key {
+                "jmap_url" => " mail.example.org ",
+                "jmap_auth" => auth,
+                "jmap_username" => " login ",
+                _ => "",
+            }
+        };
+        apply_jmap(&mut account, form("basic"))?;
+        account.validate()?;
+        assert_eq!(
+            account.jmap_url,
+            "https://mail.example.org/.well-known/jmap"
+        );
+        assert_eq!(account.jmap_login(), "login");
+        assert_eq!(account.sent_copy, moonmail_network::SentCopy::Server);
+        assert!(!bearer(&account));
+        apply_jmap(&mut account, form(""))?;
+        assert!(bearer(&account));
+        assert!(apply_jmap(&mut account, form("digest")).is_err());
+        let fastmail = moonmail_network::Account::fastmail("me@fastmail.com")?;
+        assert!(!bearer(&fastmail));
         Ok(())
     }
 }

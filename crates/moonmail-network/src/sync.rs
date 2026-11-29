@@ -334,9 +334,24 @@ pub fn sync_account(root: &Path, progress: impl FnMut(String)) -> Result<()> {
 
 pub fn sync_account_cancellable(
     root: &Path,
-    mut progress: impl FnMut(String),
+    progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
+    sync_accounts_with(root, &Auth::new(Keychain), progress, cancelled)
+}
+
+/// Sync every registered account with credentials from `auth`. The app uses
+/// macOS Keychain; tests substitute a disposable store.
+pub fn sync_accounts_with<C>(
+    root: &Path,
+    auth: &Auth<C>,
+    mut progress: impl FnMut(String),
+    cancelled: impl Fn() -> bool,
+) -> Result<()>
+where
+    C: crate::CredentialStore + Sync,
+    Error: From<crate::AuthError<C::Error>>,
+{
     if cancelled() {
         return Err(Error::Cancelled);
     }
@@ -364,7 +379,7 @@ pub fn sync_account_cancellable(
                     let report = |message| {
                         let _ = sender.send(Ok(format!("{} · {message}", account.email)));
                     };
-                    let result = sync_connected_account(root, &account, report, || {
+                    let result = sync_connected_account(root, auth, &account, report, || {
                         stop.load(Ordering::Acquire)
                     });
                     if let Err(source) = result {
@@ -395,19 +410,24 @@ pub fn sync_account_cancellable(
     })
 }
 
-fn sync_connected_account(
+fn sync_connected_account<C>(
     root: &Path,
+    auth: &Auth<C>,
     account: &Account,
     progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
-) -> Result<()> {
-    let secret = Auth::new(Keychain).credentials_for(account)?;
+) -> Result<()>
+where
+    C: crate::CredentialStore,
+    Error: From<crate::AuthError<C::Error>>,
+{
+    let secret = auth.credentials_for(account)?;
     if cancelled() {
         return Err(Error::Cancelled);
     }
     let mut archive = Archive::open(root)?;
     if account.transport == crate::Transport::Jmap {
-        return crate::jmap::Client::fastmail(secret.value)?.sync(
+        return crate::jmap::Client::connect(account, &secret)?.sync(
             &account.email,
             &mut archive,
             &FileBlobs::new(root),

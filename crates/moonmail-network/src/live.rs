@@ -180,7 +180,7 @@ impl Control {
 
     fn connected_jmap(&self, root: &Path, account: &Account, failures: &mut u32) -> Result<()> {
         let secret = Auth::new(Keychain).credentials_for(account)?;
-        let mut client = Arc::new(crate::jmap::Client::fastmail(secret.value)?);
+        let mut client = Arc::new(crate::jmap::Client::connect(account, &secret)?);
         let mut refreshed = false;
         let mut archive = Archive::open(root)?;
         let blobs = moonmail_store::FileBlobs::new(root);
@@ -211,7 +211,7 @@ impl Control {
             {
                 watcher = None;
                 let secret = Auth::new(Keychain).credentials_for(account)?;
-                client = Arc::new(crate::jmap::Client::fastmail(secret.value)?);
+                client = Arc::new(crate::jmap::Client::connect(account, &secret)?);
                 refreshed = true;
                 continue;
             }

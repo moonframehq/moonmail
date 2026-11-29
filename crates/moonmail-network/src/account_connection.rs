@@ -6,7 +6,7 @@ pub fn check_account(account: &Account, secret: &LoginSecret) -> Result<()> {
     account.validate()?;
     tracing::debug!(provider = ?account.provider, transport = ?account.transport, "checking incoming mail connection");
     if account.transport == crate::Transport::Jmap {
-        crate::jmap::Client::fastmail(secret.value.clone())?.check_identity(&account.email)?;
+        crate::jmap::Client::connect(account, secret)?.check_identity(&account.email)?;
         return Ok(());
     }
     let incoming = RustImap::connect(account, secret)?;

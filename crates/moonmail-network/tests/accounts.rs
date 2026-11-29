@@ -145,3 +145,59 @@ fn malformed_or_duplicate_registry_is_never_silently_overwritten() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn generic_jmap_accounts_need_a_session_url_and_round_trip_through_the_registry() -> Result {
+    use moonmail_network::{JmapAuth, Provider, Transport};
+    let dir = tempfile::tempdir()?;
+    let mut account = Account::preset(Provider::Other, "me@example.org")?;
+    account.transport = Transport::Jmap;
+    // No IMAP or SMTP hosts are needed, but the session URL is.
+    assert!(account.validate().is_err());
+    account.jmap_url = "mail.example.org".into();
+    assert!(account.validate().is_err(), "unnormalized input is stored");
+    account.jmap_url = moonmail_network::jmap_session_url("mail.example.org")?;
+    account.validate()?;
+    assert_eq!(account.jmap_login(), "me@example.org");
+    account.jmap_auth = JmapAuth::Basic;
+    account.jmap_username = "mailbox-login".into();
+    assert_eq!(account.jmap_login(), "mailbox-login");
+    account.save(dir.path())?;
+    let saved = Account::load_for(dir.path(), &account.email)?.ok_or("missing")?;
+    assert_eq!(saved, account);
+    assert_eq!(
+        saved.jmap_session(),
+        "https://mail.example.org/.well-known/jmap"
+    );
+    // The JSON a person writes for `moonmail connect` reads the same way.
+    let written: Account = serde_json::from_str(
+        r#"{"email":"me@example.org","provider":"other","transport":"jmap",
+            "jmap_url":"https://mail.example.org/.well-known/jmap","jmap_auth":"basic",
+            "jmap_username":"mailbox-login"}"#,
+    )?;
+    written.validate()?;
+    for url in [
+        "http://mail.example.org/jmap",
+        "https://user:secret@mail.example.org/jmap",
+    ] {
+        account.jmap_url = url.into();
+        assert!(account.validate().is_err(), "{url}");
+    }
+    // Fastmail keeps its fixed session; other presets have no JMAP.
+    let mut fastmail = Account::fastmail("me@fastmail.com")?;
+    fastmail.transport = Transport::Jmap;
+    fastmail.validate()?;
+    fastmail.jmap_url = "https://evil.example/.well-known/jmap".into();
+    assert!(fastmail.validate().is_err());
+    let mut google = Account::preset(Provider::Google, "me@gmail.com")?;
+    google.transport = Transport::Jmap;
+    assert!(google.validate().is_err());
+    // IMAP accounts serialize without JMAP fields and reject stray ones.
+    let mut imap = Account::preset(Provider::Other, "me@example.org")?;
+    imap.imap_host = "imap.example.org".into();
+    imap.smtp_host = "smtp.example.org".into();
+    assert!(!serde_json::to_string(&imap)?.contains("jmap"));
+    imap.jmap_url = "https://mail.example.org/.well-known/jmap".into();
+    assert!(imap.validate().is_err());
+    Ok(())
+}
