@@ -66,6 +66,11 @@ where
     let item = archive.outbox_item(id)?;
     let account = Account::load_for(root, &item.account)?
         .ok_or(Error::Invalid("Reconnect the message's sending account"))?;
+    if account.offline {
+        return Err(Error::Invalid(
+            "This account is offline; take it online in Internet Accounts to send",
+        ));
+    }
     if item.account != account.email || item.state != "queued" {
         return Err(Error::Invalid(
             "Outbox account or state does not allow submission",

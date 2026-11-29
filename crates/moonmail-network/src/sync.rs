@@ -1,7 +1,7 @@
 use {
     crate::{
         Account, Auth, Error, IncomingMail, InventoryBatch, Keychain, Result, RustImap, ScanError,
-        ScanOutcome,
+        ScanOutcome, mailbox_schedule::Pass,
     },
     moonmail_mime::StalwartParser,
     moonmail_store::{Archive, FileBlobs, IncomingMessage},
@@ -66,10 +66,14 @@ pub fn synchronize_cancellable<I: IncomingMail>(
         progress,
         cancelled,
         || false,
+        &mut Pass::all(),
     )
     .map(|_| ())
 }
 
+// The schedule pass joins the existing closures; grouping them would reshape
+// every caller of this internal helper.
+#[allow(clippy::too_many_arguments)]
 fn synchronize_prioritized<I: IncomingMail>(
     incoming: &mut I,
     account: &Account,
@@ -78,6 +82,7 @@ fn synchronize_prioritized<I: IncomingMail>(
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
+    pass: &mut Pass<'_>,
 ) -> std::result::Result<Option<String>, SyncError<I::Error>> {
     check_cancel(&cancelled)?;
     let mut folders = incoming.folders().map_err(SyncError::Incoming)?;
@@ -131,6 +136,16 @@ fn synchronize_prioritized<I: IncomingMail>(
         if !folder.selectable || !archive.sync_enabled(mailbox)? {
             continue;
         }
+        // IDLE starts by refreshing INBOX, so it stays watched on passes
+        // that skip it for its schedule.
+        if folder.name.eq_ignore_ascii_case("INBOX")
+            && crate::mailbox_schedule::watch_inbox(account, &folder.name)
+        {
+            inbox_to_watch = Some(folder.name.clone());
+        }
+        if !pass.due(account, &folder.name) {
+            continue;
+        }
         let (missed, epoch) = sync_folder(
             incoming,
             account,
@@ -141,9 +156,7 @@ fn synchronize_prioritized<I: IncomingMail>(
             cancelled,
         )?;
         skipped += missed;
-        if folder.name.eq_ignore_ascii_case("INBOX") {
-            inbox_to_watch = Some(folder.name.clone());
-        }
+        pass.refreshed(&folder.name);
         if drafts == Some(mailbox) {
             match crate::remote_drafts::sync(
                 incoming,
@@ -359,6 +372,10 @@ where
     if accounts.is_empty() {
         return Err(Error::Invalid("Connect an account first"));
     }
+    let accounts: Vec<_> = accounts.into_iter().filter(|a| !a.offline).collect();
+    if accounts.is_empty() {
+        return Err(Error::Invalid("Every account is offline"));
+    }
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -445,10 +462,12 @@ where
         progress,
         cancelled,
         || false,
+        &mut Pass::all(),
     )
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_session(
     root: &Path,
     account: &Account,
@@ -457,6 +476,7 @@ pub(crate) fn sync_session(
     progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
+    pass: &mut Pass<'_>,
 ) -> Result<Option<String>> {
     let inbox_to_watch = synchronize_prioritized(
         incoming,
@@ -466,6 +486,7 @@ pub(crate) fn sync_session(
         progress,
         &cancelled,
         writes_waiting,
+        pass,
     )?;
     // A copy awaiting read-back stays pending; check each entry once per Sync.
     let mut checked = std::collections::BTreeSet::new();

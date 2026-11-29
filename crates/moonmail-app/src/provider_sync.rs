@@ -8,6 +8,8 @@ use {
 pub(super) struct Workers {
     accounts: BTreeMap<String, Connection>,
     retiring: Vec<(String, LiveAccount)>,
+    /// Accounts the user took offline: no worker runs for them.
+    offline: Vec<String>,
     paused: bool,
 }
 
@@ -54,6 +56,9 @@ impl Workers {
         minutes: u16,
     ) -> Result<()> {
         self.retiring.retain(|(_, worker)| !worker.finished());
+        let (offline, accounts): (Vec<_>, Vec<_>) =
+            accounts.into_iter().partition(|account| account.offline);
+        self.offline = offline.into_iter().map(|account| account.email).collect();
         for email in self.accounts.keys().cloned().collect::<Vec<_>>() {
             if self
                 .accounts
@@ -154,6 +159,11 @@ impl Workers {
         self.accounts
             .values()
             .map(|c| format!("{} · {}", c.account.email, c.label()))
+            .chain(
+                self.offline
+                    .iter()
+                    .map(|email| format!("{email} · Offline")),
+            )
             .collect()
     }
 
@@ -193,7 +203,11 @@ impl Mail {
         self.configure_workers()?;
         anyhow::ensure!(
             !self.workers.accounts.is_empty(),
-            "Connect an account first"
+            if self.workers.offline.is_empty() {
+                "Connect an account first"
+            } else {
+                "Every account is offline; take one online in Internet Accounts"
+            }
         );
         for connection in self.workers.accounts.values() {
             connection.worker.sync();

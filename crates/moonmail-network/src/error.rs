@@ -50,6 +50,8 @@ pub enum Error {
     Submission(#[from] crate::SubmitError),
     #[error("SMTP accepted the message, but saving its Sent copy failed; inspect Outbox and Sync")]
     SentCopyPending(#[source] Box<Error>),
+    #[error(transparent)]
+    Certificate(#[from] crate::CertificateError),
     #[error("{0}")]
     Invalid(&'static str),
 }

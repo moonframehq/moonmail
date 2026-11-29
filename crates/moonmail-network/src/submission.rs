@@ -163,11 +163,22 @@ impl SmtpSubmission {
             Some(connector) => connector,
             None => {
                 // HTTP and SMTP enable different rustls providers in the same binary.
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_platform_verifier()?
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()?;
+                // A pinned host must present exactly the pinned certificate.
+                let config = match self.account.certificate_pin(&self.account.smtp_host) {
+                    Some(pin) => builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(
+                            crate::certificate_trust::PinnedVerifier::new(
+                                &self.account.smtp_host,
+                                pin,
+                                provider,
+                            ),
+                        )),
+                    None => builder.with_platform_verifier()?,
+                }
                 .with_no_client_auth();
                 Arc::new(config).into()
             },
@@ -389,23 +400,36 @@ fn build_message(
     }
     let mut builder = mail_builder::MessageBuilder::new()
         .subject(draft.subject.as_str())
-        .message_id(format!("{}@moonmail.local", uuid::Uuid::new_v4()))
+        .message_id(crate::message_id::message_id(
+            draft
+                .identity
+                .as_ref()
+                .map_or(account.email.as_str(), |identity| identity.address.as_str()),
+        ))
         .text_body(draft.body.as_str());
     if let Some(identity) = &draft.identity {
         crate::validate_identity(identity)?;
+        // An unnamed identity for the account's own address takes the account's name.
+        let name = if identity.name.is_empty()
+            && crate::recipients::address_key(&identity.address)
+                == crate::recipients::address_key(&account.email)
+        {
+            account.name.as_str()
+        } else {
+            identity.name.as_str()
+        };
         builder = builder.from(mail_builder::headers::address::Address::new_address(
-            if identity.name.is_empty() {
-                None
-            } else {
-                Some(identity.name.as_str())
-            },
+            (!name.is_empty()).then_some(name),
             identity.address.as_str(),
         ));
         if !identity.reply_to.is_empty() {
             builder = builder.reply_to(identity.reply_to.as_str());
         }
     } else {
-        builder = builder.from(account.email.as_str());
+        builder = builder.from(mail_builder::headers::address::Address::new_address(
+            (!account.name.is_empty()).then_some(account.name.as_str()),
+            account.email.as_str(),
+        ));
     }
     builder = if to.is_empty() {
         builder.to(mail_builder::headers::address::Address::new_group(

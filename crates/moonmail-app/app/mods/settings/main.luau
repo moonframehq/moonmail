@@ -21,9 +21,25 @@ local function choose_provider(state, provider, account)
 		transport = account.transport or "imap",
 		sent_copy = account.sent_copy or "server",
 		jmap_url = account.jmap_url or "", jmap_auth = account.jmap_auth or "bearer", jmap_username = account.jmap_username or "",
+		name = if editing then account.name or "" else "", label = if editing then account.label or "" else "",
 	}
 	state.server_settings = provider == "other"
 	if provider == "microsoft" and not editing then state.server_config.smtp_host = microsoft_smtp(state.email) end
+end
+
+local function start_add_account(state)
+	state.add_account = true; state.provider_list = false; state.selected_provider = nil; state.manual_provider = false; state.email = ""; state.lookup_pending = false; state.lookup_note = nil; state.signing_in = false
+	state.server_settings = false; state.server_config = nil; state.editing_account = false
+end
+
+-- A mode change moves the port only while it is still the old mode's
+-- default (or empty); a port the user typed is never overwritten.
+local DEFAULT_PORTS = { imap = { implicit = "993", starttls = "143" }, smtp = { implicit = "465", starttls = "587" } }
+local function port_for_mode(kind, old_mode, new_mode, port)
+	local defaults = DEFAULT_PORTS[kind]
+	if not defaults or not defaults[new_mode] then return port end
+	if port == nil or port == "" or port == defaults[old_mode] then return defaults[new_mode] end
+	return port
 end
 
 local DEFAULTS = { interface_family = ".AppleSystemUIFont", list_family = "JetBrains Mono", font_size = "12", reader_family = "Helvetica", reader_size = "12", reader_renderer = "webkit", load_remote_images = false, threaded = false, mark_read = true, sync_minutes = "15", app_icon = "wax-seal", layout = "mail" }
@@ -112,10 +128,15 @@ return mod {
 			return state, { preview(state) }
 		elseif msg == "apply" then
 			return save(state)
-		elseif msg == "add-account" then
-			state.add_account = true; state.provider_list = false; state.selected_provider = nil; state.manual_provider = false; state.email = ""; state.lookup_pending = false; state.lookup_note = nil; state.signing_in = false
-			state.server_settings = false; state.server_config = nil; state.editing_account = false
-		elseif msg == "cancel-account" then state.add_account = false; state.lookup_pending = false
+		elseif msg == "add-account" then start_add_account(state)
+		elseif msg == "connect-first-account" then
+			-- The sidebar's "Connect an account…": Internet Accounts with Add Account open.
+			state.page = "account"; start_add_account(state)
+			return state, { { to = "app:window", msg = { open = "settings" } } }
+		elseif msg == "cancel-account" then
+			state.add_account = false; state.lookup_pending = false
+			-- Forget certificates fetched or trusted for the abandoned setup.
+			if state.selected_provider == "other" then return state, { { to = "provider:mail", msg = { action = "certificate_cancel" } } } end
 		elseif msg == "provider-list" then state.provider_list = not state.provider_list
 		elseif msg == "discover-account" then
 			if not string.match(state.email, "^[^%s@]+@[^%s@]+%.[^%s@]+$") then state.lookup_note = "Enter a valid email address."; return end
@@ -156,12 +177,19 @@ return mod {
 			elseif msg.edit_account then
 				state.add_account = true; state.editing_account = true; state.email = msg.edit_account.email; state.provider_list = false; state.lookup_pending = false; state.lookup_note = nil
 				choose_provider(state, msg.edit_account.provider, msg.edit_account)
+			elseif msg.account_details then
+				local account = msg.account_details
+				if state.details_account == account.email then state.details_account = nil
+				else state.details_account = account.email; state.details_name = account.name or ""; state.details_label = account.label or "" end
+			elseif msg.details_field then
+				if msg.details_field == "name" then state.details_name = msg.value elseif msg.details_field == "label" then state.details_label = msg.value end
 			elseif msg.account_field and state.server_config then
 				if state.server_config[msg.account_field] ~= nil then state.server_config[msg.account_field] = msg.value end
 			elseif msg.account_tls and state.server_config then
-				local key = msg.account_tls .. "_tls"
+				local key, port = msg.account_tls .. "_tls", msg.account_tls .. "_port"
+				local previous = state.server_config[key]
 				state.server_config[key] = msg.value
-				state.server_config[msg.account_tls .. "_port"] = if msg.account_tls == "imap" then (if msg.value == "implicit" then "993" else "143") else (if msg.value == "implicit" then "465" else "587")
+				state.server_config[port] = port_for_mode(msg.account_tls, previous, msg.value, state.server_config[port])
 			elseif msg.page then
 				-- Leaving Fonts drops a selection that was only being previewed.
 				if state.page == "fonts" and msg.page ~= "fonts" and state.dirty and not state.saved and state.stored then state.values = table.clone(state.stored); state.dirty = false end

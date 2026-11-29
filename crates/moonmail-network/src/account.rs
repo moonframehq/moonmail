@@ -1,7 +1,12 @@
 use {
     crate::{Error, Result},
     serde::{Deserialize, Serialize},
-    std::{collections::HashSet, fs, io::Write, path::Path},
+    std::{
+        collections::{BTreeMap, HashSet},
+        fs,
+        io::Write,
+        path::Path,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,24 @@ pub struct Account {
     /// Basic-authentication login. Empty means the account address.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jmap_username: String,
+    /// The sender's name in From when a draft has no explicit identity.
+    #[serde(default)]
+    pub name: String,
+    /// The account's description in the sidebar and Settings; empty shows the address.
+    #[serde(default)]
+    pub label: String,
+    /// An offline account keeps its local mail but starts no network work:
+    /// no sync, no IDLE, no sending.
+    #[serde(default)]
+    pub offline: bool,
+    /// Automatic refresh per mailbox name, in minutes; 0 refreshes it only on
+    /// an explicit Sync. Mailboxes not listed follow the account-wide interval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mailbox_schedules: BTreeMap<String, u16>,
+    /// Certificates the user chose to trust for this account although the
+    /// system does not. See `certificate_trust`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificate_pins: Vec<crate::CertificatePin>,
 }
 
 /// How a generic JMAP account authenticates its HTTP requests.
@@ -99,7 +122,7 @@ pub enum TlsMode {
 #[serde(untagged)]
 enum SavedAccounts {
     Collection { accounts: Vec<Account> },
-    Legacy(Account),
+    Legacy(Box<Account>),
 }
 
 const MAX_ACCOUNTS: usize = 32;
@@ -169,6 +192,11 @@ impl Account {
             jmap_url: String::new(),
             jmap_auth: JmapAuth::Bearer,
             jmap_username: String::new(),
+            name: String::new(),
+            label: String::new(),
+            offline: false,
+            mailbox_schedules: BTreeMap::new(),
+            certificate_pins: Vec::new(),
         })
     }
 
@@ -258,21 +286,21 @@ impl Account {
 
     fn validate_servers(&self) -> Result<()> {
         for host in [&self.imap_host, &self.smtp_host] {
-            if host.is_empty()
-                || host.len() > 253
-                || !host.split('.').all(|part| {
-                    !part.is_empty()
-                        && part.len() <= 63
-                        && !part.starts_with('-')
-                        && !part.ends_with('-')
-                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-            {
+            if !valid_host(host) {
                 return Err(Error::Invalid(
                     "Enter a server hostname, without a URL or port",
                 ));
             }
         }
+        for text in [&self.name, &self.label] {
+            if text.chars().count() > 128 || text.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "Names and descriptions are at most 128 characters on one line",
+                ));
+            }
+        }
+        crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
+        crate::certificate_trust::validate_pins(self)?;
         if self.imap_port == 0 || self.smtp_port == 0 {
             return Err(Error::Invalid("Server ports must be between 1 and 65535"));
         }
@@ -320,7 +348,7 @@ impl Account {
             Ok(bytes) => {
                 let accounts = match serde_json::from_slice(&bytes)? {
                     SavedAccounts::Collection { accounts } => accounts,
-                    SavedAccounts::Legacy(account) => vec![account],
+                    SavedAccounts::Legacy(account) => vec![*account],
                 };
                 Self::validate_accounts(&accounts)?;
                 Ok(accounts)
@@ -389,6 +417,19 @@ impl Account {
             .map_err(|error| error.error)?;
         Ok(())
     }
+}
+
+/// A DNS hostname: no URL, port, IP literal or empty label.
+pub(crate) fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 pub fn validate_address(address: &str) -> Result<()> {

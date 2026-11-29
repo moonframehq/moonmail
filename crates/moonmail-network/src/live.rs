@@ -8,7 +8,7 @@ use {
         path::{Path, PathBuf},
         sync::{
             Arc,
-            atomic::{AtomicU8, AtomicU16, Ordering},
+            atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
             mpsc,
         },
         thread::{self, JoinHandle},
@@ -38,6 +38,8 @@ pub enum LiveStatus {
 struct Control {
     command: Arc<AtomicU8>,
     minutes: AtomicU16,
+    /// The user asked for the next pass with Sync: it ignores mailbox schedules.
+    requested: AtomicBool,
     events: mpsc::Sender<LiveStatus>,
 }
 
@@ -63,8 +65,15 @@ impl LiveAccount {
     ) -> Result<Self> {
         let (events, receiver) = mpsc::channel();
         let control = Arc::new(Control {
-            command: Arc::new(AtomicU8::new(if minutes == 0 { NONE } else { SYNC })),
+            command: Arc::new(AtomicU8::new(
+                if crate::mailbox_schedule::wait(&account, minutes).is_none() {
+                    NONE
+                } else {
+                    SYNC
+                },
+            )),
             minutes: AtomicU16::new(minutes),
+            requested: AtomicBool::new(false),
             events,
         });
         let owner = control.clone();
@@ -88,6 +97,7 @@ impl LiveAccount {
         self.events.try_iter()
     }
     pub fn sync(&self) {
+        self.control.requested.store(true, Ordering::Release);
         self.signal(SYNC);
     }
     pub fn pause(&self) {
@@ -136,13 +146,14 @@ impl Control {
         let _ = self.events.send(status);
     }
     fn run(&self, root: &Path, account: &Account, connect: impl Fn(&Account) -> Result<RustImap>) {
-        if self.minutes.load(Ordering::Acquire) == 0 {
+        if crate::mailbox_schedule::wait(account, self.minutes.load(Ordering::Acquire)).is_none() {
             self.emit(LiveStatus::Manual);
             while self.command() == NONE {
                 thread::park();
             }
         }
         let mut failures = 0u32;
+        let mut refreshes = crate::mailbox_schedule::Refreshes::default();
         loop {
             match self.command() {
                 STOP => return,
@@ -156,7 +167,9 @@ impl Control {
                 SYNC => failures = 0,
                 _ => {},
             }
-            if let Err(error) = self.connected(root, account, &connect, &mut failures) {
+            if let Err(error) =
+                self.connected(root, account, &connect, &mut failures, &mut refreshes)
+            {
                 if self.command() >= PAUSE {
                     continue;
                 }
@@ -255,6 +268,7 @@ impl Control {
         account: &Account,
         connect: &impl Fn(&Account) -> Result<RustImap>,
         failures: &mut u32,
+        refreshes: &mut crate::mailbox_schedule::Refreshes,
     ) -> Result<()> {
         self.command
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
@@ -265,6 +279,7 @@ impl Control {
             return Ok(());
         }
         self.emit(LiveStatus::Syncing);
+        let mut first = true;
         if account.transport == crate::Transport::Jmap {
             return self.connected_jmap(root, account, failures);
         }
@@ -281,10 +296,21 @@ impl Control {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                     (c < PAUSE).then_some(NONE)
                 });
-            if command.is_err() {
+            let Ok(previous) = command else {
                 return Ok(());
-            }
+            };
             self.emit(LiveStatus::Syncing);
+            let requested = self.requested.swap(false, Ordering::AcqRel);
+            // Nothing woke the worker but its wait ending: a timer pass.
+            let trigger = if requested {
+                crate::mailbox_schedule::Trigger::Requested
+            } else if previous == NONE && !first {
+                crate::mailbox_schedule::Trigger::Timer
+            } else {
+                crate::mailbox_schedule::Trigger::Other
+            };
+            first = false;
+            let minutes = self.minutes.load(Ordering::Acquire);
             let result = crate::sync::sync_session(
                 root,
                 account,
@@ -293,8 +319,13 @@ impl Control {
                 |_| {},
                 || self.command() >= PAUSE,
                 || self.command() == FLUSH,
+                &mut crate::mailbox_schedule::Pass::scheduled(refreshes, trigger, minutes),
             );
             if matches!(result, Err(Error::Cancelled)) {
+                // The interrupted Sync still owes the user a complete pass.
+                if requested {
+                    self.requested.store(true, Ordering::Release);
+                }
                 continue;
             }
             let inbox_to_watch = result?;
@@ -309,14 +340,13 @@ impl Control {
             }
             *failures = 0;
             let minutes = self.minutes.load(Ordering::Acquire);
-            if minutes == 0 {
+            let Some(interval) = crate::mailbox_schedule::wait(account, minutes) else {
                 self.emit(LiveStatus::Manual);
                 while self.command() == NONE {
                     thread::park();
                 }
                 continue;
-            }
-            let interval = Duration::from_secs(u64::from(minutes) * 60);
+            };
             if idle && let Some(inbox) = inbox_to_watch {
                 let end = Instant::now() + interval;
                 while self.command() == NONE && Instant::now() < end {

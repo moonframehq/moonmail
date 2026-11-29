@@ -152,7 +152,7 @@ pub(crate) fn sync<I: IncomingMail>(
             break;
         };
         after = revision;
-        let message_id = format!("{}@moonmail.local", uuid::Uuid::new_v4());
+        let message_id = crate::message_id::message_id(draft.sender());
         let raw = match encode(&draft, &message_id, &attachments) {
             Ok(raw) => raw,
             Err(error) => {

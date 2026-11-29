@@ -290,16 +290,31 @@ to edit the app. Development UI changes reload in the running window.
 
 ## Connect email accounts
 
-Use **Settings → Internet Accounts → Add Account…**, enter an email address,
+Use **Settings → Internet Accounts → Add Account…** (or **Connect an account…** in
+the sidebar before any account exists), enter an email address,
 then **Continue**. Moonmail recognizes common provider domains and checks DNS MX
 records for custom domains using the system resolver. You can also **choose from
-a list** for custom domains. Presets cover Fastmail, Gmail/Google Workspace,
+a list** for custom domains; **Other Mail Account** stays below the scrolling list. Presets cover Fastmail, Gmail/Google Workspace,
 Microsoft 365/Outlook, iCloud, Yahoo, and AOL. **Other Mail Account** accepts your
 IMAP/SMTP hosts, ports, separate login usernames, and implicit TLS or required
-STARTTLS, or a JMAP server (see [JMAP servers](#jmap-servers)). Both services
-must authenticate before an account is registered.
-**Check** verifies a connected account without sending mail; **Reconnect…** updates
-its credentials/settings. The offline demo never connects.
+STARTTLS, or a JMAP server (see [JMAP servers](#jmap-servers)). Choosing TLS or STARTTLS moves a port only while it is still the other
+mode's default (993/143, 465/587); a port you typed is kept. Both services must
+authenticate before an account is registered.
+Enter **Your name** (the From display name, so mail goes out as
+`Alice Example <alice@example.org>` rather than a bare address) and an optional
+**Description**, shown in the sidebar and Settings instead of the provider name.
+An unnamed identity for the account's own address also uses this name.
+**Check** verifies a connected account without sending mail; **Details…** edits the
+name and description, takes the account offline, and lists certificate exceptions,
+without signing in again; **Reconnect…** updates its credentials/settings. The
+offline demo never connects.
+
+**Take Offline** pauses all network work for one account and is saved with it:
+no sync, IDLE, polling or sending (Send leaves the message queued in Outbox) until
+**Take Online**. Its local mail, drafts and search stay available.
+
+Outgoing Message-IDs use the sending address's domain
+(`<random-uuid@example.org>`); an alias uses its own domain.
 
 ### Gmail and Google Workspace
 
@@ -331,7 +346,12 @@ Drafts stay local until submission.
 
 Move & folders → Manage folders lists every discovered folder. Pause sync to keep a folder in
 the tree with its last local contents. Enable sync to refresh it on the next
-run. Newly discovered Gmail Important folders start paused. All Mail starts
+run. **Sync: …** sets an IMAP folder's synchronization schedule (click to cycle):
+the account interval from Settings › Synchronization, every 1, 5, 15 or 60
+minutes, or **Manual only**. The worker wakes for the shortest schedule, and an
+automatic pass refreshes only the folders that are due; a manual INBOX is not
+watched with IDLE. **Sync** always refreshes every enabled folder. Schedules are
+saved with the account; JMAP synchronizes the whole account and ignores them. Newly discovered Gmail Important folders start paused. All Mail starts
 enabled so archived mail remains available.
 
 Gmail inventory requests the message ID, thread ID and labels together. A
@@ -357,8 +377,21 @@ See [Microsoft mail OAuth](https://learn.microsoft.com/en-us/exchange/client-dev
 
 iCloud, Yahoo, and AOL use their provider-issued app passwords. Custom servers use
 **Connect with password…**; leave a username blank to use the account email.
-Both services currently share one password. Plaintext and unverified TLS are not
-offered. OAuth accounts use their provider's fixed preset endpoints and usernames.
+Both services currently share one password. Plaintext is not offered. OAuth
+accounts use their provider's fixed preset endpoints and usernames.
+
+When a custom server's certificate is not trusted by macOS (for example a
+self-signed certificate on your own server), the connection fails before any
+password is sent and the dialog offers **Show Certificate…**. It shows each
+server's subject, issuer, names, validity and SHA-256 fingerprint, and why macOS
+refused it. **Trust This Certificate for This Account** stores a pin: that account
+then accepts exactly that certificate from that host, over TLS or STARTTLS as
+configured, with the handshake signature still checked. Any other certificate from
+the host fails, even one macOS would trust, until you remove the exception in
+**Details…**. Exceptions are per account and per host, only for IMAP/SMTP Other Mail
+Accounts, and never relax TLS to plaintext. The pin is not checked for expiry: you
+trusted those exact bytes. Connections made with explicit test trust roots
+(`connect_with_tls`, `submit_with_tls`) do not consult pins.
 
 CLI equivalents (close the GUI first):
 
@@ -447,6 +480,16 @@ requires reconnecting rather than risking reuse of a rotated refresh token.
 Google refresh preserves an existing refresh token when the response omits one;
 Microsoft rotations are persisted. Microsoft Disconnect removes the local grant;
 manage server-side application consent in your Microsoft account separately.
+Keychain items (service `dev.moonmail.account`) trust the app that created them
+by its code signature. `just bundle` signs ad hoc, and an ad-hoc signature (its
+cdhash) changes with every build. A new build cannot read an item an earlier build
+or `just run` created, so macOS asks for your login keychain password; choose
+**Always Allow** to add this build. Saving over such an item succeeds silently
+but keeps the old access list, so this prompt can appear right after Add Account
+when the address was connected by an earlier build. To avoid it across rebuilds,
+sign with a stable identity: `just bundle "" "Apple Development: …"` (any
+code-signing identity from `security find-identity -p codesigning`), or delete the
+old item in Keychain Access before connecting.
 Authentication operations share a per-Keychain-account lock across archives and
 processes. Contending operations fail before reading or changing credentials;
 retry after the other operation completes. Lock files live in

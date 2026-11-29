@@ -73,6 +73,7 @@ toml                     = "1"
 tracing                  = "0.1"
 url                      = "2"
 uuid                     = { features = ["v4"], version = "1" }
+x509-parser              = { default-features = false, version = "0.18" }
 
 [workspace.lints.rust]
 unsafe_code           = "deny"

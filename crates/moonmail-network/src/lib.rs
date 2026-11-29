@@ -2,6 +2,8 @@
 mod account;
 mod account_connection;
 mod auth;
+mod certificate_probe;
+mod certificate_trust;
 mod composition;
 mod credentials;
 mod delivery;
@@ -26,6 +28,8 @@ mod jmap_sync;
 mod jmap_writes;
 mod keywords;
 mod live;
+mod mailbox_schedule;
+mod message_id;
 mod moves;
 mod recipients;
 mod remote_drafts;
@@ -38,10 +42,16 @@ pub use {
     account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
     account_connection::check_account,
     auth::{Auth, AuthError, LoginSecret, oauth_bearer},
+    certificate_probe::{CertificateDetails, probe_certificates},
+    certificate_trust::{
+        CertificateError, CertificatePin, certificate_refused, fingerprint,
+        smtp_certificate_refused,
+    },
     composition::{ReplyMode, compose_reply, compose_reply_with_identities},
     credentials::{CredentialStore, Keychain, KeychainError},
     delivery::{
-        DeliveryError, DeliveryResult, send_queued, send_queued_with, send_smtp_with, transmit_queued,
+        DeliveryError, DeliveryResult, send_queued, send_queued_with, send_smtp_with,
+        transmit_queued,
     },
     error::{Error, Result},
     forwarding::compose_forward,
@@ -53,6 +63,7 @@ pub use {
     },
     jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},
+    mailbox_schedule::MAX_MINUTES as MAX_SCHEDULE_MINUTES,
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
     sent_verification::{SentCopyCheck, check_sent_copy, repair_sent_copy, verify_sent_copy},

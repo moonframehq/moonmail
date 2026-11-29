@@ -1275,7 +1275,7 @@ fn queue_only_restoration_and_cancellation_preserve_other_drafts_without_network
     Ok(())
 }
 
-fn bundled_workspace() -> Result<Workspace> {
+pub(super) fn bundled_workspace() -> Result<Workspace> {
     let metadata = std::process::Command::new("cargo")
         .args(["metadata", "--locked", "--format-version=1"])
         .output()?;

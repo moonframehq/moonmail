@@ -16,6 +16,8 @@ use {
     },
 };
 
+#[path = "provider_account_settings.rs"]
+mod account_settings;
 #[path = "provider_accounts.rs"]
 mod accounts;
 #[path = "provider_attachments.rs"]
@@ -76,6 +78,10 @@ mod relationship_tests;
 enum Event {
     Progress(String),
     Done(std::result::Result<(), String>),
+    /// Setup failed on a certificate the system refused.
+    CertificateRefused,
+    /// Certificates fetched for the account being set up.
+    Certificates(String, Vec<moonmail_network::CertificateDetails>),
 }
 
 pub struct Mail {
@@ -117,6 +123,7 @@ pub struct Mail {
     rule_before: Option<i64>,
     rule_preview: Option<serde_json::Value>,
     identity_new_id: String,
+    certificates: account_settings::Certificates,
     identity_account: Option<String>,
     job: Option<Receiver<Event>>,
     workers: sync::Workers,
@@ -189,6 +196,7 @@ impl Mail {
             rule_before: None,
             rule_preview: None,
             identity_new_id: uuid::Uuid::new_v4().to_string(),
+            certificates: Default::default(),
             identity_account: None,
             job: None,
             workers: sync::Workers::default(),
@@ -401,6 +409,7 @@ impl Mail {
         snapshot["outbox_more"] = json!(outbox.next.is_some());
         self.outside_snapshot(&mut snapshot)?;
         self.sender_snapshot(&mut snapshot)?;
+        self.certificates.snapshot(&mut snapshot);
         if let Some(rows) = snapshot["drafts"]["rows"].as_array_mut() {
             for row in rows {
                 row["updated_label"] = json!(reader::date_label(
@@ -1224,6 +1233,10 @@ impl Mail {
             "login" | "account_password" | "account_check" | "oauth_client_import" => {
                 self.handle_account(&action, &message)?
             },
+            "account_update" | "account_offline" | "mailbox_schedule" | "certificate_probe"
+            | "certificate_trust" | "certificate_cancel" | "certificate_forget" => {
+                self.handle_account_settings(&action, &message)?
+            },
             "disconnect" => {
                 let email = text("account");
                 let account =
@@ -1401,6 +1414,8 @@ impl Native for Mail {
                 changed = true;
                 match event {
                     Event::Progress(status) => self.status = status,
+                    Event::CertificateRefused => self.certificates.refused(),
+                    Event::Certificates(email, found) => self.certificates.found(email, found),
                     Event::Done(result) => {
                         done = true;
                         match result {
@@ -1514,6 +1529,9 @@ impl Native for Mail {
     }
 }
 
+#[cfg(test)]
+#[path = "provider_account_setup_tests.rs"]
+mod account_setup_tests;
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;

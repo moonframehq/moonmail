@@ -52,7 +52,14 @@ impl Mail {
         for account in accounts {
             let current = draft
                 .is_some_and(|draft| draft.account == account.email && draft.identity.is_none());
-            choices.push(json!({"account":account.email,"identity":"","label":account.email,"current":current}));
+            let label = if account.name.is_empty() {
+                account.email.clone()
+            } else {
+                format!("{} <{}>", account.name, account.email)
+            };
+            choices.push(
+                json!({"account":account.email,"identity":"","label":label,"current":current}),
+            );
             for identity in self.archive()?.identities(&account.email)? {
                 let current = draft.is_some_and(|draft| {
                     draft.account == account.email

@@ -321,7 +321,13 @@ impl imap::Authenticator for Bearer {
 
 impl RustImap {
     pub fn connect(account: &Account, secret: &LoginSecret) -> Result<Self> {
-        Self::connect_with_tls(account, secret, &native_tls::TlsConnector::new()?)
+        // A pinned host skips system trust; connect_with_tls then requires the pin.
+        let connector = if account.certificate_pin(&account.imap_host).is_some() {
+            crate::certificate_trust::pinned_imap_connector()?
+        } else {
+            native_tls::TlsConnector::new()?
+        };
+        Self::connect_with_tls(account, secret, &connector)
     }
 
     /// Connect with caller-supplied trust roots (for private servers and fixtures).
@@ -361,9 +367,18 @@ impl RustImap {
         } else {
             socket
         };
-        let tls = connector
-            .connect(&account.imap_host, socket)
-            .map_err(|_| Error::Invalid("IMAP TLS handshake failed"))?;
+        let tls = connector.connect(&account.imap_host, socket).map_err(|_| {
+            crate::CertificateError::Handshake {
+                host: account.imap_host.clone(),
+                port: account.imap_port,
+            }
+        })?;
+        // Before the greeting or any credential: a pinned host must present
+        // exactly the pinned certificate.
+        if let Some(pin) = account.certificate_pin(&account.imap_host) {
+            let presented = tls.peer_certificate()?.map(|c| c.to_der()).transpose()?;
+            crate::certificate_trust::check_pin(&account.imap_host, pin, presented.as_deref())?;
+        }
         let wire = crate::idle::IdleStream::new(tls);
         let mut client = imap::Client::new(wire.clone());
         if !greeted {

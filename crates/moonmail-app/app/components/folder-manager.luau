@@ -1,3 +1,4 @@
+local schedule = use "mailbox-schedule"
 local function build(props)
 	local state, mail = props.state, props.mail
 	local account = state.folder_account or mail.account or (if mail.demo then "you@example.com" else "local")
@@ -9,9 +10,9 @@ local function build(props)
 		if not known[value] then known[value] = true; table.insert(accounts, value) end
 	end
 	table.sort(accounts)
-	local imap = false
+	local imap, account_config = false, nil
 	for _, config in mail.account_details or {} do
-		if config.email == account then imap = config.transport ~= "jmap"; break end
+		if config.email == account then imap = config.transport ~= "jmap"; account_config = config; break end
 	end
 	local choices = {}
 	for _, value in accounts do table.insert(choices, ui.button { label = value, small = true, msg = { folder_account = value }, variant = if value == account then "primary" else "ghost" }) end
@@ -38,6 +39,7 @@ local function build(props)
 		table.insert(items, ui.row { padding = "small", shrink = false, align = "center",
 			ui.column { grow = true, ui.text { folder.name, weight = "semibold", truncate = true }, ui.text { tostring(folder.total) .. " downloaded messages" .. (if not folder.selectable then " · structural folder" else ""), tone = "muted", size = "small" } },
 			if imap and folder.selectable and not mail.demo then ui.button { label = if folder.sync_enabled then "Pause sync" else "Enable sync", small = true, msg = { action = "folder_sync", account = account, id = folder.id, enabled = not folder.sync_enabled } } else nil,
+			if imap and folder.selectable and not mail.demo then schedule { config = account_config, folder = folder } else nil,
 			ui.button { label = "Rename…", small = true, disabled = string.lower(folder.name) == "inbox", msg = { folder_edit = folder, mode = "rename" } },
 			ui.button { label = "Delete…", small = true, disabled = string.lower(folder.name) == "inbox", msg = { folder_edit = folder, mode = "delete" } },
 		})

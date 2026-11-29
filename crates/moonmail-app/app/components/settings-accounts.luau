@@ -13,6 +13,7 @@ local function find_provider(id)
 	for _, provider in PROVIDERS do if provider.id == id then return provider end end
 	return PROVIDERS[#PROVIDERS]
 end
+local certificates = use "account-certificates"
 local function badge(icon, color)
 	return ui.row { width = 34, height = 34, shrink = false, align = "center", justify = "center", style = { background = color, radius = 8 }, ui.icon { name = icon, style = { color = "#ffffff" } } }
 end
@@ -24,27 +25,51 @@ return component {
 		local state, mail = props.state, props.mail
 		local valid = string.match(state.email, "^[^%s@]+@[^%s@]+%.[^%s@]+$") ~= nil
 		local selected
-		local providers = {}
+		local providers, other_row = {}, nil
 		for _, provider in PROVIDERS do
 			if state.selected_provider == provider.id then selected = provider end
-			table.insert(providers, ui.row { class = "mm-provider-row", height = 52, align = "center", selected = state.selected_provider == provider.id, msg = { provider = provider.id }, to = "settings",
+			local row = ui.row { class = "mm-provider-row", height = 52, align = "center", selected = state.selected_provider == provider.id, msg = { provider = provider.id }, to = "settings",
 				badge(provider.icon, provider.color),
 				ui.column { grow = true, gap = "none", ui.text { provider.name, weight = "medium" }, ui.text { provider.detail, size = "small", tone = "muted" } },
 				ui.icon { name = if state.selected_provider == provider.id then "check" else "chevron-right", size = "small", tone = "muted" },
-			})
+			}
+			-- Other Mail Account stays pinned below the list, never scrolled away.
+			if provider.id == "other" then other_row = row else table.insert(providers, row) end
 		end
 		local busy = mail.busy or state.signing_in
 		local can_connect = selected and valid and not busy and not mail.demo
 		local accounts = {}
 		for _, account in mail.account_details or {} do
 			local provider = find_provider(account.provider)
+			local title = if account.label and account.label ~= "" then account.label else provider.name
+			local sender = if account.name and account.name ~= "" then account.name .. " <" .. account.email .. ">" else account.email
+			local usage = if account.offline then "Offline · no sync or sending" elseif account.email == mail.account then "Default for new messages" else "Available in the From menu"
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
-				badge(provider.icon, provider.color), ui.column { grow = true, gap = "small", ui.text { provider.name, weight = "semibold" }, ui.text { account.email, tone = "muted" }, ui.text { if account.email == mail.account then "Default for new messages" else "Available in the From menu", tone = "muted", size = "small" } },
+				badge(provider.icon, if account.offline then "#8b929b" else provider.color), ui.column { grow = true, gap = "small", ui.text { title, weight = "semibold" }, ui.text { sender, tone = "muted" }, ui.text { usage, tone = "muted", size = "small" } },
 				ui.column { gap = "small", align = "end",
-					ui.row { ui.button { label = "Check", small = true, msg = { action = "account_check", account = account.email }, to = "provider:mail", disabled = busy or mail.demo }, ui.button { label = "Reconnect…", small = true, msg = { edit_account = account }, to = "settings", disabled = busy or mail.demo } },
+					ui.row { ui.button { label = "Check", small = true, msg = { action = "account_check", account = account.email }, to = "provider:mail", disabled = busy or mail.demo or account.offline }, ui.button { label = "Details…", small = true, msg = { account_details = account }, to = "settings", disabled = mail.demo }, ui.button { label = "Reconnect…", small = true, msg = { edit_account = account }, to = "settings", disabled = busy or mail.demo } },
 					ui.button { label = "Disconnect", small = true, variant = "ghost", msg = { action = "disconnect", account = account.email }, to = "provider:mail", disabled = busy or mail.demo },
 				},
 			})
+			if state.details_account == account.email then
+				local pins = {}
+				for _, pin in account.certificate_pins or {} do
+					table.insert(pins, ui.row { align = "center", gap = "small",
+						ui.column { grow = true, gap = "none", ui.text { "Trusted certificate · " .. pin.host, size = "small" }, ui.text { "SHA-256 " .. pin.sha256, tone = "muted", size = "small" } },
+						ui.button { label = "Remove", small = true, variant = "ghost", msg = { action = "certificate_forget", account = account.email, host = pin.host }, to = "provider:mail", disabled = busy },
+					})
+				end
+				table.insert(accounts, ui.column { class = "mm-account-details", gap = "small",
+					ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-details-name", value = state.details_name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { details_field = "name" }, to = "settings" } },
+					ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Description" } }, ui.input { id = "account-details-label", value = state.details_label or "", placeholder = provider.name, grow = true, change = { details_field = "label" }, to = "settings" } },
+					ui.row { justify = "end", gap = "small",
+						ui.button { label = if account.offline then "Take Online" else "Take Offline", small = true, msg = { action = "account_offline", account = account.email, offline = not account.offline }, to = "provider:mail", disabled = busy },
+						ui.button { label = "Save", small = true, variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "" }, to = "provider:mail", disabled = busy },
+					},
+					ui.text { "Offline keeps this account’s local mail and drafts but stops its sync, IDLE and sending until you take it online.", tone = "muted", size = "small" },
+					if #pins > 0 then ui.column { gap = "small", table.unpack(pins) } else nil,
+				})
+			end
 		end
 		for _, vault in mail.msgvault_accounts or {} do
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
@@ -59,7 +84,7 @@ return component {
 			ui.row { justify = "end", ui.button { label = "Find msgvault Accounts", small = true, variant = "ghost", msg = { action = "msgvault_restore" }, to = "provider:mail", disabled = busy or mail.demo }, ui.button { label = "Add Account…", msg = "add-account", to = "settings", disabled = busy or mail.demo } },
 			ui.text { "Choose a sending account in the composer’s From menu. Passwords and OAuth tokens stay in macOS Keychain.", class = "mm-caption" },
 			if mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
-			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 590 elseif state.provider_list then 540 elseif selected then 440 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
+			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 700 elseif state.provider_list then 640 elseif selected then 540 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
 				buttons = { { label = if busy then "Close" else "Cancel", msg = "cancel-account" } },
 				ui.column { class = "mm-add-account", gap = "small",
 					ui.text { "Enter your email address", weight = "semibold" },
@@ -72,6 +97,8 @@ return component {
 					if selected then ui.column { class = "mm-account-result",
 						ui.row { align = "center", badge(selected.icon, selected.color), ui.text { selected.name, weight = "semibold", size = "large" } },
 						ui.text { if selected.id == "fastmail" and (state.server_config or {}).transport == "jmap" then "Sync and send through Fastmail JMAP. Sign in with Fastmail or enter an API token with mail and submission access." elseif selected.id == "google" then "Read and reply through Gmail’s IMAP and SMTP services. Labels appear as mailboxes; All Mail is your archive." elseif selected.id == "microsoft" then "For accounts with IMAP and SMTP AUTH enabled. Uses delegated browser sign-in, not Exchange/EWS." elseif selected.id == "other" and (state.server_config or {}).transport == "jmap" then "Sync and send through your JMAP server. Moonmail checks its session, Mail and Submission capabilities, and your sending identity before connecting." elseif selected.id == "other" then "Enter your server settings below. Moonmail verifies IMAP and SMTP before connecting." else "Use browser sign-in where available, or enter an app password in a native secure dialog. Both mail services are checked before connecting.", tone = "muted", size = "small" },
+						ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-name", value = (state.server_config or {}).name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { account_field = "name" }, to = "settings", disabled = busy } },
+						ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Description" } }, ui.input { id = "account-label", value = (state.server_config or {}).label or "", placeholder = selected.name, grow = true, change = { account_field = "label" }, to = "settings", disabled = busy } },
 						if selected.client then ui.column { gap = "small",
 							ui.text { if selected.id == "google" then "Use Sign in with Google if your build includes a desktop client, or import your own." else "Import a registered desktop OAuth client once for this Mac.", tone = "muted", size = "small" },
 							ui.row { ui.button { label = "Import OAuth client…", small = true, msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo } },
@@ -82,8 +109,15 @@ return component {
 						},
 						ui.button { label = if state.server_settings then "Hide server settings" else "Server settings…", small = true, variant = "ghost", msg = "server-settings", to = "settings", disabled = busy },
 						if state.server_settings then servers { provider = selected.id, config = state.server_config, email = state.email } else nil,
+						if selected.id == "other" then certificates { mail = mail, email = state.email, config = state.server_config, busy = busy } else nil,
 					} else nil,
-					if state.provider_list then ui.column { gap = "small", ui.text { "Choose your provider", weight = "semibold" }, ui.column { class = "mm-group", height = 260, scroll = true, table.unpack(providers) } } else nil,
+					if state.provider_list then ui.column { gap = "small",
+						ui.text { "Choose your provider", weight = "semibold" },
+						ui.column { class = "mm-group", height = 260, scroll = true, table.unpack(providers) },
+						-- Moonframe's scrollbar shows only while scrolling, so say that the list scrolls.
+						if #providers * 52 > 260 then ui.row { class = "mm-scroll-hint", align = "center", gap = "small", ui.icon { name = "chevron-down", size = "small", tone = "muted" }, ui.text { "Scroll for more providers", tone = "muted", size = "small" } } else nil,
+						ui.column { class = "mm-group", shrink = false, other_row },
+					} else nil,
 					if mail.demo then ui.text { "You’re in the offline demo. Run Moonmail with just run to connect an account.", tone = "muted", size = "small" } else nil,
 					if not mail.demo and mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
 					if mail.error and mail.error ~= "" then ui.text { mail.error, tone = "danger", size = "small" } else nil,
@@ -95,6 +129,7 @@ return component {
 		[".mm-account-row"] = { padding = { 12, 14 }, gap = 12 },
 		[".mm-account-empty"] = { padding = { 36, 20 }, gap = 14 },
 		[".mm-add-account"] = { padding = { 8, 10, 14, 10 }, gap = 16 },
+		[".mm-account-details"] = { padding = { 4, 14, 14, 60 } },
 		[".mm-provider-row"] = { padding = { 8, 12 }, gap = 12, border = "bottom", border_color = "foreground/8" },
 		[".mm-provider-row:hover"] = { background = "foreground/5" },
 		[".mm-provider-row:selected"] = { background = "accent/10" },

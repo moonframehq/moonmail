@@ -229,9 +229,11 @@ local folder_colors = { INBOX = "accent", Inbox = "accent", Sent = "accent", ["S
 local folder_badges = { INBOX = "#3478f6", Inbox = "#3478f6", Sent = "#3894ef", ["Sent Mail"] = "#3894ef", Archive = "#8b929b", Drafts = "#8b929b", Junk = "#8b929b", Spam = "#8b929b", Trash = "#8b929b" }
 
 -- msgvault mirrors are named "msgvault ADDRESS"; keep the source visible when truncated.
+-- An account's description from Internet Accounts, when it has one.
+local account_names = {}
 local function account_label(account)
 	local address = string.match(account, "^msgvault (.+)$")
-	return if address then "msgvault · " .. address else account
+	return if address then "msgvault · " .. address else account_names[account] or account
 end
 
 local function account_icon(account)
@@ -408,6 +410,7 @@ return mod {
 		if msg == "compose" or msg == "reply" or msg == "reply_all" or msg == "forward" or msg == "forward_text" then
 			return state, { { to = "provider:mail", msg = { action = msg } } }
 		elseif msg == "settings" then return state, { { to = "settings", msg = "open" } }
+		elseif msg == "connect-first-account" then return state, { { to = "settings", msg = "connect-first-account" } }
 		elseif msg == "toggle-sidebar" then state.sidebar_hidden = not state.sidebar_hidden
 		elseif msg == "toggle-agent" then state.agent_open = not state.agent_open
 		elseif msg == "outbox" then
@@ -500,6 +503,8 @@ return mod {
 	end,
 	view = function(state, app)
 		local mail = app.mail or {}
+		account_names = {}
+		for _, account in mail.account_details or {} do if account.label and account.label ~= "" then account_names[account.email] = account.label end end
 		ROW = math.max(22, ((mail.preferences or {}).font_size or 12) + 10)
 		local outgoing = state.pane == "outbox"
 		local selected = if outgoing then nil else mail.selected
@@ -551,7 +556,7 @@ return mod {
 		local sources = table.clone(mail.folder_tree or {})
 		for _, source in sources do source.icon = account_icon(source.name) end
 		folder_nodes(layout, row_height, sidebar, sources, state, mail, 0, false)
-		if #sources == 0 then table.insert(sidebar, mailbox_row(layout, row_height, "Connect an account…", "at-sign", "muted-foreground", nil, nil, state.pane == "settings", "settings")) end
+		if #sources == 0 then table.insert(sidebar, mailbox_row(layout, row_height, "Connect an account…", "at-sign", "muted-foreground", nil, nil, state.pane == "settings", "connect-first-account")) end
 		local related = table.clone((mail.related or {}).rows or {})
 		if mail.related and mail.related.anchor then table.insert(related, 1, mail.related.anchor) end
 		local reader
