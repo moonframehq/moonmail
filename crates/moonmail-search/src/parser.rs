@@ -185,6 +185,7 @@ fn term(text: &str, colon: Option<usize>) -> Result<P, QueryError> {
                 .ok_or(QueryError("invalid IMAP keyword atom"));
         },
         "tag" => return Ok(P::Tag(value.into())),
+        "list" => return Ok(P::List(value.into())),
         "is" => {
             return match value {
                 "unread" => Ok(P::Unread),

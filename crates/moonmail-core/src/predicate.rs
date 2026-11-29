@@ -39,6 +39,10 @@ pub enum MailPredicate {
     Keyword(String),
     /// Exact account-local friendly label on any live occurrence.
     Tag(String),
+    /// Mailing list identifier from the List-Id header (RFC 2919), matched
+    /// case-insensitively against the angle-bracketed id, such as
+    /// `dev.lists.example.org`. Recorded at ingest; never read from bodies.
+    List(String),
     Unread,
     Starred,
     After(i64),

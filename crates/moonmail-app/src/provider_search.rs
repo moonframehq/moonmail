@@ -37,7 +37,9 @@ impl Mail {
         self.collapsed_branches.clear();
         self.expanded.clear();
         self.checked.clear();
-        self.refresh()
+        self.refresh()?;
+        self.retarget_reader();
+        Ok(())
     }
     pub(super) fn handle_search(&mut self, action: &str, message: &Data) -> Result<()> {
         let id = || {

@@ -68,8 +68,8 @@ local function link_row(title, value, msg)
 		ui.text { title }, ui.spacer {}, ui.text { value, tone = "muted" }, ui.icon { name = "chevron-right", size = "small", tone = "muted" },
 	}
 end
-local function switch(on, msg)
-	return ui.row { class = "mm-switch", selected = on, width = 38, height = 22, shrink = false, align = "center", justify = if on then "end" else "start", msg = msg,
+local function switch(on, msg, to)
+	return ui.row { class = "mm-switch", selected = on, width = 38, height = 22, shrink = false, align = "center", justify = if on then "end" else "start", msg = msg, to = to,
 		ui.row { class = "mm-switch-knob", width = 18, height = 18, shrink = false } }
 end
 local function segmented(options, current, to, width, field)
@@ -226,6 +226,7 @@ return mod {
 	view = function(state, app)
 		local mail = app.mail or {}
 		local v = state.values
+		local badges = (mail.preferences or {}).badges or {}
 		local mode = (app.appearance or {}).mode or "system"
 		-- The sidebar runs to the window's top edge: its first row is the title
 		-- bar the traffic lights sit in.
@@ -279,6 +280,12 @@ return mod {
 					row("Group messages into threads", "Expand a conversation using its disclosure arrow.", switch(v.threaded, { toggle = "threaded" })),
 					hairline(),
 					row("Mark messages as read", "When you open a message in the reader.", switch(v.mark_read, { toggle = "mark_read" }))
+				),
+				ui.text { "Unread counts", class = "mm-section-title" },
+				group(
+					row("Dock badge", "Unread messages in the Inbox of every account, on the Moonmail icon.", switch(badges.dock ~= false, { action = "unread_badges", dock = badges.dock == false }, "provider:mail")),
+					hairline(),
+					row("Menu bar counts", "Unread Inbox and flagged messages beside the clock, with Sync in its menu.", switch(badges.menu_bar == true, { action = "unread_badges", menu_bar = badges.menu_bar ~= true }, "provider:mail"))
 				),
 				caption("Click From, Subject or Date to sort; click again to reverse. Expanded threads page through all matching messages with First / Next 100."),
 				columns { mail = mail }

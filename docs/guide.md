@@ -83,6 +83,32 @@ the selected messages. Flags update every live occurrence and queue remote inten
 atomically; a pending transfer on any selected message rejects the entire batch.
 These actions affect checked representatives, not hidden thread replies.
 
+**Mail → Mark All as Read** (also in **Move & folders**) marks every unread
+message in the selected folder read, or in every account's Inbox when the unified
+**Inbox** is selected, beyond the 75-row page and the 100-message selection limit.
+Other folders' copies of the same message are marked too, as a single-message edit
+does. The change is journalled with the same durable remote-flag intent as other
+flag edits and applies on the next Sync; messages with a pending move or copy are
+left unread and counted in the status line. All Messages, searches and smart
+mailboxes are not a single mailbox, so the command asks for a folder there.
+
+The list header counts every page of the current list, not only the loaded page:
+`812 messages · 85 unread` for a folder, threads when grouped, and the search,
+Unread or Flagged filter when one applies. Unread counts messages, as the sidebar
+does; **All Messages** shows a message filed in two folders once. Counting stops at
+10,000 to stay quick in very large archives and then reads `10000+`.
+
+**Mailing Lists** (in the sidebar's Views and the Mail menu) groups live mail by
+its `List-Id` header across accounts, largest first, with message and unread
+counts; the largest 200 are shown. Click a list to search it with `list:`. The
+header is read when a message is stored. Mail stored by an earlier version is
+indexed in the background from its saved original, 50 messages per tick, so the
+view fills in after an upgrade. Navigation never reads message bodies.
+
+**Move & folders → Color & symbol…** gives the selected folder one of nine colors
+and a symbol from a fixed set. The choice is a preference on this Mac (in
+`mailbox-styles.json` beside the archive) and changes only the sidebar.
+
 **Mail → Tags & keywords…** adds/removes an IMAP keyword on up to 100 selected
 messages, across their live folder occurrences. Wire names are case-insensitive
 ASCII atoms (up to 255 bytes); Unicode friendly labels are account-local mappings.
@@ -190,11 +216,18 @@ main-list page boundaries. First / Previous / Next page controls preserve the
 current folder, filter, search, grouping and sort order.
 Search is submitted with Enter or the Search button; clear the field and submit
 to restore the current folder. Drafts save locally as you type.
+A search runs within the selected folder, account, Inbox or Unread/Flagged view.
+Outbox, Drafts, People, Mailing Lists and the other panes have no mail list of
+their own, so a search submitted from one of them searches **All Messages** across
+accounts. Whenever the list changes scope (another folder, a search, a filter),
+a message that the new list does not contain leaves the reader and stops anchoring
+Correspondence; select a result to read it.
 
 Search accepts literal words/quoted phrases, fields (`subject:`, `body:`, `from:`,
 `to:`, `cc:`, `filename:`), exact `account:` and `in:` mailbox names, `is:unread`, `is:read`,
-`is:starred`, `keyword:` wire names, exact account-local `tag:` labels, and
-`after:` / `before:` calendar dates. Uppercase `NOT`, `AND`, `OR`
+`is:starred`, `keyword:` wire names, exact account-local `tag:` labels,
+`list:` mailing-list ids from the `List-Id` header (case-insensitive, such as
+`list:dev.lists.example.org`), and `after:` / `before:` calendar dates. Uppercase `NOT`, `AND`, `OR`
 and parentheses compose conditions; adjacent terms mean AND. Precedence is NOT,
 then AND, then OR. Date boundaries are UTC midnight: after is inclusive, before
 exclusive. Text fields use FTS token matching, not exact email-address equality.
@@ -221,6 +254,14 @@ edits affect descendants on refresh; cyclic dependencies, missing sources and
 combined queries over the search limits are rejected atomically. Remove source
 dependencies before deleting a parent. Submitting the toolbar query directly
 leaves the saved-source context.
+
+Saved searches are **Smart Mailboxes** in the sidebar, each with its unread
+count; click one to open it. **Save** beside the toolbar search field, as in
+MailMate's search bar, opens Saved searches with the current query named after
+itself: rename it and choose **Save query**. Sidebar counts cover all accounts and
+folders, unthreaded, re-run at most every five seconds, and stop at 10,000. A
+saved search that can no longer be evaluated shows no count. Partition groups are
+not yet listed as sidebar children; use **Partitions**.
 
 **Saved searches → Partitions** automatically groups the complete resolved query
 by sender address, To/Cc address, or IMAP keyword. The field choice persists with
@@ -564,6 +605,19 @@ Confirm the account and folder. Sync deletes only the confirmed UIDs, preserving
 later arrivals and locally archived MIME. Deletion requires UIDPLUS. Check
 **Mail operations** for unsupported servers, changed UIDVALIDITY, or interrupted
 commands. Retrying a deletion verifies the original UIDVALIDITY again.
+
+For any other synced server folder, **Move & folders → Empty “Folder”…** queues
+the same permanent deletion for every message in its last synced inventory. Type
+the folder's full name to confirm. Each message is removed alone with `UID STORE
+\Deleted` and `UID EXPUNGE`; Moonmail never sends a bare `EXPUNGE`, so messages
+another app marked deleted but did not expunge are left alone, and there is no
+separate "expunge deleted messages" command. Messages with a pending move, and
+mail that arrives after you confirm, are kept. Local folders cannot be emptied.
+
+**Settings → Reading & Lists → Unread counts** controls the **Dock badge** (unread
+Inbox messages across accounts; on by default, hidden at zero) and **Menu bar
+counts** (unread Inbox and flagged messages beside the clock, with Sync in its
+menu; off by default). Both are macOS only.
 
 Compose has **To**, **Cc**, and **Bcc** fields accepting display names, quoted
 commas, and address groups. Unicode display names are supported; mailbox addresses

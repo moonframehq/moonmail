@@ -12,6 +12,7 @@ mod layout;
 mod live_maildir;
 mod local;
 mod mail_import;
+mod mailbox_styles;
 mod msgvault;
 mod native_reader;
 mod navigation;
@@ -24,6 +25,7 @@ mod reader_message;
 mod reader_resources;
 mod reader_unsubscribe;
 mod remote_images;
+mod unread_badges;
 
 use {
     anyhow::Result,

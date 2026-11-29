@@ -1,0 +1,605 @@
+//! Mailbox-level state for the provider: true list counts, smart mailbox
+//! counts, the Mailing Lists view, whole-folder commands, mailbox styles and
+//! the unread badges shown outside the window.
+
+use {
+    super::*,
+    moonmail_store::{MailingList, ScopeCount},
+    std::time::{Duration, Instant},
+};
+
+/// Counts stop here; the UI shows a capped figure as "10000+".
+pub(super) const COUNT_CAP: u64 = 10_000;
+/// Smart mailbox counts re-run their searches at most this often.
+const SMART_INTERVAL: Duration = Duration::from_secs(5);
+/// Blobs read per tick to index List-Id for messages stored before it existed.
+const LIST_BACKFILL_BATCH: usize = 50;
+
+#[derive(Default)]
+pub(super) struct Boxes {
+    /// Every page of the current list, not the loaded page.
+    scope: ScopeCount,
+    /// All Messages, as the sidebar's first row shows it.
+    all: ScopeCount,
+    flagged: ScopeCount,
+    smart: Vec<(i64, ScopeCount)>,
+    smart_at: Option<Instant>,
+    lists: Vec<MailingList>,
+    pub(super) styles: crate::mailbox_styles::Styles,
+    badges_sent: Option<serde_json::Value>,
+}
+
+impl Mail {
+    /// Recount the list scope. Called after every page refresh, so the header
+    /// and the list can never describe different scopes.
+    pub(super) fn count_scope(&mut self) -> Result<()> {
+        let archive = self.archive()?;
+        let scope = archive.count(&self.query, COUNT_CAP)?;
+        let all = archive.count(&MailQuery::default(), COUNT_CAP)?;
+        let flagged = if self.preferences.badges.menu_bar {
+            archive.count(
+                &MailQuery {
+                    filter: ViewFilter::Starred,
+                    ..MailQuery::default()
+                },
+                COUNT_CAP,
+            )?
+        } else {
+            ScopeCount::default()
+        };
+        self.boxes.scope = scope;
+        self.boxes.all = all;
+        self.boxes.flagged = flagged;
+        Ok(())
+    }
+
+    /// The list scope changed (a folder, a search, a view): a message the new
+    /// list does not show must not stay in the reader or anchor Correspondence.
+    pub(super) fn retarget_reader(&mut self) {
+        let visible: HashSet<MessageId> = self.page.rows.iter().map(|row| row.id).collect();
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|detail| !visible.contains(&detail.summary.id))
+        {
+            self.clear_reader();
+        }
+        if self.anchor.is_some_and(|id| !visible.contains(&id)) {
+            self.anchor = None;
+            self.related_before = None;
+        }
+    }
+
+    /// Re-run saved searches for their sidebar counts when due or forced.
+    /// Returns whether a count changed. One unusable search shows no count
+    /// instead of failing the others.
+    pub(super) fn refresh_smart_counts(&mut self, force: bool) -> Result<bool> {
+        if !force
+            && self
+                .boxes
+                .smart_at
+                .is_some_and(|at| at.elapsed() < SMART_INTERVAL)
+        {
+            return Ok(false);
+        }
+        self.boxes.smart_at = Some(Instant::now());
+        let (Some(archive), Some(index)) = (&mut self.archive, &self.index) else {
+            return Ok(false);
+        };
+        let mut counts = Vec::new();
+        for saved in archive.saved_searches()? {
+            let counted = archive
+                .resolve_search(saved.id)
+                .map_err(anyhow::Error::from)
+                .and_then(|(_, predicate)| {
+                    Ok(archive.count_predicate(index, &predicate, COUNT_CAP)?)
+                });
+            match counted {
+                Ok(count) => counts.push((saved.id, count)),
+                Err(error) => tracing::warn!(search = saved.id, %error, "smart mailbox count"),
+            }
+        }
+        let changed = counts != self.boxes.smart;
+        self.boxes.smart = counts;
+        Ok(changed)
+    }
+
+    /// Index List-Id for older messages, one bounded batch per call.
+    pub(super) fn backfill_lists(&mut self) -> Result<bool> {
+        let Some(archive) = &mut self.archive else {
+            return Ok(false);
+        };
+        let work = archive.list_backfill_work(LIST_BACKFILL_BATCH)?;
+        if work.is_empty() {
+            return Ok(false);
+        }
+        let blobs = FileBlobs::new(&self.root);
+        let mut batch = Vec::with_capacity(work.len());
+        for (id, blob) in work {
+            // A missing or unreadable blob has no List-Id to offer; record that
+            // rather than stall the pass on it forever.
+            let list = match BlobStore::get(&blobs, &blob) {
+                Ok(raw) => moonmail_store::extract_list_id(&raw),
+                Err(error) => {
+                    tracing::warn!(message_id = id.0, %error, "List-Id backfill skipped");
+                    None
+                },
+            };
+            batch.push((id, list));
+        }
+        archive.record_list_backfill(&batch)?;
+        Ok(true)
+    }
+
+    pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
+        let lists = self.backfill_lists()?;
+        if lists && !self.boxes.lists.is_empty() {
+            self.boxes.lists = self.archive()?.mailing_lists(200)?;
+        }
+        Ok(self.refresh_smart_counts(false)? || lists)
+    }
+
+    /// Tell the shell what the Dock badge and menu bar item show, on change.
+    pub(super) fn publish_badges(&mut self, host: &Handle) -> Result<()> {
+        let counts = crate::unread_badges::Counts {
+            inbox_unread: self.archive()?.unified_inbox_unread()?,
+            flagged: self.boxes.flagged.total,
+            flagged_more: self.boxes.flagged.total_more,
+        };
+        let message = crate::unread_badges::message(self.preferences.badges, counts);
+        if self.boxes.badges_sent.as_ref() != Some(&message) {
+            host.send("shell", outside::data_from_json(message.clone()));
+            self.boxes.badges_sent = Some(message);
+        }
+        Ok(())
+    }
+
+    fn current_mailbox(&self, message: &Data) -> Result<Vec<i64>> {
+        if let Some(id) = message.get("id").and_then(Data::as_i64) {
+            return Ok(vec![id]);
+        }
+        if let Some(id) = self.query.mailbox {
+            return Ok(vec![id]);
+        }
+        anyhow::ensure!(
+            self.query.unified_inbox,
+            "Select a folder or the Inbox to mark all as read"
+        );
+        Ok(self
+            .archive()?
+            .mailboxes()?
+            .into_iter()
+            .filter(|folder| folder.selectable && folder.role == Some(MailboxRole::Inbox))
+            .map(|folder| folder.id)
+            .collect())
+    }
+
+    pub(super) fn handle_mailbox(&mut self, action: &str, message: &Data) -> Result<()> {
+        let text = |key| {
+            message
+                .get(key)
+                .and_then(Data::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        match action {
+            "mark_mailbox_read" => {
+                let folders = self.current_mailbox(message)?;
+                let mut total = moonmail_store::MarkedRead::default();
+                let mailboxes = self.archive()?.mailboxes()?;
+                for id in folders {
+                    let marked = self.archive_mut()?.mark_mailbox_read(id)?;
+                    total.marked += marked.marked;
+                    total.skipped += marked.skipped;
+                    if let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
+                        && self.workers.running()
+                    {
+                        self.workers.flush(&folder.account);
+                    }
+                }
+                self.refresh()?;
+                if let Some(detail) = &self.selected {
+                    self.selected = Some(self.archive()?.detail(detail.summary.id)?);
+                }
+                self.status = if total.skipped > 0 {
+                    format!(
+                        "{} message(s) marked read; {} with a pending move left unread",
+                        total.marked, total.skipped
+                    )
+                } else {
+                    format!("{} message(s) marked read", total.marked)
+                };
+            },
+            "confirm_empty_mailbox" => {
+                let account = text("account");
+                let name = text("name");
+                anyhow::ensure!(
+                    !self.demo
+                        && Account::load_for(&self.root, &account)?.is_some()
+                        && message.get("confirmed").and_then(Data::as_bool) == Some(true),
+                    "Confirm deletion for a connected account"
+                );
+                anyhow::ensure!(
+                    text("confirm") == name,
+                    "Type the full folder name to empty it"
+                );
+                let number = |key| {
+                    message
+                        .get(key)
+                        .and_then(Data::as_i64)
+                        .context("Missing confirmation scope")
+                };
+                let count = self.archive_mut()?.queue_empty_mailbox(
+                    &account,
+                    number("id")?,
+                    &name,
+                    number("epoch")?.try_into()?,
+                    number("upper")?.try_into()?,
+                )?;
+                self.workers.flush(&account);
+                self.status = format!("{count} permanent deletions queued for Sync");
+            },
+            "mailing_lists" => self.boxes.lists = self.archive()?.mailing_lists(200)?,
+            "mailbox_style" => {
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Choose a folder")?;
+                anyhow::ensure!(
+                    self.archive()?
+                        .mailboxes()?
+                        .iter()
+                        .any(|folder| folder.id == id),
+                    "This folder is no longer available"
+                );
+                let root = self.root.clone();
+                self.boxes
+                    .styles
+                    .set(&root, id, &text("part"), &text("value"))?;
+            },
+            "unread_badges" => {
+                let mut settings = self.preferences.clone();
+                if let Some(dock) = message.get("dock").and_then(Data::as_bool) {
+                    settings.badges.dock = dock;
+                }
+                if let Some(menu_bar) = message.get("menu_bar").and_then(Data::as_bool) {
+                    settings.badges.menu_bar = menu_bar;
+                }
+                settings.save(&self.root)?;
+                self.preferences = settings;
+                self.count_scope()?;
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    pub(super) fn mailbox_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+        snapshot["scope_count"] = json!(self.boxes.scope);
+        snapshot["all_count"] = json!(self.boxes.all);
+        let searches = self.archive()?.saved_searches()?;
+        snapshot["smart_mailboxes"] = json!(
+            searches
+                .iter()
+                .map(|saved| {
+                    let count = self
+                        .boxes
+                        .smart
+                        .iter()
+                        .find(|(id, _)| *id == saved.id)
+                        .map(|(_, count)| *count);
+                    json!({"id":saved.id,"name":saved.name,"source":saved.source,"sources":saved.sources,"count":count})
+                })
+                .collect::<Vec<_>>()
+        );
+        snapshot["mailing_lists"] = json!(self.boxes.lists);
+        snapshot["mailbox_styles"] = self.boxes.styles.snapshot();
+        snapshot["mailbox_colors"] = json!(
+            crate::mailbox_styles::COLORS
+                .iter()
+                .map(|(name, hex)| json!({"name":name,"hex":hex}))
+                .collect::<Vec<_>>()
+        );
+        snapshot["mailbox_symbols"] = json!(crate::mailbox_styles::SYMBOLS);
+        // Empty Mailbox for the selected server folder; Trash and Junk keep
+        // their own Empty Trash/Junk entries in `deletion_folders`.
+        let mut empty = serde_json::Value::Null;
+        if let Some(id) = self.query.mailbox
+            && !self.demo
+            && let Some(folder) = self
+                .archive()?
+                .mailboxes()?
+                .into_iter()
+                .find(|folder| folder.id == id)
+            && folder.account != "local"
+            && folder.epoch > 0
+            && folder.selectable
+            && !matches!(folder.role, Some(MailboxRole::Trash | MailboxRole::Junk))
+        {
+            let (upper, _) = self
+                .archive()?
+                .deletion_bounds(folder.id, folder.epoch, None)?;
+            empty = json!({"id":folder.id,"name":folder.name,"account":folder.account,"epoch":folder.epoch,"upper":upper,"total":folder.total});
+        }
+        snapshot["empty_folder"] = empty;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::{super::tests::data, *},
+        moonframe::moonframe_core::Workspace,
+    };
+
+    fn add(
+        archive: &mut Archive,
+        root: &std::path::Path,
+        mailbox: i64,
+        n: u32,
+        list: &str,
+    ) -> Result<MessageId> {
+        let raw = format!(
+            "From: Sender <s{n}@example.org>\r\nTo: you@example.com\r\nSubject: Synthetic {n}\r\nMessage-ID: <{n}@example.org>\r\n{list}\r\nSynthetic body {n}"
+        );
+        Ok(archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &FileBlobs::new(root),
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox,
+                origin: &n.to_string(),
+                epoch: 0,
+                uid: None,
+                seen: n.is_multiple_of(2),
+                starred: false,
+                received_at: i64::from(n),
+                raw: raw.as_bytes(),
+            },
+        )?)
+    }
+
+    #[test]
+    fn header_counts_cover_every_page_and_search_from_outbox_retargets_the_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let inbox = archive.mailbox("you@example.com", "INBOX")?;
+        let other = archive.mailbox("you@example.com", "Projects")?;
+        for n in 1..=80 {
+            add(&mut archive, dir.path(), inbox, n, "")?;
+        }
+        let stray = add(&mut archive, dir.path(), other, 100, "")?;
+        drop(archive);
+        let mut mail = Mail::new(dir.path().to_owned(), true);
+        mail.initialize()?;
+        while mail.index_pending()? {}
+        mail.handle(data(json!({"action":"folder","id":inbox})))?;
+        let snapshot = mail.snapshot()?;
+        assert_eq!(snapshot["page_count"], 75, "one page is loaded");
+        assert_eq!(snapshot["scope_count"]["total"], 80);
+        assert_eq!(snapshot["scope_count"]["unread"], 40);
+        assert_eq!(snapshot["all_count"]["unread"], 40);
+        // A message outside the next scope is open, as after a Correspondence click.
+        mail.handle(data(json!({"action":"related","id":stray.0})))?;
+        assert!(mail.selected.is_some());
+        mail.anchor = Some(stray);
+        // Search from the Outbox searches All Messages (scope = all).
+        mail.handle(data(
+            json!({"action":"search","value":"subject:Synthetic","scope":"all"}),
+        ))?;
+        assert_eq!(mail.query.mailbox, None, "the Outbox has no mail scope");
+        assert_eq!(mail.snapshot()?["scope_count"]["total"], 81);
+        assert!(
+            mail.selected
+                .as_ref()
+                .is_some_and(|detail| detail.summary.id == stray)
+        );
+        // Within a folder, the search keeps the folder and drops the stray.
+        mail.handle(data(json!({"action":"folder","id":inbox})))?;
+        mail.handle(data(json!({"action":"related","id":stray.0})))?;
+        mail.anchor = Some(stray);
+        mail.handle(data(json!({"action":"search","value":"subject:Synthetic"})))?;
+        assert_eq!(mail.query.mailbox, Some(inbox));
+        assert!(
+            mail.selected.is_none(),
+            "the reader shows no message outside the results"
+        );
+        assert!(
+            mail.anchor.is_none(),
+            "Correspondence is not anchored outside them"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mark_all_read_smart_counts_and_mailing_lists() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let inbox = archive.mailbox("you@example.com", "INBOX")?;
+        for n in 1..=6 {
+            let list = if n <= 4 {
+                "List-Id: Dev <dev.example.org>\r\n"
+            } else {
+                ""
+            };
+            add(&mut archive, dir.path(), inbox, n, list)?;
+        }
+        drop(archive);
+        let mut mail = Mail::new(dir.path().to_owned(), true);
+        mail.initialize()?;
+        while mail.index_pending()? {}
+        mail.handle(data(
+            json!({"action":"search","value":"list:dev.example.org"}),
+        ))?;
+        mail.handle(data(json!({"action":"search_save","name":"Dev list"})))?;
+        mail.refresh_smart_counts(true)?;
+        let smart = &mail.snapshot()?["smart_mailboxes"][0];
+        assert_eq!(smart["name"], "Dev list");
+        assert_eq!(smart["count"]["total"], 4);
+        assert_eq!(smart["count"]["unread"], 2);
+        // The smart count used its own term table: the list still shows the search.
+        assert_eq!(mail.page.rows.len(), 4);
+        mail.handle(data(json!({"action":"mailing_lists"})))?;
+        let lists = mail.snapshot()?["mailing_lists"].clone();
+        assert_eq!(lists[0]["list_id"], "dev.example.org");
+        assert_eq!(lists[0]["total"], 4);
+        mail.handle(data(json!({"action":"folder","id":inbox})))?;
+        assert!(
+            mail.handle(data(json!({"action":"mark_mailbox_read","id":-5})))
+                .is_err()
+        );
+        mail.handle(data(json!({"action":"mark_mailbox_read"})))?;
+        assert_eq!(mail.snapshot()?["scope_count"]["unread"], 0);
+        assert_eq!(mail.status, "3 message(s) marked read");
+        mail.handle(data(json!({"action":"folder","id":0})))?;
+        assert!(
+            mail.handle(data(json!({"action":"mark_mailbox_read"})))
+                .is_err(),
+            "All Messages is not one mailbox"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shell_draws_smart_mailboxes_lists_styles_and_the_empty_confirmation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let inbox = archive.mailbox("you@example.com", "INBOX")?;
+        for n in 1..=3 {
+            add(
+                &mut archive,
+                dir.path(),
+                inbox,
+                n,
+                "List-Id: Dev <dev.example.org>\r\n",
+            )?;
+        }
+        drop(archive);
+        let mut mail = Mail::new(dir.path().to_owned(), true);
+        mail.initialize()?;
+        while mail.index_pending()? {}
+        mail.handle(data(
+            json!({"action":"search","value":"list:dev.example.org"}),
+        ))?;
+        mail.handle(data(json!({"action":"search_save","name":"Dev list"})))?;
+        mail.handle(data(json!({"action":"mailing_lists"})))?;
+        mail.handle(data(json!({"action":"folder","id":inbox})))?;
+        mail.handle(data(
+            json!({"action":"mailbox_style","id":inbox,"part":"color","value":"green"}),
+        ))?;
+        mail.handle(data(
+            json!({"action":"mailbox_style","id":inbox,"part":"symbol","value":"rocket"}),
+        ))?;
+        assert!(
+            mail.handle(data(
+                json!({"action":"mailbox_style","id":inbox,"part":"color","value":"#000"})
+            ))
+            .is_err()
+        );
+        let mut snapshot = mail.snapshot()?;
+        snapshot["empty_folder"] = json!({"id":inbox,"name":"INBOX","account":"you@example.com","epoch":3,"upper":3,"total":3});
+        let mut workspace = super::super::tests::ui_workspace()?;
+        workspace.set_host("mail", data(snapshot.clone()));
+        let tree = |workspace: &Workspace| -> Result<String> {
+            let shell = workspace.shell();
+            let diagnostics = shell.view_diagnostics("shell");
+            anyhow::ensure!(diagnostics.is_empty(), "{diagnostics:?}");
+            Ok(format!(
+                "{:?}",
+                shell.view().context("No shell view")?.snapshot().tree
+            ))
+        };
+        let sidebar = tree(&workspace)?;
+        assert!(sidebar.contains("Smart Mailboxes") && sidebar.contains("Dev list"));
+        assert!(sidebar.contains("3 messages"), "true header count");
+        assert!(sidebar.contains("rocket"), "custom symbol in the sidebar");
+        for pane in ["lists", "mailbox-style", "organize"] {
+            workspace.send("shell", "shell", pane.into());
+            assert!(
+                workspace.problems().is_empty(),
+                "{pane}: {:?}",
+                workspace.problems()
+            );
+            tree(&workspace)?;
+        }
+        assert!(tree(&workspace)?.contains("Empty “INBOX”"));
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({"empty_prompt":snapshot["empty_folder"]})),
+        );
+        let confirm = tree(&workspace)?;
+        assert!(confirm.contains("Type the folder name to confirm"));
+        workspace.send("shell", "shell", "lists".into());
+        assert!(tree(&workspace)?.contains("dev.example.org"));
+        // A search typed while the Outbox is open searches All Messages.
+        workspace.send("shell", "shell", "outbox".into());
+        workspace.take_outbox();
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({"action":"search","value":"quarterly"})),
+        );
+        let (_, _, search) = workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("search"))
+            .context("search was not forwarded")?;
+        assert_eq!(search.get("scope").and_then(Data::as_str), Some("all"));
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({"action":"search","value":"quarterly"})),
+        );
+        let (_, _, search) = workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("search"))
+            .context("search was not forwarded")?;
+        assert!(
+            search.get("scope").is_none(),
+            "a mail list keeps its own scope"
+        );
+        workspace.send(
+            "provider:mail",
+            "shell",
+            data(json!({"unread_badges":{"dock":"3","status":false}})),
+        );
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_mailbox_needs_a_connected_account_and_the_typed_folder_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let account = "me@example.org";
+        Account::fastmail(account)?.save(dir.path())?;
+        let mut archive = Archive::open(dir.path())?;
+        let folder = archive.mailbox(account, "Projects")?;
+        archive.reconcile(folder, 9, &[])?;
+        drop(archive);
+        let mut mail = Mail::new(dir.path().to_owned(), false);
+        mail.initialize()?;
+        mail.handle(data(json!({"action":"folder","id":folder})))?;
+        let prompt = mail.snapshot()?["empty_folder"].clone();
+        assert_eq!(prompt["name"], "Projects");
+        let mut request = json!({"action":"confirm_empty_mailbox","id":folder,"account":account,"name":"Projects","epoch":9,"upper":0,"confirm":"Projects"});
+        assert!(mail.handle(data(request.clone())).is_err(), "unconfirmed");
+        request["confirmed"] = json!(true);
+        request["confirm"] = json!("projects");
+        assert!(
+            mail.handle(data(request.clone())).is_err(),
+            "name typed exactly"
+        );
+        request["confirm"] = json!("Projects");
+        mail.handle(data(request.clone()))?;
+        request["account"] = json!("other@example.org");
+        assert!(mail.handle(data(request)).is_err());
+        Ok(())
+    }
+}

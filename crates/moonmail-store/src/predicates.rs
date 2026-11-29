@@ -103,6 +103,11 @@ fn expression(
             out.arguments.push(value.clone().into());
             "EXISTS(SELECT 1 FROM occurrence_keywords k JOIN keyword_labels l ON l.account=m.account AND l.keyword=k.keyword WHERE k.message_id=m.id AND l.label=?)".into()
         },
+        MailPredicate::List(value) => {
+            text(value)?;
+            out.arguments.push(crate::lists::canonical_id(value).into());
+            "EXISTS(SELECT 1 FROM message_lists l WHERE l.message_id=m.id AND l.list_id=?)".into()
+        },
         MailPredicate::Starred => {
             "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND o.flagged=1)".into()
         },

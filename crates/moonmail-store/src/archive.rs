@@ -34,6 +34,7 @@ pub struct StoredMime {
     hash: String,
     /// None when the structure could not be inspected (unknown, not "no files").
     attachments: Option<bool>,
+    list: Option<crate::lists::ListId>,
 }
 
 impl StoredMime {
@@ -52,6 +53,7 @@ impl StoredMime {
             parsed,
             hash,
             attachments,
+            list: crate::lists::extract(raw),
         })
     }
 }
@@ -85,7 +87,7 @@ impl Archive {
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=32 => {},
+            1..=33 => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -220,6 +222,9 @@ impl Archive {
                 transaction.execute_batch(include_str!("attachment_flag.sql"))?;
             }
             transaction.execute_batch("PRAGMA user_version=32;")?;
+        }
+        if version < 33 {
+            transaction.execute_batch(include_str!("lists.sql"))?;
         }
         transaction.commit()?;
         connection.execute_batch(
@@ -365,6 +370,7 @@ impl Archive {
             mut parsed,
             hash,
             attachments,
+            list,
         } = incoming.raw;
         let text = parsed.text_body.take().unwrap_or_else(|| {
             parsed
@@ -447,6 +453,7 @@ impl Archive {
                 }
             }
             transaction.execute("INSERT INTO changes(message_id) VALUES (?1)", [id])?;
+            crate::lists::record(&transaction, id, list.as_ref())?;
             crate::thread_graph::update(&transaction, id)?;
             id
         };

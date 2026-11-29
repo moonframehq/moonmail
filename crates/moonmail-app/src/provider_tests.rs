@@ -17,7 +17,7 @@ pub(super) fn data(value: Value) -> Data {
     }
 }
 
-fn ui_workspace() -> Result<Workspace> {
+pub(super) fn ui_workspace() -> Result<Workspace> {
     // Use the same toolbox components as the running app, located from Cargo
     // metadata rather than a machine-specific checkout path or copied fixtures.
     let metadata = std::process::Command::new("cargo")
@@ -454,6 +454,14 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             .iter()
             .all(|row| row.subject.contains("quieter"))
     );
+    // The reader never keeps a message the results do not contain.
+    assert!(
+        mail.selected
+            .as_ref()
+            .is_none_or(|detail| { mail.page.rows.iter().any(|row| row.id == detail.summary.id) })
+    );
+    let result = mail.page.rows[0].id;
+    mail.handle(data(json!({"action":"select","id":result.0})))?;
     mail.handle(data(json!({"action":"reply"})))?;
     let draft = mail.draft.as_ref().context("No reply draft")?;
     assert!(draft.subject.starts_with("Re:"));

@@ -73,33 +73,20 @@ impl Archive {
     }
 }
 
-impl MailRepository for Archive {
-    type Error = Error;
+/// The SQL that selects a query's messages, shared by paging and counting so
+/// a count can never describe a different set than the list shows.
+pub(crate) struct Scope {
+    /// A `WITH` member (ending in ", ") the clauses need, or empty.
+    pub prefix: String,
+    pub unread_flag: String,
+    pub starred_flag: String,
+    pub clauses: Vec<String>,
+    pub arguments: Vec<Value>,
+}
 
-    fn mailboxes(&self) -> Result<Vec<Mailbox>> {
-        let mut statement = self.connection.prepare_cached(&format!("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,{EFFECTIVE_ROLE},b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE"))?;
-        let rows = statement.query_map([], |row| {
-            Ok(Mailbox {
-                epoch: row.get(8)?,
-                sync_enabled: row.get(9)?,
-                id: row.get(0)?,
-                account: row.get(1)?,
-                name: row.get(2)?,
-                total: row.get::<_, i64>(3)? as u64,
-                unread: row.get::<_, i64>(4)? as u64,
-                delimiter: row.get(5)?,
-                selectable: row.get(6)?,
-                role: row
-                    .get::<_, Option<String>>(7)?
-                    .as_deref()
-                    .and_then(MailboxRole::parse),
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn page(&self, query: &MailQuery, limit: usize) -> Result<MailPage> {
-        let limit = limit.clamp(1, 200);
+impl Archive {
+    /// None when the query selects nothing by construction (an empty ID list).
+    pub(crate) fn scope(&self, query: &MailQuery) -> Result<Option<Scope>> {
         let (prefix, occurrences, live) = if query.unified_inbox {
             (
                 format!("{}, ", inbox_occurrences()),
@@ -151,12 +138,7 @@ impl MailRepository for Archive {
         }
         if let Some(ids) = &query.ids {
             if ids.is_empty() {
-                return Ok(MailPage {
-                    rows: Vec::new(),
-                    next: None,
-                    first: None,
-                    last: None,
-                });
+                return Ok(None);
             }
             if ids.len() > 1000 {
                 return Err(Error::Invalid("explicit ID filter limit is 1000"));
@@ -164,6 +146,58 @@ impl MailRepository for Archive {
             clauses.push(format!("m.id IN ({})", vec!["?"; ids.len()].join(",")));
             arguments.extend(ids.iter().map(|id| Value::Integer(id.0 as i64)));
         }
+        Ok(Some(Scope {
+            prefix,
+            unread_flag,
+            starred_flag,
+            clauses,
+            arguments,
+        }))
+    }
+}
+
+impl MailRepository for Archive {
+    type Error = Error;
+
+    fn mailboxes(&self) -> Result<Vec<Mailbox>> {
+        let mut statement = self.connection.prepare_cached(&format!("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,{EFFECTIVE_ROLE},b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE"))?;
+        let rows = statement.query_map([], |row| {
+            Ok(Mailbox {
+                epoch: row.get(8)?,
+                sync_enabled: row.get(9)?,
+                id: row.get(0)?,
+                account: row.get(1)?,
+                name: row.get(2)?,
+                total: row.get::<_, i64>(3)? as u64,
+                unread: row.get::<_, i64>(4)? as u64,
+                delimiter: row.get(5)?,
+                selectable: row.get(6)?,
+                role: row
+                    .get::<_, Option<String>>(7)?
+                    .as_deref()
+                    .and_then(MailboxRole::parse),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn page(&self, query: &MailQuery, limit: usize) -> Result<MailPage> {
+        let limit = limit.clamp(1, 200);
+        let Some(Scope {
+            prefix,
+            unread_flag,
+            starred_flag,
+            clauses,
+            mut arguments,
+        }) = self.scope(query)?
+        else {
+            return Ok(MailPage {
+                rows: Vec::new(),
+                next: None,
+                first: None,
+                last: None,
+            });
+        };
         // Group and page metadata first; enrich only the bounded IDs. Thread
         // members respect the same folder/filter/search scope as their header.
         let matching = format!(

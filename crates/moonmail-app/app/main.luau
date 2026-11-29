@@ -12,6 +12,7 @@ local folder_manager = use "folder-manager"
 local tags = use "keyword-manager"
 local entry_rules = use "entry-rules"
 local search_partitions = use "search-partitions"
+local mailbox_views = use "mailbox-views"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
 
@@ -227,6 +228,17 @@ local function search_field(class_name, width, height, placeholder, state)
 	}
 end
 
+-- A count from the provider's capped scope counts: "10000+" past the cap.
+local function scope_number(count, more)
+	return tostring(count or 0) .. (if more then "+" else "")
+end
+
+-- MailMate's search bar Save: name the current search as a smart mailbox.
+local function search_save(mail)
+	if (mail.search or "") == "" or mail.active_saved_search then return nil end
+	return ui.button { label = "Save", small = true, variant = "ghost", tooltip = "Save this search as a smart mailbox", msg = "save-search" }
+end
+
 local folder_icons = { INBOX = "inbox", Inbox = "inbox", Sent = "send", ["Sent Mail"] = "send", Archive = "archive", Drafts = "file-text", Junk = "ban", Spam = "ban", Trash = "trash-2" }
 local folder_colors = { INBOX = "accent", Inbox = "accent", Sent = "accent", ["Sent Mail"] = "accent", Archive = "muted-foreground", Drafts = "muted-foreground", Junk = "muted-foreground", Spam = "muted-foreground", Trash = "muted-foreground" }
 local folder_badges = { INBOX = "#3478f6", Inbox = "#3478f6", Sent = "#3894ef", ["Sent Mail"] = "#3894ef", Archive = "#8b929b", Drafts = "#8b929b", Junk = "#8b929b", Spam = "#8b929b", Trash = "#8b929b" }
@@ -269,9 +281,10 @@ local function folder_nodes(layout, row_height, children, nodes, state, mail, de
 	for _, node in nodes do
 		local branch = #(node.children or {}) > 0
 		local closed = state.closed[node.key] == true
-		local icon = node.icon or folder_icons[node.name] or "folder"
-		local icon_color = if node.icon == "at-sign" or node.icon == "database" then "muted-foreground" else (folder_colors[node.name] or "muted-foreground")
-		local badge_bg = if use_badges and depth == 0 then folder_badges[node.name] else nil
+		local custom = if node.id then (mail.mailbox_styles or {})[tostring(node.id)] else nil
+		local icon = (custom and custom.symbol) or node.icon or folder_icons[node.name] or "folder"
+		local icon_color = (custom and custom.color) or (if node.icon == "at-sign" or node.icon == "database" then "muted-foreground" else (folder_colors[node.name] or "muted-foreground"))
+		local badge_bg = if use_badges and depth == 0 then (custom and custom.color) or folder_badges[node.name] else nil
 		local glyph
 		if layout == "moonmail" and badge_bg then
 			glyph = ui.row { width = 20, height = 20, shrink = false, align = "center", justify = "center", style = { background = badge_bg, radius = 5 },
@@ -409,6 +422,8 @@ return mod {
 			{ label = "Drafts", msg = "drafts" },
 			{ label = "Identities & signatures", msg = "identities" },
 			{ label = "Saved searches…", msg = "searches" },
+			{ label = "Mailing Lists", msg = "lists" },
+			{ label = "Mark All as Read", msg = { action = "mark_mailbox_read" }, to = "provider:mail" },
 			{ label = "Search", msg = "focus-search", shortcut = "secondary-f" },
 			{ label = "Go to mailbox…", msg = "mailbox-chooser", shortcut = "secondary-l" },
 			{ label = "Move to mailbox…", msg = "move-chooser", shortcut = "secondary-shift-m" },
@@ -458,6 +473,10 @@ return mod {
 	},
 	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false } end,
 	update = function(state, msg)
+		if type(msg) == "table" and msg.unread_badges then
+			local badges = msg.unread_badges
+			return state, { { to = "app:dock", msg = { badge = badges.dock } }, { to = "app:status-item", msg = badges.status } }
+		end
 		if state.pane == "outbox" then
 			if type(msg) == "table" and msg.action then
 				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
@@ -477,6 +496,12 @@ return mod {
 		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "searches" or msg == "folders" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } } }
+		elseif msg == "lists" then
+			state.pane = msg
+			return state, { { to = "provider:mail", msg = { action = "partition_close" } }, { to = "provider:mail", msg = { action = "mailing_lists" } } }
+		elseif msg == "mailbox-style" then state.pane = msg
+		elseif msg == "save-search" then
+			state.pane = "searches"; state.search_name = state.query or ""; state.search_sources = {}
 		elseif msg == "people" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } }, { to = "provider:mail", msg = { action = "people" } } }
@@ -499,6 +524,14 @@ return mod {
 				state.expunge.message = msg.message
 				state.expunge.subject = msg.subject
 				state.pane = "confirm-expunge"
+			elseif msg.empty_prompt then
+				state.empty = table.clone(msg.empty_prompt); state.empty_confirm = ""; state.pane = "confirm-empty"
+			elseif msg.msg == "empty-confirm" then state.empty_confirm = msg.value
+			elseif msg.confirm_empty_mailbox and state.empty then
+				local request = state.empty
+				request.action = "confirm_empty_mailbox"; request.confirmed = true; request.confirm = state.empty_confirm or ""
+				state.empty = nil; state.empty_confirm = nil; state.pane = "operations"
+				return state, { { to = "provider:mail", msg = request } }
 			elseif msg.confirm_expunge and state.expunge then
 				local request = state.expunge
 				state.expunge = nil
@@ -555,7 +588,10 @@ return mod {
 				if msg.action == "reader_unsubscribe" and msg.method ~= "one_click" then state.unsubscribe_open = nil end
 				if msg.action == "draft_discard" then state.pane = "drafts" end
 				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" then state.query = "" end
-				if msg.action == "search" and msg.person then state.query = msg.value end
+				if msg.action == "search" and (msg.person or msg.scope) then state.query = msg.value end
+				-- Outbox, Drafts and the other non-list views have no mail
+				-- scope of their own: a search from one searches All Messages.
+				if msg.action == "search" and state.pane ~= "mail" and not msg.scope then msg.scope = "all" end
 				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" or msg.action == "filter" or msg.action == "select" or msg.action == "related" or msg.action == "search" then state.pane = "mail" end
 				return state, { { to = "provider:mail", msg = msg } }
 			elseif msg.msg == "query" then state.query = msg.value
@@ -586,7 +622,7 @@ return mod {
 		local label_class = if layout == "mailmate" then "sidebar-label" else "sidebar-label-mail"
 		local sidebar = {
 			ui.text { if layout == "mail" then "Favorites" else "Mailboxes", class = label_class },
-			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", total_unread, not mail.unified_inbox and not mail.mailbox and not mail.account and state.pane == "mail" and mail.filter == "all", { action = "folder", id = 0 }),
+			mailbox_row(layout, row_height, "All Messages", "mails", "accent", "#5856d6", if mail.all_count then mail.all_count.unread else total_unread, not mail.unified_inbox and not mail.mailbox and not mail.account and state.pane == "mail" and mail.filter == "all", { action = "folder", id = 0 }),
 		}
 		for _, name in { "INBOX", "Archive", "Sent", "Junk", "Trash" } do
 			local children = {}
@@ -610,7 +646,16 @@ return mod {
 		table.insert(sidebar, ui.text { "Views", class = label_class })
 		table.insert(sidebar, mailbox_row(layout, row_height, "Unread", "mail", "accent", nil, nil, state.pane == "mail" and mail.filter == "unread", { action = "filter", value = "unread" }))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Flagged", "flag", "#f59e0b", "#f28b35", nil, state.pane == "mail" and mail.filter == "starred", { action = "filter", value = "starred" }))
+		table.insert(sidebar, mailbox_row(layout, row_height, "Mailing Lists", "list", "muted-foreground", nil, nil, state.pane == "lists", "lists"))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Saved Searches", "search", "muted-foreground", nil, #(mail.saved_searches or {}), state.pane == "searches", "searches"))
+		if #(mail.smart_mailboxes or {}) > 0 then
+			table.insert(sidebar, ui.text { "Smart Mailboxes", class = label_class })
+			for _, smart in mail.smart_mailboxes do
+				local unread = if smart.count then smart.count.unread else nil
+				table.insert(sidebar, mailbox_row(layout, row_height, smart.name, "search", "accent", "#8b5cf6", unread, state.pane == "mail" and mail.active_saved_search == smart.id,
+					{ action = "search_open", id = smart.id, source = smart.source, name = smart.name, sources = smart.sources }))
+			end
+		end
 		table.insert(sidebar, mailbox_row(layout, row_height, "Mail Operations", "list-checks", "muted-foreground", nil, mail.unresolved_operations or 0, state.pane == "operations", "operations"))
 		table.insert(sidebar, mailbox_row(layout, row_height, "Move & Folders", "folder-open", "muted-foreground", nil, nil, state.pane == "organize", "organize"))
 		table.insert(sidebar, ui.text { if layout == "mailmate" then "Sources" else "Accounts", class = label_class })
@@ -634,6 +679,12 @@ return mod {
 			reader = entry_rules { state = state, mail = mail }
 		elseif state.pane == "partitions" then
 			reader = search_partitions { mail = mail }
+		elseif state.pane == "lists" then
+			reader = mailbox_views { view = "lists", mail = mail, state = state, row_height = ROW }
+		elseif state.pane == "mailbox-style" then
+			reader = mailbox_views { view = "style", mail = mail, state = state }
+		elseif state.pane == "confirm-empty" and state.empty then
+			reader = mailbox_views { view = "empty", mail = mail, state = state }
 		elseif state.pane == "export" then
 			reader = ui.column { class = "form", grow = true,
 				ui.text { "Export original messages", class = "title" },
@@ -662,6 +713,11 @@ return mod {
 					action("Unflag selected", "selection_flag", { messages = mail.move_selection, scope = mail.action_scope, kind = "flagged", value = false }),
 				},
 				ui.button { label = "Tags & keywords…", small = true, msg = "tags" },
+				ui.row {
+					action("Mark All as Read", "mark_mailbox_read"),
+					ui.button { label = "Color & symbol…", small = true, disabled = not mail.mailbox, msg = "mailbox-style" },
+					if mail.empty_folder then ui.button { label = "Empty “" .. mail.empty_folder.name .. "”…", small = true, msg = { empty_prompt = mail.empty_folder } } else nil,
+				},
 			}
 			for _, folder in mail.deletion_folders or {} do
 				table.insert(items, ui.row { ui.text { folder.account .. " · " .. folder.name },
@@ -889,8 +945,12 @@ return mod {
 		local no_action = not selected or mail.selected_moving
 		local no_bulk = outgoing or not selected and (mail.checked_count or 0) == 0
 		local count = if outgoing then (if mail.outbox_show_history then mail.outbox_count else mail.outbox_pending_count) or 0 else mail.page_count or 0
-		local scope_unread = if mail.unified_inbox then mail.inbox_unread or 0 else total_unread
-		local count_summary = if outgoing then tostring(count) .. (if count == 1 then " message" else " messages") else tostring(mail.page_count or 0) .. (if mail.threaded then " threads" else " messages") .. (if scope_unread > 0 then " · " .. tostring(scope_unread) .. " unread" else "")
+		-- True totals for every page of this list (scope_count), never the loaded page.
+		local scope = mail.scope_count or { total = mail.page_count or 0, unread = 0 }
+		local scope_unread = scope.unread or 0
+		if not outgoing then count = scope.total or 0 end
+		local count_label = if outgoing then tostring(count) else scope_number(scope.total, scope.total_more)
+		local count_summary = if outgoing then count_label .. (if count == 1 then " message" else " messages") else count_label .. (if mail.threaded then (if count == 1 then " thread" else " threads") elseif count == 1 then " message" else " messages") .. (if scope_unread > 0 then " · " .. scope_number(scope_unread, scope.unread_more) .. " unread" else "")
 		local items, anchor, key, threaded = mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded
 		local list_columns = columns(mail, false)
 		local list_header = table_header(false, state, mail)
@@ -1005,14 +1065,14 @@ return mod {
 					ui.spacer {},
 					ui.row { align = "center", shrink = false, style = { gap = 6 }, msg = if outgoing then "outbox" else "mail",
 						ui.text { title, style = { font_size = 13, weight = "semibold" } },
-						ui.text { "· " .. tostring(count), style = { font_size = 12, color = "muted-foreground" } },
+						ui.text { "· " .. count_summary, style = { font_size = 12, color = "muted-foreground" } },
 						if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 					},
 					ui.spacer {},
 					if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
 					flat_tool("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
 					flat_tool("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo, false, "muted-foreground"),
-					search_field("mail-search-box", 210, 28, "Search messages", state),
+					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 					ui.mount "feedback",
 				},
@@ -1056,7 +1116,7 @@ return mod {
 								if state.sidebar_hidden then ui.row { width = 72, shrink = false } else nil,
 								if state.sidebar_hidden then sq_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar", nil, false, false, "muted-foreground") else nil,
 								ui.row { shrink = false, align = "center", msg = if outgoing then "outbox" else "mail", ui.text { title, style = { font_size = 15, weight = "bold" } } },
-								if outgoing then ui.text { count_summary, class = "mailbox-pill-badge" } elseif scope_unread > 0 then ui.text { tostring(scope_unread) .. " unread", class = "mailbox-pill-badge" } else nil,
+								ui.text { count_summary, class = "mailbox-pill-badge" },
 								if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 								ui.spacer {},
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
@@ -1080,7 +1140,7 @@ return mod {
 									sq_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
 									sq_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
 								),
-								search_field("mail-search-sq", 185, 30, "Search", state),
+								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail),
 								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 								ui.mount "feedback",
 							},
@@ -1157,7 +1217,7 @@ return mod {
 									capsule_sep(),
 									capsule_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
 								),
-								search_field("mail-search-pill", 190, 32, "Search", state),
+								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail),
 								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
 								ui.mount "feedback",
 							},

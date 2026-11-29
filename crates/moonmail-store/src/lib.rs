@@ -3,6 +3,7 @@ mod activity;
 mod archive;
 mod blobs;
 mod correspondents;
+mod counts;
 mod demo;
 mod drafts;
 mod error;
@@ -12,6 +13,8 @@ mod folder_operations;
 mod gmail;
 mod identities;
 mod keywords;
+mod lists;
+mod mailbox_commands;
 mod mailboxes;
 mod maildir;
 mod moves;
@@ -41,6 +44,7 @@ pub use {
     archive::{Archive, IncomingMessage, IndexWork, StoredMime},
     blobs::{BlobError, FileBlobs, content_digest},
     correspondents::Correspondent,
+    counts::ScopeCount,
     demo::seed_demo,
     drafts::{
         Draft, DraftAttachment, DraftCursor, DraftPage, DraftSummary, MAX_ATTACHMENT_BYTES,
@@ -52,6 +56,8 @@ pub use {
     gmail::valid_gmail_label,
     identities::Identity,
     keywords::{KeywordLabel, KeywordOperation},
+    lists::{ListId, MailingList, canonical_id as canonical_list_id, extract as extract_list_id},
+    mailbox_commands::MarkedRead,
     maildir::{MaildirAccount, MaildirFile, MaildirLocation},
     moves::{MoveOperation, MoveTarget},
     msgvault::{MsgvaultAccount, MsgvaultChange, MsgvaultState},

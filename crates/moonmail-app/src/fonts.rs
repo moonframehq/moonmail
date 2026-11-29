@@ -56,6 +56,7 @@ pub struct Preferences {
     pub list_position: crate::layout::ListPosition,
     pub layout: crate::layout::Layout,
     pub columns: crate::columns::Columns,
+    pub badges: crate::unread_badges::Badges,
 }
 
 impl Default for Preferences {
@@ -76,6 +77,7 @@ impl Default for Preferences {
             list_position: Default::default(),
             layout: crate::layout::Layout::default(),
             columns: crate::columns::Columns::default(),
+            badges: crate::unread_badges::Badges::default(),
         }
     }
 }

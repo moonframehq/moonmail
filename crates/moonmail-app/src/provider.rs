@@ -36,6 +36,8 @@ mod folders;
 mod identities;
 #[path = "provider_keywords.rs"]
 mod keywords;
+#[path = "provider_mailboxes.rs"]
+mod mailboxes;
 #[path = "provider_navigation.rs"]
 mod navigation;
 #[cfg(test)]
@@ -154,6 +156,7 @@ pub struct Mail {
     discovery_job: Option<Receiver<std::result::Result<crate::account_setup::Discovery, String>>>,
     discovery_error: String,
     outside: outside::Outside,
+    boxes: mailboxes::Boxes,
 }
 
 impl Mail {
@@ -228,6 +231,7 @@ impl Mail {
             discovery_job: None,
             discovery_error: String::new(),
             outside: outside::Outside::default(),
+            boxes: Default::default(),
         }
     }
     pub fn with_composers(mut self, windows: crate::composer_windows::Windows) -> Self {
@@ -289,7 +293,7 @@ impl Mail {
         self.page = self.archive()?.page(&self.query, 75)?;
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
-        Ok(())
+        self.count_scope()
     }
 
     fn index_pending(&mut self) -> Result<bool> {
@@ -447,6 +451,7 @@ impl Mail {
         snapshot["deletion_folders"] = json!(deletion_folders);
         snapshot["folder_operations"] = json!(archive.folder_operations()?);
         self.keyword_snapshot(&mut snapshot)?;
+        self.mailbox_snapshot(&mut snapshot)?;
         self.rule_snapshot(&mut snapshot)?;
         self.partition_snapshot(&mut snapshot)?;
         snapshot["columns_key"] = json!(serde_json::to_string(&self.preferences.columns)?);
@@ -654,6 +659,11 @@ impl Mail {
             | "keyword_next" | "keyword_first" | "keyword_retry" | "keyword_discard" => {
                 self.handle_keyword(&action, &message)?
             },
+            "mark_mailbox_read"
+            | "confirm_empty_mailbox"
+            | "mailing_lists"
+            | "mailbox_style"
+            | "unread_badges" => self.handle_mailbox(&action, &message)?,
             "confirm_empty_folder" | "confirm_delete_message" => {
                 self.confirm_expunge(&action, &message)?
             },
@@ -939,12 +949,16 @@ impl Mail {
                     _ => ViewFilter::All,
                 };
                 self.refresh()?;
+                self.retarget_reader();
             },
             "search" => {
-                self.set_search(text("value"), None, false)?;
+                // A search from a view with no mail list (Outbox, Drafts,
+                // People…) searches All Messages; see docs/guide.md.
+                self.set_search(text("value"), None, text("scope") == "all")?;
             },
             "search_save" | "search_open" | "search_delete" => {
-                self.handle_search(&action, &message)?
+                self.handle_search(&action, &message)?;
+                self.refresh_smart_counts(true)?;
             },
             "next" => {
                 self.next_page()?;
@@ -1124,6 +1138,7 @@ impl Mail {
                         name => crate::layout::Layout::parse(name)?,
                     },
                     columns: self.preferences.columns.clone(),
+                    badges: self.preferences.badges,
                 };
                 settings.validate()?;
                 settings.apply_fonts(&self.font_config)?;
@@ -1325,6 +1340,7 @@ impl Mail {
 
         self.query.threaded = self.preferences.threaded;
         self.index = Some(crate::local::open_index(&self.root, &archive)?);
+        self.boxes.styles = crate::mailbox_styles::Styles::load(&self.root)?;
         self.draft = archive.latest_draft()?;
         self.archive = Some(archive);
         self.watch_outside()?;
@@ -1527,7 +1543,17 @@ impl Native for Mail {
                 changed = true;
             },
         }
+        match self.mailbox_tick() {
+            Ok(counted) => changed |= counted,
+            Err(error) => {
+                self.error = format!("{error:#}");
+                changed = true;
+            },
+        }
         if changed && let Err(error) = self.refresh().and_then(|()| self.publish(host)) {
+            host.fail(format!("{error:#}"));
+        }
+        if let Err(error) = self.publish_badges(host) {
             host.fail(format!("{error:#}"));
         }
         if let Some(event) = self.outside.composer.take() {
