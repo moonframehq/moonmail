@@ -3,9 +3,23 @@ use {
     moonmail_core::{
         BlobStore, MessageId, MimeParser, ParsedMessage, ReplyAddresses, SearchDocument,
     },
-    rusqlite::{Connection, OptionalExtension, params},
+    rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params},
     std::{path::Path, time::Duration},
 };
+
+/// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 34;
+
+/// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalCheckpoint {
+    /// Non-zero when a reader prevented all frames from being checkpointed.
+    pub busy: i64,
+    /// Total frames currently in the WAL file.
+    pub log_frames: i64,
+    /// Frames successfully moved from the WAL back into the database file.
+    pub checkpointed_frames: i64,
+}
 
 pub struct Archive {
     pub(crate) connection: Connection,
@@ -79,7 +93,7 @@ pub struct IndexWork {
 pub(crate) fn read_transaction(
     connection: &Connection,
 ) -> rusqlite::Result<rusqlite::Transaction<'_>> {
-    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Deferred)
+    rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
 }
 
 impl Archive {
@@ -88,10 +102,10 @@ impl Archive {
         let mut connection = Connection::open(root.as_ref().join("archive.sqlite3"))?;
         // Concurrent account writers must acquire the write reservation before
         // reading preconditions, avoiding un-retryable WAL snapshot upgrades.
-        connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         connection.busy_timeout(Duration::from_secs(10))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let transaction = connection.transaction()?;
         let version: i64 =
@@ -263,6 +277,79 @@ impl Archive {
             search_prepared: false,
             search_predicate: None,
         })
+    }
+
+    /// Open `archive.sqlite3` strictly read-only (`SQLITE_OPEN_READ_ONLY`,
+    /// `PRAGMA query_only = ON`, and `Deferred` transactions). Skips migrations
+    /// and never acquires a write lock; fails with [`Error::Schema`] if the
+    /// database is not yet at [`SCHEMA_VERSION`].
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        let connection = Self::open_read_only_connection(root, true)?;
+        Ok(Self {
+            connection,
+            search_prepared: false,
+            search_predicate: None,
+        })
+    }
+
+    /// Open `archive.sqlite3` read-only while allowing connection-local `TEMP`
+    /// table staging (`temp.search_matches`, `temp.search_terms`,
+    /// `temp.count_terms`) for `prepare_search`, `prepare_predicate`, and
+    /// `count_predicate`.
+    ///
+    /// Does not set `PRAGMA query_only = ON` (which blocks `TEMP` writes);
+    /// `SQLITE_OPEN_READ_ONLY` guarantees `archive.sqlite3` itself can never be
+    /// written or write-locked.
+    pub fn open_read_only_searchable(root: impl AsRef<Path>) -> Result<Self> {
+        let connection = Self::open_read_only_connection(root, false)?;
+        connection.execute_batch(
+            "PRAGMA temp_store=FILE;
+             PRAGMA temp.cache_size=-2048;
+             CREATE TEMP TABLE search_matches(id INTEGER PRIMARY KEY);",
+        )?;
+        Ok(Self {
+            connection,
+            search_prepared: false,
+            search_predicate: None,
+        })
+    }
+
+    fn open_read_only_connection(root: impl AsRef<Path>, query_only: bool) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection =
+            Connection::open_with_flags(root.as_ref().join("archive.sqlite3"), flags)?;
+        connection.set_transaction_behavior(TransactionBehavior::Deferred);
+        connection.busy_timeout(Duration::from_secs(10))?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::Schema(version));
+        }
+        if query_only {
+            connection.pragma_update(None, "query_only", "ON")?;
+        }
+        Ok(connection)
+    }
+
+    /// Run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` on this connection.
+    pub fn wal_checkpoint_passive(&self) -> Result<WalCheckpoint> {
+        self.wal_checkpoint("PASSIVE")
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on this connection (clean shutdown).
+    pub fn wal_checkpoint_truncate(&self) -> Result<WalCheckpoint> {
+        self.wal_checkpoint("TRUNCATE")
+    }
+
+    fn wal_checkpoint(&self, mode: &str) -> Result<WalCheckpoint> {
+        let sql = format!("PRAGMA wal_checkpoint({mode})");
+        let checkpoint = self.connection.query_row(&sql, [], |row| {
+            Ok(WalCheckpoint {
+                busy: row.get(0)?,
+                log_frames: row.get(1)?,
+                checkpointed_frames: row.get(2)?,
+            })
+        })?;
+        Ok(checkpoint)
     }
 
     pub fn mailbox(&self, account: &str, name: &str) -> Result<i64> {

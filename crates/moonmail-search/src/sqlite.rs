@@ -1,13 +1,16 @@
 use {
     crate::{Error, Result},
     moonmail_core::{IndexChange, MessageId, SearchIndex, SearchQuery, TextField, TextTerm},
-    rusqlite::{Connection, params},
+    rusqlite::{Connection, OpenFlags, TransactionBehavior, params},
     std::{path::Path, time::Duration},
 };
 
+/// Current `search.sqlite3` schema version (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 2;
+
 /// Owns one blocking connection; move the adapter to a dedicated worker.
 ///
-/// Disk databases use WAL and synchronous=FULL. `apply` commits both the stored
+/// Disk databases use WAL and synchronous=NORMAL. `apply` commits both the stored
 /// searchable text and FTS changes in one transaction. This does not atomically
 /// commit a separate authoritative metadata database or its synchronization cursor.
 pub struct SqliteIndex {
@@ -20,15 +23,52 @@ impl SqliteIndex {
         Self::initialize(connection)
     }
 
+    /// Open an existing `search.sqlite3` strictly read-only (`SQLITE_OPEN_READ_ONLY`,
+    /// `PRAGMA query_only = ON`, and `Deferred` transactions). Verifies
+    /// `user_version == 2` without starting a write transaction or running
+    /// migrations.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection = Connection::open_with_flags(path, flags)?;
+        connection.set_transaction_behavior(TransactionBehavior::Deferred);
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::SchemaVersion(version));
+        }
+        connection.pragma_update(None, "query_only", "ON")?;
+        Ok(Self { connection })
+    }
+
     /// For contract tests and explicitly labeled non-durable benchmarks.
     pub fn in_memory() -> Result<Self> {
         Self::initialize(Connection::open_in_memory()?)
     }
 
+    /// Run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` on this connection.
+    pub fn wal_checkpoint_passive(&self) -> Result<()> {
+        let _: (i64, i64, i64) =
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(())
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on this connection (clean shutdown).
+    pub fn wal_checkpoint_truncate(&self) -> Result<()> {
+        let _: (i64, i64, i64) =
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(())
+    }
+
     fn initialize(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         let transaction = connection.transaction()?;
         let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {

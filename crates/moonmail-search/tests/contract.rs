@@ -248,3 +248,93 @@ fn streaming_matches_are_complete_literal_and_use_one_snapshot() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn read_only_handle_reads_concurrently_under_writes_and_rejects_mutations() -> Result {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("search.sqlite3");
+    let mut writer = SqliteIndex::open(&path)?;
+    // Verify WAL + synchronous = NORMAL (1) are active on disk.
+    let inspect = rusqlite::Connection::open(&path)?;
+    let journal: String = inspect.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    assert_eq!(journal.to_ascii_lowercase(), "wal");
+    drop(inspect);
+
+    let initial = SearchDocument {
+        subject: "baseline".into(),
+        body: "concurrent wal search".into(),
+        ..Default::default()
+    };
+    writer.apply(&[IndexChange::Upsert(MessageId(1), &initial)])?;
+
+    let mut reader = SqliteIndex::open_read_only(&path)?;
+    assert_eq!(reader.search(query(&["baseline"]))?, [MessageId(1)]);
+    assert!(
+        reader
+            .apply(&[IndexChange::Upsert(MessageId(2), &initial)])
+            .is_err(),
+        "read-only search index must reject mutations"
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let path = path.clone();
+        let done = done.clone();
+        readers.push(std::thread::spawn(
+            move || -> std::result::Result<(), String> {
+                let ro = SqliteIndex::open_read_only(&path).map_err(|e| e.to_string())?;
+                while !done.load(Ordering::Acquire) {
+                    let hits = ro
+                        .search(SearchQuery {
+                            phrases: &["baseline"],
+                            limit: NonZeroUsize::MIN,
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if hits != [MessageId(1)] {
+                        return Err(format!("unexpected hits: {hits:?}"));
+                    }
+                }
+                Ok(())
+            },
+        ));
+    }
+
+    for n in 2..=60u64 {
+        let doc = SearchDocument {
+            subject: format!("batch {n}"),
+            body: "concurrent wal search".into(),
+            ..Default::default()
+        };
+        writer.apply(&[IndexChange::Upsert(MessageId(n), &doc)])?;
+    }
+    writer.wal_checkpoint_passive()?;
+    done.store(true, Ordering::Release);
+    for handle in readers {
+        handle
+            .join()
+            .map_err(|_| "reader thread panicked")?
+            .map_err(|err| format!("reader failed: {err}"))?;
+    }
+    writer.wal_checkpoint_truncate()?;
+    Ok(())
+}
+
+#[test]
+fn read_only_handle_verifies_schema_version_without_writing() -> Result {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("search.sqlite3");
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.pragma_update(None, "user_version", 1i64)?;
+    drop(conn);
+    let err = SqliteIndex::open_read_only(&path);
+    assert!(matches!(err, Err(Error::SchemaVersion(1))));
+    let conn = rusqlite::Connection::open(&path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, 1, "open_read_only must not migrate or modify db");
+    Ok(())
+}

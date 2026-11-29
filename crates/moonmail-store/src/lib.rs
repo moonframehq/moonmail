@@ -44,7 +44,7 @@ mod thread_outline;
 
 pub use {
     activity::{Activity, Call},
-    archive::{Archive, IncomingMessage, IndexWork, StoredMime},
+    archive::{Archive, IncomingMessage, IndexWork, SCHEMA_VERSION, StoredMime, WalCheckpoint},
     blobs::{BlobError, FileBlobs, content_digest},
     correspondents::Correspondent,
     counts::ScopeCount,
