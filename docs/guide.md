@@ -436,7 +436,7 @@ Bcc recipients live in the local draft and delivery envelope, never delivered MI
 **Send message** freezes the MIME
 bytes and envelope in the durable outbox before making one submission attempt.
 Outbox uses the same top or left message-list position as Inbox. Select a recipient and subject to read the frozen message and see its delivery actions.
-Outbox shows queued, sending, sent (accepted by SMTP), failed, or unknown. An
+Outbox shows **Submitted** after server acceptance and **Sent** once the Sent copy is verified. An
 interrupted/ambiguous attempt becomes **unknown**, and is never automatically
 resent. Check your server's Sent folder before composing a replacement. SMTP
 acceptance does not prove final delivery.
@@ -446,8 +446,7 @@ pages all records and lets you send queued messages, cancel queued/failed entrie
 or **Return to drafts**. Returning creates an independent draft with the original
 To/Cc/Bcc, body, reply ancestry, account, and attachment references, and atomically
 cancels the original. Older outbox entries without a compose snapshot cannot be
-restored. **Retry submission** is available only after a proven pre-submission
-failure; it reuses the same frozen bytes and envelope. Sending, accepted,
+restored. **Retry submission** is available after a definite rejection or a failure before submission. It reuses the same frozen bytes and envelope. Sending, accepted,
 cancelled, and unknown outcomes cannot be retried or returned to drafts.
 
 **Forward** creates an independent draft with empty recipients, public original
@@ -915,7 +914,12 @@ live views; original bytes remain in the archive.
   8 MiB combined PNG output, 4096×4096 dimensions, 32 MiB decoder allocation.
   Plain text remains selectable in the same stable webview.
 - No automatic SMTP retries. **Server settings → Sent messages** chooses provider-managed
-  copies (default for Gmail/Fastmail) or IMAP APPEND (other presets). APPEND uses the
+  copies (the Gmail default) or IMAP APPEND (other presets). For Fastmail SMTP, Moonmail verifies and files missing copies. After SMTP acceptance, Moonmail searches the
+  live Sent folder by Message-ID, files the frozen message if absent, and checks
+  the server again. This also runs when background Sync is paused.
+  Outbox shows **Submitted** until a Sent copy is verified. For an older accepted
+  message use **Check and file Sent copy**, or `moonmail verify-sent OUTBOX_ID`.
+  Both operate only on the sender’s IMAP mailbox. Recipient delivery is separate. APPEND uses the
   configured, unambiguous Sent role; Sync first or assign the role in Move & folders.
   Copy intent is durable before SMTP. Pending copies resume on Sync; a lost APPEND
   reply or interrupted copy becomes **unknown** and never appends automatically again.

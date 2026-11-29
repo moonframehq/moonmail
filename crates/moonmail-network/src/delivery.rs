@@ -76,29 +76,50 @@ pub fn send_queued(root: &Path, id: i64) -> Result<()> {
         )?;
         return Ok(());
     }
-    archive.prepare_sent_copy(id, account.sent_copy == crate::SentCopy::Append)?;
-    let email = account.email.clone();
-    transmit_queued(
+    let mut smtp = SmtpSubmission {
+        account: account.clone(),
+        secret: secret.clone(),
+    };
+    send_smtp_with(
         &archive,
-        &email,
+        &account,
         id,
         &FileBlobs::new(root),
-        &mut SmtpSubmission {
-            account: account.clone(),
-            secret: secret.clone(),
-        },
-    )?;
-    if account.sent_copy == crate::SentCopy::Append {
-        let result = (|| {
-            let mut incoming = crate::RustImap::connect(&account, &secret)?;
-            crate::sent_copy::save_native(
-                &mut incoming,
-                &account,
-                &archive,
-                &FileBlobs::new(root),
-                id,
-            )
-        })();
+        &mut smtp,
+        || crate::RustImap::connect(&account, &secret),
+    )
+}
+
+/// Complete the SMTP workflow with caller-provided connections (including
+/// private trust roots). Filing never re-enters the submission adapter.
+pub fn send_smtp_with(
+    archive: &Archive,
+    account: &Account,
+    id: i64,
+    blobs: &FileBlobs,
+    submission: &mut impl Submission<Error = crate::SubmitError>,
+    connect: impl FnOnce() -> Result<crate::RustImap>,
+) -> Result<()> {
+    let item = archive.outbox_item(id)?;
+    if account.transport != crate::Transport::Imap
+        || item.account != account.email
+        || item.state != "queued"
+    {
+        return Err(
+            DeliveryError::<crate::SubmitError, moonmail_store::BlobError>::Ineligible.into(),
+        );
+    }
+    let verify = account.provider == crate::Provider::Fastmail && item.rfc_id.is_some();
+    if verify {
+        archive.prepare_verified_sent_copy(id)?;
+    } else {
+        archive.prepare_sent_copy(id, account.sent_copy == crate::SentCopy::Append)?;
+    }
+    transmit_queued(archive, &account.email, id, blobs, submission)?;
+    if verify || account.sent_copy == crate::SentCopy::Append {
+        let result = connect().and_then(|mut incoming| {
+            crate::sent_copy::save_native(&mut incoming, account, archive, blobs, id)
+        });
         result.map_err(|error| Error::SentCopyPending(Box::new(error)))?;
     }
     Ok(())

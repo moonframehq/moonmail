@@ -29,6 +29,7 @@ mod moves;
 mod recipients;
 mod remote_drafts;
 mod sent_copy;
+mod sent_verification;
 mod submission;
 mod sync;
 
@@ -38,7 +39,7 @@ pub use {
     auth::{Auth, AuthError, LoginSecret, oauth_bearer},
     composition::{ReplyMode, compose_reply, compose_reply_with_identities},
     credentials::{CredentialStore, Keychain, KeychainError},
-    delivery::{DeliveryError, DeliveryResult, send_queued, transmit_queued},
+    delivery::{DeliveryError, DeliveryResult, send_queued, send_smtp_with, transmit_queued},
     error::{Error, Result},
     forwarding::compose_forward,
     identities::{choose_identity, insert_signature, validate_identity},
@@ -50,6 +51,7 @@ pub use {
     live::{LiveAccount, LiveStatus},
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
+    sent_verification::{repair_sent_copy, verify_sent_copy},
     submission::{
         PrepareError, PreparedMessage, SmtpSubmission, Submission, SubmissionFailure, SubmitError,
         prepare_message, prepare_message_with_attachments,

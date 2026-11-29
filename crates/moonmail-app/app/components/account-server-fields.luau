@@ -22,7 +22,7 @@ local function build(props)
 	end
 	table.insert(rows, ui.column { gap = "small", shrink = false,
 		ui.text { "Sent messages", weight = "semibold", size = "small" },
-		ui.row {
+		if props.provider == "fastmail" then ui.text { "Check Sent after submission and file a copy if missing.", tone = "muted", wrap = true } else ui.row {
 			ui.button { label = "Provider saves a copy", small = true, variant = if config.sent_copy == "server" then "primary" else "ghost", msg = { account_field = "sent_copy", value = "server" }, to = "settings" },
 			ui.button { label = "Save through IMAP", small = true, variant = if config.sent_copy == "append" then "primary" else "ghost", msg = { account_field = "sent_copy", value = "append" }, to = "settings" },
 		},

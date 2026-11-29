@@ -66,6 +66,19 @@ pub(crate) fn save_native(
     blobs: &FileBlobs,
     id: i64,
 ) -> Result<()> {
+    let item = archive.outbox_item(id)?;
+    if item.account == account.email && item.state == "sent" {
+        match item.sent_copy_state.as_str() {
+            "verify" | "confirm" => {
+                return crate::verify_sent_copy(incoming, account, archive, blobs, id);
+            },
+            "pending" if account.provider == crate::Provider::Fastmail && item.rfc_id.is_some() => {
+                return crate::verify_sent_copy(incoming, account, archive, blobs, id);
+            },
+            "verified" => return Ok(()),
+            _ => {},
+        }
+    }
     let result = save_sent_copy(incoming, account, archive, blobs, id);
     if matches!(result, Err(SentCopyError::Ineligible)) {
         // The explicit Send worker and live sync can observe the same pending
@@ -73,7 +86,10 @@ pub(crate) fn save_native(
         let item = archive.outbox_item(id)?;
         if item.account == account.email
             && item.state == "sent"
-            && matches!(item.sent_copy_state.as_str(), "copying" | "saved")
+            && matches!(
+                item.sent_copy_state.as_str(),
+                "copying" | "saved" | "verified"
+            )
         {
             return Ok(());
         }

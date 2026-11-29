@@ -15,6 +15,8 @@ pub enum SubmitError {
     Account(#[source] Box<Error>),
     #[error("SMTP connection/authentication failed before submission")]
     Connect(#[source] mail_send::Error),
+    #[error("Mail server rejected this message (SMTP {0}); return it to Drafts to edit it")]
+    Rejected(u16),
     #[error("SMTP delivery outcome is uncertain; check Sent before composing a replacement")]
     Unknown(#[source] mail_send::Error),
     #[error("SMTP TLS configuration failed: {0}")]
@@ -35,7 +37,7 @@ pub trait Submission {
     ) -> std::result::Result<(), Self::Error>;
 
     /// The conservative default forbids retries. Override only when the adapter
-    /// can prove no recipient submission began (including no partial delivery).
+    /// can prove the server accepted no delivery, including partial delivery.
     fn failure(_error: &Self::Error) -> SubmissionFailure {
         SubmissionFailure::Unknown
     }
@@ -104,7 +106,17 @@ impl SmtpSubmission {
                         raw,
                     ))
                     .await
-                    .map_err(SubmitError::Unknown)?;
+                    .map_err(|error| match error {
+                        // send() issues one DATA only after all RCPTs succeed.
+                        // An explicit negative reply rejects that transaction;
+                        // losing the final reply leaves its outcome uncertain.
+                        mail_send::Error::UnexpectedReply(reply)
+                            if (400..600).contains(&reply.code()) =>
+                        {
+                            SubmitError::Rejected(reply.code())
+                        },
+                        other => SubmitError::Unknown(other),
+                    })?;
                 Ok(())
             })
     }

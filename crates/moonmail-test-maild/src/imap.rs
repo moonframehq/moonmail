@@ -281,12 +281,33 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     .as_deref()
                     .ok_or(Error::Invalid("Select a mailbox"))?,
             )?;
-            if !matches!(criteria.as_ref(), [SearchKey::All]) {
-                return Err(Error::Invalid("Unsupported SEARCH criteria"));
-            }
+            let message_id = match criteria.as_ref() {
+                [SearchKey::All] => None,
+                [SearchKey::Header(name, value)]
+                    if name.as_ref().eq_ignore_ascii_case(b"Message-ID") =>
+                {
+                    Some(value.as_ref())
+                },
+                _ => return Err(Error::Invalid("Unsupported SEARCH criteria")),
+            };
             out.extend_from_slice(b"* SEARCH");
             for message in &folder.messages {
-                write!(out, " {}", message.uid)?;
+                let matches = message_id.is_none_or(|id| {
+                    message
+                        .raw
+                        .split(|&byte| byte == b'\n')
+                        .map(<[u8]>::trim_ascii_end)
+                        .take_while(|line| !line.is_empty())
+                        .any(|line| {
+                            line.split_at_checked(11).is_some_and(|(field, value)| {
+                                field.eq_ignore_ascii_case(b"Message-ID:")
+                                    && value.trim_ascii().eq_ignore_ascii_case(id)
+                            })
+                        })
+                });
+                if matches {
+                    write!(out, " {}", message.uid)?;
+                }
             }
             out.extend_from_slice(b"\r\n");
         },
@@ -313,6 +334,7 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                         item,
                         MessageDataItemName::Uid
                             | MessageDataItemName::Flags
+                            | MessageDataItemName::Rfc822Header
                             | MessageDataItemName::Rfc822Size
                             | MessageDataItemName::InternalDate
                             | MessageDataItemName::BodyExt {
@@ -354,6 +376,15 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                             " FLAGS ({})",
                             message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
                         )?,
+                        MessageDataItemName::Rfc822Header => {
+                            let end = message
+                                .raw
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map_or(message.raw.len(), |i| i + 4);
+                            write!(out, " RFC822.HEADER {{{end}}}\r\n")?;
+                            out.extend_from_slice(&message.raw[..end]);
+                        },
                         MessageDataItemName::Rfc822Size => {
                             write!(out, " RFC822.SIZE {}", message.raw.len())?
                         },

@@ -91,6 +91,18 @@ fn run() -> Result<ExitCode> {
     // Agent tools run beside the open app as a second archive client, so they
     // skip the app's exclusive lock and its startup recovery.
     match args.first().map(String::as_str) {
+        Some("verify-sent") => {
+            anyhow::ensure!(args.len() == 2, "Usage: moonmail verify-sent OUTBOX_ID");
+            let id = args[1].parse::<i64>()?;
+            moonmail_network::repair_sent_copy(&root, id)?;
+            println!(
+                "{}",
+                moonmail_store::Archive::open(&root)?
+                    .outbox_item(id)?
+                    .sent_copy_detail
+            );
+            return Ok(ExitCode::SUCCESS);
+        },
         Some("agent") => return Ok(agent::cli::run(&root, &args[1..])),
         Some("mcp") => {
             let stdin = std::io::stdin();

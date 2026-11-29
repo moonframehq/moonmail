@@ -384,7 +384,14 @@ impl Mail {
         snapshot["outbox_reader"] = json!(self.outbox_reader);
         snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
         if let Some(rows) = snapshot["outbox"].as_array_mut() {
+            let accounts = Account::load_all(&self.root)?;
             for row in rows {
+                row["can_verify"] = json!(
+                    row["state"] == "sent"
+                        && row["rfc_id"].is_string()
+                        && accounts.iter().any(|a| row["account"] == a.email
+                            && a.transport == moonmail_network::Transport::Imap)
+                );
                 row["date_label"] = json!(reader::date_label(row["created"].as_i64()));
             }
         }
@@ -423,6 +430,7 @@ impl Mail {
         self.rule_snapshot(&mut snapshot)?;
         self.partition_snapshot(&mut snapshot)?;
         snapshot["columns_key"] = json!(serde_json::to_string(&self.preferences.columns)?);
+        snapshot["outbox_pending_count"] = json!(archive.outbox_pending_count()?);
         snapshot["outbox_count"] = json!(archive.outbox_count()?);
         snapshot["syncing"] = json!(self.workers.running());
         snapshot["account_sync_status"] = json!(self.workers.details());
@@ -1176,7 +1184,9 @@ impl Mail {
             },
             "outbox_open" | "outbox_select" | "outbox_move" | "outbox_first"
             | "outbox_previous" | "outbox_next" | "outbox_cancel" | "outbox_edit"
-            | "outbox_retry" | "outbox_sent" => self.handle_outbox(&action, &message)?,
+            | "outbox_retry" | "outbox_verify" | "outbox_sent" => {
+                self.handle_outbox(&action, &message)?
+            },
             "queue" | "queue_only" => {
                 if self.demo && action == "queue" {
                     bail!("Sending is disabled in the synthetic demo");

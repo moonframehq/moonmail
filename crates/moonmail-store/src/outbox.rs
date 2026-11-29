@@ -18,6 +18,7 @@ pub struct OutboxItem {
     pub editable: bool,
     pub sent_status: String,
     pub sent_message: Option<moonmail_core::MessageId>,
+    pub rfc_id: Option<String>,
     pub sent_copy_state: String,
     pub sent_copy_detail: String,
 }
@@ -27,13 +28,14 @@ pub struct OutboxPage {
     pub next: Option<i64>,
 }
 
-const SELECT: &str = "SELECT id,account,blob,sender,recipients,subject,state,detail,draft_json IS NOT NULL,sent_status,sent_message,sent_copy_state,sent_copy_detail,created FROM outbox";
+const SELECT: &str = "SELECT id,account,blob,sender,recipients,subject,state,detail,draft_json IS NOT NULL,sent_status,sent_message,sent_copy_state,sent_copy_detail,created,rfc_id FROM outbox";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(OutboxItem, String)> {
     Ok((
         OutboxItem {
             id: row.get(0)?,
             created: row.get(13)?,
+            rfc_id: row.get(14)?,
             account: row.get(1)?,
             blob: row.get(2)?,
             sender: row.get(3)?,
@@ -148,6 +150,16 @@ impl Archive {
             })? as u64)
     }
 
+    /// The sidebar badge counts work awaiting submission, verification or review.
+    /// Verified submissions remain available in the Outbox history.
+    pub fn outbox_pending_count(&self) -> Result<u64> {
+        Ok(self.connection.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state IN ('queued','sending','failed','unknown')
+             OR (state='sent' AND rfc_id IS NOT NULL AND sent_copy_state!='verified' AND sent_status!='visible')",
+            [], |row| row.get::<_, i64>(0),
+        )? as u64)
+    }
+
     pub fn claim_send(&self, id: i64) -> Result<bool> {
         Ok(self.connection.execute(
             "UPDATE outbox SET state='sending',detail='' WHERE id=?1 AND state='queued'",
@@ -155,7 +167,7 @@ impl Archive {
         )? == 1)
     }
 
-    /// `failed` means the adapter proved submission did not begin. Any ambiguity
+    /// `failed` means the adapter proved the server did not accept the message. Any ambiguity
     /// must be recorded as `unknown`; neither state is retried automatically.
     pub fn send_result(&self, id: i64, state: &str, detail: &str) -> Result<()> {
         if !matches!(state, "sent" | "failed" | "unknown") {
@@ -173,7 +185,7 @@ impl Archive {
 
     pub fn retry_outbox(&self, id: i64) -> Result<()> {
         if self.connection.execute("UPDATE outbox SET state='queued',detail='Explicit retry requested' WHERE id=?1 AND state='failed'", [id])? != 1 {
-            return Err(Error::Invalid("Only a known pre-submission failure can be retried"));
+            return Err(Error::Invalid("Only a known submission failure can be retried"));
         }
         Ok(())
     }

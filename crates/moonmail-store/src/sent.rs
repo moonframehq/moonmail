@@ -40,6 +40,7 @@ impl Archive {
         // Finding a unique remote copy resolves an uncertain APPEND without
         // attempting either SMTP or IMAP delivery again.
         transaction.execute("UPDATE outbox SET sent_copy_state='saved',sent_copy_detail='Observed a matching remote Sent copy' WHERE account=?1 AND sent_status='visible' AND sent_copy_state IN ('pending','unknown')", [account])?;
+        transaction.execute("UPDATE outbox SET sent_copy_state='verified',sent_copy_detail='Message-ID verified in synced Sent' WHERE account=?1 AND sent_status='visible' AND sent_copy_state IN ('verify','confirm')", [account])?;
         transaction.commit()?;
         Ok(())
     }

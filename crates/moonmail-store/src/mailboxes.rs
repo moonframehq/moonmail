@@ -38,22 +38,8 @@ impl Archive {
     /// Prefer the user's explicit role mapping. Never guess a destructive
     /// destination from a translated/display folder name or an ambiguous role.
     pub fn role_mailbox(&self, account: &str, role: MailboxRole) -> Result<i64> {
-        let explicit = self
-            .connection
-            .query_row(
-                "SELECT id,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
-                params![account, role.as_str()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .optional()?;
-        if let Some((id, active)) = explicit {
-            return if active {
-                Ok(id)
-            } else {
-                Err(Error::Invalid(
-                    "The configured role folder is unavailable; choose a new folder override",
-                ))
-            };
+        if let Some((id, _)) = self.role_override(account, role)? {
+            return Ok(id);
         }
         let mut statement = self.connection.prepare(
             "SELECT id FROM mailboxes WHERE account=?1 AND active=1 AND selectable=1
@@ -73,6 +59,20 @@ impl Archive {
             ));
         }
         Ok(id)
+    }
+
+    pub fn role_override(&self, account: &str, role: MailboxRole) -> Result<Option<(i64, String)>> {
+        let explicit = self.connection.query_row(
+            "SELECT id,name,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
+            params![account, role.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?))
+        ).optional()?;
+        match explicit {
+            Some((id, name, true)) => Ok(Some((id, name))),
+            Some(_) => Err(Error::Invalid(
+                "The configured role folder is unavailable; choose a new folder override",
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Apply a complete, successful remote LIST to one account's mailbox

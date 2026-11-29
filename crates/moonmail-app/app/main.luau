@@ -291,7 +291,9 @@ local function folder_nodes(layout, row_height, children, nodes, state, mail, de
 	end
 end
 
-local function delivery_label(state)
+local function delivery_label(item)
+	local state = item.state
+	if state == "sent" and item.sent_copy_state ~= "verified" and item.sent_status ~= "visible" then return "Submitted" end
 	return ({ queued = "Queued", sending = "Sending", sent = "Sent", failed = "Failed", unknown = "Delivery unknown", cancelled = "Cancelled" })[state] or state
 end
 
@@ -535,7 +537,7 @@ return mod {
 			end
 		end
 		table.insert(sidebar, mailbox_row(layout, row_height, "Drafts", "file-text", "muted-foreground", "#8b929b", mail.draft_count or 0, state.pane == "drafts", "drafts"))
-		table.insert(sidebar, mailbox_row(layout, row_height, "Outbox", "upload", "muted-foreground", "#8b929b", mail.outbox_count or 0, state.pane == "outbox", "outbox"))
+		table.insert(sidebar, mailbox_row(layout, row_height, "Outbox", "upload", "muted-foreground", "#8b929b", mail.outbox_pending_count or 0, state.pane == "outbox", "outbox"))
 		if layout == "moonmail" then
 			table.insert(sidebar, mailbox_row(layout, row_height, "People", "users", "muted-foreground", "#8b5cf6", nil, state.pane == "people", "people"))
 		end
@@ -662,12 +664,18 @@ return mod {
 						header_field("Recipients", table.concat(item.recipients, ", "), 68),
 					},
 					ui.column { class = "reader-notice", padding = "small", gap = "small", shrink = false,
-						ui.text { delivery_label(item.state) .. (if item.detail ~= "" then " · " .. item.detail else ""), weight = "medium" },
+						ui.text { delivery_label(item) .. (if item.detail ~= "" then " · " .. item.detail else ""), weight = "medium" },
 						if item.state == "unknown" and item.detail == "" then ui.text { "Check Sent before composing a replacement.", tone = "muted" } else nil,
-						if item.sent_copy_state and item.sent_copy_state ~= "server" then ui.text { "IMAP Sent copy: " .. item.sent_copy_state .. (if item.sent_copy_detail ~= "" then " · " .. item.sent_copy_detail else " · Sync to finish saving"), tone = if item.sent_copy_state == "unknown" then "accent" else "muted" } else nil,
-						if item.state == "sent" or item.state == "unknown" then ui.text { ({ visible = "Sent copy: matching Message-ID visible in synced Sent", missing = "Sent copy: not found in synced Sent; this does not prove non-delivery", ambiguous = "Sent copy: multiple matches; inspect Sent", unavailable = "Sent copy: configure an unambiguous Sent folder role", pending = "Sent copy: awaiting Sync", untracked = "Sent copy: older entry has no tracked Message-ID" })[item.sent_status or "untracked"], tone = "muted" } else nil,
+						if item.sent_copy_state == "verified" or item.sent_status == "visible" then ui.text { "Copy verified in Sent", tone = "muted" }
+						elseif item.state == "sent" or item.state == "unknown" then ui.text {
+							if item.sent_copy_state == "unknown" then "Sent filing outcome unknown. Check for an existing copy."
+							elseif item.sent_copy_state == "confirm" or item.sent_copy_state == "saved" then "Sent copy filed. Awaiting verification."
+							elseif item.sent_status == "ambiguous" then "Multiple matching messages in Sent."
+							elseif item.sent_status == "untracked" then "This older message has no tracked Message-ID."
+							else "Sent copy unverified.", tone = "muted" } else nil,
 						if (item.state == "queued" or item.state == "failed") and not item.editable then ui.text { "Older entry: no saved draft snapshot available for editing.", tone = "muted" } else nil,
 						ui.row {
+							if item.can_verify and item.sent_copy_state ~= "verified" and item.sent_status ~= "visible" then ui.button { label = if item.sent_copy_state == "unknown" or item.sent_copy_state == "confirm" or item.sent_copy_state == "saved" then "Check Sent copy" else "Check and file Sent copy", small = true, disabled = mail.demo or mail.busy, msg = { action = "outbox_verify", id = item.id } } else nil,
 							if item.sent_message then ui.button { label = "Show Sent copy", small = true, msg = { action = "outbox_sent", id = item.id } } else nil,
 							if item.state == "queued" then ui.button { label = "Send queued message", small = true, disabled = mail.demo or mail.busy, msg = { action = "send", id = item.id }, to = "provider:mail" } else nil,
 							if item.state == "failed" then ui.button { label = "Retry submission", small = true, disabled = mail.demo or mail.busy, msg = { action = "outbox_retry", id = item.id }, to = "provider:mail" } else nil,
@@ -813,7 +821,7 @@ return mod {
 			items = {}
 			for _, entry in mail.outbox or {} do
 				table.insert(items, { id = entry.id, sender = table.concat(entry.recipients, ", "), subject = if entry.subject == "" then "(No subject)" else entry.subject,
-					date_label = entry.date_label, delivery = delivery_label(entry.state) })
+					date_label = entry.date_label, delivery = delivery_label(entry) })
 			end
 			anchor = (mail.outbox_reader or {}).id
 			key = "outbox-" .. tostring(if items[1] then items[1].id else 0)
@@ -1020,7 +1028,7 @@ return mod {
 									items = {
 										{ id = "mail", icon = "mails", tooltip = "Mail", count = total_unread, msg = "mail" },
 										{ id = "drafts", icon = "file-text", tooltip = "Drafts", count = mail.draft_count or 0, msg = "drafts" },
-										{ id = "outbox", icon = "send", tooltip = "Outbox", count = mail.outbox_count or 0, msg = "outbox" },
+										{ id = "outbox", icon = "send", tooltip = "Outbox", count = mail.outbox_pending_count or 0, msg = "outbox" },
 										{ id = "searches", icon = "search", tooltip = "Saved searches", msg = "searches" },
 										{ id = "operations", icon = "list-checks", tooltip = "Mail operations", count = mail.unresolved_operations or 0, msg = "operations" },
 									},

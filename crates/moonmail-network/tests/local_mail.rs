@@ -5,7 +5,7 @@ use {
     moonmail_network::{
         Account, IncomingMail, LoginSecret, Provider, ReplyMode, RustImap, SmtpSubmission,
         Submission, SubmissionFailure, SubmitError, TlsMode, compose_reply,
-        prepare_message_with_attachments, synchronize_cancellable, transmit_queued,
+        prepare_message_with_attachments, synchronize_cancellable,
     },
     moonmail_store::{Archive, Draft, DraftAttachment, FileBlobs},
     moonmail_test_maild::{ACCOUNTS, Config, Endpoints, PASSWORD, Server},
@@ -202,29 +202,26 @@ impl Peer {
             &recipients,
             parsed.message_id.as_deref(),
         )?;
-        archive.prepare_sent_copy(id, !server_sent)?;
-        transmit_queued(
+        let mut account = self.account.clone();
+        account.sent_copy = if server_sent {
+            moonmail_network::SentCopy::Server
+        } else {
+            moonmail_network::SentCopy::Append
+        };
+        moonmail_network::send_smtp_with(
             &archive,
-            &self.account.email,
+            &account,
             id,
             &blobs,
             &mut TrustedSubmission {
                 smtp: SmtpSubmission {
-                    account: self.account.clone(),
+                    account: account.clone(),
                     secret: self.secret.clone(),
                 },
                 fixture,
             },
+            || RustImap::connect_with_tls(&account, &self.secret, &fixture.imap),
         )?;
-        if !server_sent {
-            moonmail_network::save_sent_copy(
-                &mut fixture.incoming(self)?,
-                &self.account,
-                &archive,
-                &blobs,
-                id,
-            )?;
-        }
         Ok((id, raw))
     }
 
@@ -410,6 +407,165 @@ fn local_round_trip() -> Result {
     let fixture = Fixture::new(true, false)?;
     for mode in [TlsMode::Implicit, TlsMode::Starttls] {
         round_trip(&fixture, mode, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fastmail_verifies_sent_with_and_without_server_filing() -> Result {
+    for server_files in [false, true] {
+        let fixture = Fixture::new(false, server_files)?;
+        let mut sender = fixture.peer(0, TlsMode::Implicit)?;
+        sender.account.provider = Provider::Fastmail;
+        let recipient = fixture.peer(1, TlsMode::Implicit)?;
+        // Sending must also work before the first mailbox sync.
+        let draft = Draft {
+            id: "verify".into(),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Sent verification".into(),
+            body: "One submission".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
+        assert_eq!(
+            archive.outbox_item(id)?.sent_copy_detail,
+            if server_files {
+                "Existing copy verified in IMAP Sent"
+            } else {
+                "Filed and verified in IMAP Sent"
+            }
+        );
+        assert!(archive.retry_outbox(id).is_err());
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        fixture.sync(&recipient)?;
+        fixture.sync(&sender)?;
+        recipient.observe(&raw, MailboxRole::Inbox)?;
+        sender.observe(&raw, MailboxRole::Sent)?;
+        assert_eq!(archive.outbox_item(id)?.sent_status, "visible");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_recipient_allows_draft_recovery_before_any_delivery() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    let draft = Draft {
+        id: "rejected".into(),
+        account: sender.account.email.clone(),
+        recipients: format!("{}, absent@example.invalid", recipient.account.email),
+        subject: "Correct the address".into(),
+        body: "Editable original".into(),
+        ..Default::default()
+    };
+    assert!(sender.send(&fixture, &draft, true).is_err());
+    let mut archive = Archive::open(sender.root.path())?;
+    let item = archive.outbox()?.pop().ok_or("missing rejected entry")?;
+    assert_eq!(item.state, "failed");
+    assert!(item.detail.contains("550"));
+    let recovered = archive.restore_outbox_draft(item.id, "corrected")?;
+    assert_eq!(recovered.body, draft.body);
+    let mut session = fixture.session(&recipient)?;
+    assert_eq!(session.examine("INBOX")?.exists, 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_accepted_copy_can_be_repaired_once_after_reopening() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    let draft = Draft {
+        id: "legacy".into(),
+        account: sender.account.email.clone(),
+        recipients: recipient.account.email.clone(),
+        subject: "Older accepted message".into(),
+        body: "Frozen before the repair".into(),
+        ..Default::default()
+    };
+    let (id, raw) = sender.send(&fixture, &draft, true)?;
+    let archive = Archive::open(sender.root.path())?;
+    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "server");
+    let mut session = fixture.session(&sender)?;
+    assert_eq!(session.examine("Sent")?.exists, 0);
+    assert_eq!(archive.outbox_pending_count()?, 1);
+    archive.request_sent_verification(id)?;
+    drop(archive);
+    for _ in 0..2 {
+        let archive = Archive::open(sender.root.path())?;
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
+        assert!(archive.retry_outbox(id).is_err());
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    assert_eq!(session.examine("Sent")?.exists, 1);
+    fixture.sync(&recipient)?;
+    recipient.observe(&raw, MailboxRole::Inbox)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_filing_only_observes_remote_state() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    for server_committed in [false, true] {
+        let draft = Draft {
+            id: format!("interrupted-{server_committed}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Interrupted filing".into(),
+            body: "Keep the original".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        archive.request_sent_verification(id)?;
+        assert!(archive.claim_sent_copy(id, "Sent")?);
+        if server_committed {
+            fixture.incoming(&sender)?.append_sent("Sent", &raw)?;
+        }
+        drop(archive);
+        let archive = Archive::open(sender.root.path())?;
+        archive.recover_interrupted_sent_copies()?;
+        archive.request_sent_verification(id)?;
+        let check = moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        );
+        assert_eq!(check.is_ok(), server_committed);
+        assert_eq!(
+            archive.outbox_item(id)?.sent_copy_state,
+            if server_committed {
+                "verified"
+            } else {
+                "unknown"
+            }
+        );
+        assert!(archive.retry_outbox(id).is_err());
+        assert_eq!(
+            fixture.session(&sender)?.examine("Sent")?.exists,
+            u32::from(server_committed)
+        );
     }
     Ok(())
 }

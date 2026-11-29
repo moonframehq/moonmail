@@ -170,6 +170,9 @@ impl Mail {
             .context("Missing outbox ID")?;
         match action {
             "outbox_select" => self.select_outbox(id)?,
+            "outbox_verify" => {
+                self.launch(move |root, _| Ok(moonmail_network::repair_sent_copy(&root, id)?))?;
+            },
             "outbox_sent" => {
                 let item = self.archive()?.outbox_item(id)?;
                 self.archive_mut()?.reconcile_sent(&item.account)?;
