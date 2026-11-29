@@ -4,6 +4,7 @@ members = [
   "crates/moonmail-app",
   "crates/moonmail-bench",
   "crates/moonmail-core",
+  "crates/moonmail-crypto",
   "crates/moonmail-mime",
   "crates/moonmail-network",
   "crates/moonmail-search",
@@ -43,6 +44,7 @@ mailparse                = "0.18"
 markdown                 = "1"
 moonframe                = { default-features = false, features = ["acp", "browser", "chat", "dock", "markdown", "status-item", "studio"], git = "https://github.com/moonframehq/moonframe", rev = "c33824730b7ab62571aa9e65462b7a27ce6e660a" }
 moonmail-core            = { path = "crates/moonmail-core" }
+moonmail-crypto          = { path = "crates/moonmail-crypto" }
 moonmail-mime            = { path = "crates/moonmail-mime" }
 moonmail-network         = { path = "crates/moonmail-network" }
 moonmail-search          = { path = "crates/moonmail-search" }
@@ -61,6 +63,7 @@ rustls                   = { default-features = false, features = ["aws_lc_rs", 
 rustls-platform-verifier = "0.7"
 secrecy                  = { features = ["serde"], version = "0.10" }
 security-framework       = "=3.7.0"
+security-framework-sys   = "=2.17.0"
 serde                    = { features = ["derive"], version = "1" }
 serde_json               = "1"
 sha2                     = "0.11"

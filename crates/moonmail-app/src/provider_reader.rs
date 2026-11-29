@@ -96,6 +96,9 @@ impl Mail {
 
     pub(super) fn prepare_reader(&mut self, detail: &MailDetail) -> Result<()> {
         let revision = self.reader_revision.wrapping_add(1);
+        // Opened (decrypted) content never goes to a WebKit reader file.
+        let opened = self.security.view(detail);
+        let detail = opened.as_ref().unwrap_or(detail);
 
         let rich = detail.html.as_deref().map(|s| {
             crate::page::sanitize_images(
@@ -106,7 +109,13 @@ impl Mail {
         });
         let fragments = self.reader_fragments(detail, rich);
         let font = &self.reader_font();
-        match self.preferences.reader_renderer {
+        // Opened (decrypted) content never reaches WebKit, which writes files.
+        let renderer = if opened.is_some() {
+            Renderer::Native
+        } else {
+            self.preferences.reader_renderer
+        };
+        match renderer {
             Renderer::Native => {
                 let plain = if fragments.plain_is_text {
                     Native.plain(&detail.text, font)?

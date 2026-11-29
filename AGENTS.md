@@ -13,6 +13,8 @@ local archive, MIME/search adapters, Fastmail workers, and comparison harness.
 - `moonmail-bench`: synthetic corpus and generic comparison harnesses.
 - `moonmail-store`: authoritative SQLite metadata, immutable blobs, durable journal/outbox.
 - `moonmail-network`: generic incoming/submission/credential boundaries, Fastmail adapters.
+- `moonmail-crypto`: S/MIME (macOS Security framework) and OpenPGP (`gpg --batch`)
+  behind narrow verify/open/sign/encrypt traits. No key material, no stored plaintext.
 - `moonmail-app`: CLI, Moonframe provider, Luau shell and bounded UI snapshots.
 - `moonmail-test-maild`: ephemeral Rust IMAP/SMTP fixture, native and Docker protocol tests.
 - The chosen IMAP dependency is exactly `3.0.0-alpha.15` of `imap` (rust-imap).

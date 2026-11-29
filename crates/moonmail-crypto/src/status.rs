@@ -1,0 +1,151 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Smime,
+    OpenPgp,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smime => "S/MIME",
+            Self::OpenPgp => "OpenPGP",
+        }
+    }
+}
+
+/// What the engine concluded about one signature, before Moonmail compares
+/// the signer with the From header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureStatus {
+    /// The bytes match and the certificate or key is trusted.
+    Valid,
+    /// The bytes do not match the signature, or the key was revoked.
+    Invalid,
+    /// No certificate or public key for the signer is available.
+    UnknownKey,
+    /// The bytes match, but the certificate chain or key validity is not
+    /// trusted (self-signed, unknown CA, expired, or an uncertified key).
+    Untrusted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Verification {
+    pub status: SignatureStatus,
+    /// Certificate subject or OpenPGP user ID, for display only.
+    pub signer: String,
+    /// Every address the certificate or key binds to the signer.
+    pub addresses: Vec<String>,
+}
+
+/// The reader's verdict, including the From comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Valid,
+    Invalid,
+    UnknownKey,
+    Untrusted,
+    /// A good signature from a signer whose addresses exclude every From address.
+    SignerMismatch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SignatureReport {
+    pub verdict: Verdict,
+    pub signer: String,
+    pub addresses: Vec<String>,
+}
+
+impl SignatureReport {
+    /// An invalid signature stays invalid; otherwise a signer that does not
+    /// cover any From address is a mismatch, even when trusted.
+    pub fn new(verification: Verification, from: &[String]) -> Self {
+        let covered = verification.addresses.iter().any(|signer| {
+            from.iter()
+                .any(|address| address.trim().eq_ignore_ascii_case(signer.trim()))
+        });
+        let verdict = match verification.status {
+            SignatureStatus::Invalid => Verdict::Invalid,
+            SignatureStatus::UnknownKey => Verdict::UnknownKey,
+            _ if !covered => Verdict::SignerMismatch,
+            SignatureStatus::Valid => Verdict::Valid,
+            SignatureStatus::Untrusted => Verdict::Untrusted,
+        };
+        Self {
+            verdict,
+            signer: verification.signer,
+            addresses: verification.addresses,
+        }
+    }
+}
+
+/// Everything the reader shows about a message's protection. It never holds
+/// decrypted content.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct SecurityReport {
+    pub protocol: Option<Protocol>,
+    pub encrypted: bool,
+    pub decrypted: bool,
+    pub signature: Option<SignatureReport>,
+    /// A protocol Moonmail cannot check, such as an unknown `multipart/signed`.
+    pub unsupported: Option<String>,
+}
+
+impl SecurityReport {
+    pub fn is_protected(&self) -> bool {
+        self.protocol.is_some() || self.unsupported.is_some()
+    }
+
+    /// One line for the reader notice.
+    pub fn label(&self) -> String {
+        if let Some(protocol) = &self.unsupported {
+            return format!("Unsupported protection ({protocol}); not checked");
+        }
+        let Some(protocol) = self.protocol else {
+            return String::new();
+        };
+        let name = protocol.label();
+        let mut parts = Vec::new();
+        if self.encrypted {
+            parts.push(if self.decrypted {
+                format!("Decrypted {name} message (shown from memory only)")
+            } else {
+                format!("Encrypted with {name}")
+            });
+        }
+        match &self.signature {
+            Some(report) => {
+                let who = if report.signer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" by {}", report.signer)
+                };
+                parts.push(match report.verdict {
+                    Verdict::Valid => format!("Valid {name} signature{who}"),
+                    Verdict::Invalid => {
+                        format!("Invalid {name} signature{who}: the message changed after signing")
+                    },
+                    Verdict::UnknownKey => {
+                        format!("{name} signature from an unknown key; it cannot be checked")
+                    },
+                    Verdict::Untrusted => {
+                        format!("{name} signature{who} is intact, but the signer is not trusted")
+                    },
+                    Verdict::SignerMismatch => format!(
+                        "{name} signature{who} does not match the sender ({})",
+                        report.addresses.join(", ")
+                    ),
+                });
+            },
+            None if !self.encrypted || self.decrypted => {
+                parts.push(format!("Not signed inside the {name} envelope"))
+            },
+            None => {},
+        }
+        parts.join(" · ")
+    }
+}

@@ -5370,6 +5370,7 @@ dependencies = [
  "linkify",
  "moonframe",
  "moonmail-core",
+ "moonmail-crypto",
  "moonmail-mime",
  "moonmail-network",
  "moonmail-search",
@@ -5411,6 +5412,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonmail-crypto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "mail-builder",
+ "mailparse",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "moonmail-mime"
 version = "0.1.0"
 dependencies = [
@@ -5434,6 +5450,7 @@ dependencies = [
  "mailparse",
  "markdown",
  "moonmail-core",
+ "moonmail-crypto",
  "moonmail-mime",
  "moonmail-store",
  "moonmail-test-maild",

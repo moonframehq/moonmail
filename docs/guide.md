@@ -461,6 +461,74 @@ Moonmail has no window tabs yet: Moonframe does not open main windows as native
 macOS tabs. [Window tabs](window-tabs.md) describes the Moonframe change this
 needs.
 
+## Signed and encrypted mail (S/MIME and OpenPGP)
+
+Moonmail checks S/MIME (`multipart/signed` with `application/pkcs7-signature`,
+and `application/pkcs7-mime`) and PGP/MIME (`application/pgp-signature`,
+`multipart/encrypted`) messages. S/MIME uses the macOS Security framework and
+your keychains. OpenPGP runs your own `gpg --batch`. Moonmail looks for it on
+`PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`, and
+`/usr/local/MacGPG2/bin`. Keys and passphrases stay in the keychain and
+gpg-agent: Moonmail holds no key material.
+
+**Reading.** When you select a signed message, a row under the reader header
+shows one of these results:
+
+- **Valid**: the bytes match and the signer is trusted.
+- **Invalid**: the message changed after signing, or the key was revoked.
+- **Unknown key**: no certificate or public key is available, so the
+  signature cannot be checked.
+- **Not trusted**: the signature is intact, but the certificate does not chain
+  to a trusted authority, or the key is not certified in GnuPG.
+- **Signer mismatch**: the signature is good, but the certificate or key binds
+  none of the From addresses.
+
+Checks run on a worker thread. The stored original is never changed. An LF-only
+archive copy is checked with CRLF line endings restored. Moonmail looks only at
+the outer envelope, so a signed part nested inside `multipart/mixed` (for
+example, after a mailing list footer) shows no status. Inline (non-MIME) PGP is
+not recognized.
+
+**Decrypting.** Encrypted mail shows **Encrypted with S/MIME** or **Encrypted
+with OpenPGP** and a **Decrypt** button (also **Message → Decrypt Message**). Nothing is decrypted until you click
+it. gpg or the keychain may then ask for your passphrase. A signature inside
+the encrypted part is checked too. The decrypted text and HTML stay in memory.
+They are never written to the archive, the search index, a blob, or a reader
+file: decrypted messages always use the native in-memory reader, even when
+WebKit is the chosen renderer. Moonmail has no setting to save decrypted
+content. Search, list previews, and replies still see only the stored
+encrypted body. Selecting another message discards the decrypted copy. An
+S/MIME message without a matching identity in your default keychain list, or
+with damaged data, reports both possibilities, because the Security framework
+returns one error code for both.
+
+**Sending.** In the composer footer, the **No security** button cycles through
+S/MIME and OpenPGP. Choosing a protocol turns on **Sign**. **Encrypt**
+encrypts to every envelope recipient, including Bcc recipients, and to you, so
+the Sent copy stays readable. Bcc recipients' keys or certificates are
+therefore visible in the encrypted part to everyone who receives the message.
+Signing and encryption happen on a worker thread before the message is frozen
+into the Outbox. Delivery and the Sent copy use exactly those protected bytes.
+A missing signing identity, a missing recipient certificate or key, or an
+untrusted OpenPGP recipient key fails the send, and nothing is queued. Moonmail
+never silently sends without protection. Sign-and-encrypt nests: the
+`multipart/signed` entity is encrypted. From, To, Cc, Subject, Date, and
+Message-ID stay outside the protection and are visible to servers.
+
+Current limits:
+
+- The security choice lasts for the app session. Reopening a draft after a
+  restart, or editing a queued message from the Outbox, clears it.
+- S/MIME trust uses the basic X.509 policy (chain, dates, key usage) and the
+  sender-address check above, not Apple's S/MIME policy. S/MIME encryption
+  uses the Security framework's default content cipher.
+- Recipient certificates must already be in your keychain. Moonmail does not
+  collect them from signed mail it receives.
+- OpenPGP uses your GnuPG trust model. Moonmail never looks keys up on a
+  keyserver (`--no-auto-key-retrieve`).
+- Messages must be 7-bit clean to be signed. Moonmail's own composer always
+  produces 7-bit MIME.
+
 ## Connect email accounts
 
 Use **Settings → Internet Accounts → Add Account…** (or **Connect an account…** in
@@ -1298,6 +1366,7 @@ live views; original bytes remain in the archive.
 | `moonmail-store` | SQLite metadata, SHA-256 blobs, journal, flags, drafts/outbox |
 | `moonmail-search` | SQLite FTS5, atomic batches, WAL/FULL durable commits |
 | `moonmail-network` | Incoming/submission/credential traits, rust-imap, SMTP, OAuth |
+| `moonmail-crypto` | S/MIME (Security framework) and OpenPGP (`gpg --batch`) behind `Verifier`/`Opener`/`Signer`/`Encryptor` |
 | `moonmail-app` | CLI, connection-owning workers, bounded snapshots, Luau UI |
 | `moonmail-bench` | Generic synthetic comparisons and conformance fixtures |
 

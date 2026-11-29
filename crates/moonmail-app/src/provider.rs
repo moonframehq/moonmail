@@ -72,6 +72,8 @@ mod relationships;
 mod rules;
 #[path = "provider_search.rs"]
 mod search;
+#[path = "provider_security.rs"]
+mod security;
 #[path = "provider_sync.rs"]
 mod sync;
 #[path = "provider_toolbar.rs"]
@@ -156,6 +158,7 @@ pub struct Mail {
     reader_images: String,
     image_state: reader::ImageState,
     view: reader_view::ReaderView,
+    security: security::SecurityState,
     reader_dir: Option<tempfile::TempDir>,
     preferences: crate::fonts::Preferences,
     font_config: PathBuf,
@@ -233,6 +236,7 @@ impl Mail {
             reader_images: String::new(),
             image_state: Default::default(),
             view: Default::default(),
+            security: Default::default(),
             reader_dir: None,
             preferences: crate::fonts::Preferences::default(),
             font_config: crate::fonts::path(demo),
@@ -340,7 +344,13 @@ impl Mail {
             self.reset_reader_view();
         }
         self.inspect_message(&detail);
+        if self.security.view(&detail).is_none() {
+            self.security.reset();
+        }
         self.prepare_reader(&detail)?;
+        if let Err(error) = self.start_security(&detail, false) {
+            tracing::warn!(error = %error, "security check did not start");
+        }
         self.selected = Some(detail);
         self.reader_links = links;
         self.auto_load_images();
@@ -362,6 +372,7 @@ impl Mail {
         self.attachment_message = None;
         self.reader_links = Default::default();
         self.reader_images.clear();
+        self.security.reset();
         self.documents.replace(Default::default());
         self.html_url.clear();
         self.plain_url.clear();
@@ -492,6 +503,8 @@ impl Mail {
             .notice(&self.reader_links.image_urls, self.demo);
         snapshot["reader_images"] = json!(self.reader_images);
         self.reader_view_snapshot(&mut snapshot);
+        snapshot["security"] = self.security.snapshot();
+        snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
         snapshot["thread_warnings"] = json!(
             self.selected
                 .as_ref()
@@ -600,29 +613,43 @@ impl Mail {
             Account::load_for(&self.root, &draft.account)?
                 .context("Reconnect this draft's sending account or choose another From account")?
         };
-        let (raw, recipients) = if draft.redirect.is_some() {
-            self.prepare_redirect(&account, &draft)?
-        } else {
-            moonmail_network::prepare_message_with_attachments(
-                &account,
-                &draft,
-                &FileBlobs::attachments(&self.root),
-            )?
-        };
-        let blob = FileBlobs::new(&self.root).put(&raw)?;
+        // A redirect resends the original unchanged, so it is never signed
+        // or encrypted again.
+        if draft.redirect.is_some() {
+            let (raw, recipients) = self.prepare_redirect(&account, &draft)?;
+            return self.finish_queue(draft, &account.email, &raw, &recipients, send);
+        }
+        let (raw, recipients) = moonmail_network::prepare_message_with_attachments(
+            &account,
+            &draft,
+            &FileBlobs::attachments(&self.root),
+        )?;
+        self.protect_and_queue(draft, &account.email, raw, recipients, send)
+    }
+
+    /// Store the frozen bytes and queue them; `send` starts delivery at once.
+    fn finish_queue(
+        &mut self,
+        draft: Draft,
+        account: &str,
+        raw: &[u8],
+        recipients: &[String],
+        send: bool,
+    ) -> Result<()> {
+        let blob = FileBlobs::new(&self.root).put(raw)?;
         // A redirect keeps the original's Message-ID, which already names a
         // message in the archive: its sent copy is not tracked by that ID.
         let message_id = if draft.redirect.is_some() {
             None
         } else {
-            moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), &raw)?
+            moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), raw)?
                 .message_id
         };
         let id = self.archive_mut()?.queue_with_message_id(
             &draft,
-            &account.email,
+            account,
             &blob,
-            &recipients,
+            recipients,
             message_id.as_deref(),
         )?;
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
@@ -657,6 +684,7 @@ impl Mail {
                 | "draft_account"
                 | "draft_signature"
                 | "draft_markdown"
+                | "draft_protection"
                 | "queue"
                 | "queue_only"
         ) {
@@ -1248,6 +1276,7 @@ impl Mail {
             "reader_zoom" | "reader_source" | "reader_unsubscribe" => {
                 self.handle_reader_view(&action, &message)?
             },
+            "reader_decrypt" | "draft_protection" => self.handle_security(&action, &message)?,
             "related_first" | "related_next" | "related_sort" | "related_mode" => {
                 self.handle_relationship(&action, &message)?
             },
@@ -1443,6 +1472,10 @@ impl Native for Mail {
             },
         };
         changed |= self.poll_unsubscribe();
+        changed |= self.poll_security().unwrap_or_else(|error| {
+            self.error = format!("{error:#}");
+            true
+        });
         let mut done = false;
         if let Some(receiver) = &self.discovery_job {
             match receiver.try_recv() {

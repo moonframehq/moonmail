@@ -15,6 +15,7 @@ local search_partitions = use "search-partitions"
 local mailbox_views = use "mailbox-views"
 local mail_toolbar = use "mail-toolbar"
 local toolbar_editor = use "toolbar-editor"
+local security_notice = use "security-notice"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
 
@@ -293,6 +294,11 @@ local function delivery_label(item)
 	return ({ queued = "Queued", sending = "Sending", sent = "Sent", failed = "Failed", unknown = "Delivery unknown", cancelled = "Cancelled" })[state] or state
 end
 
+local function security_notice_visible(mail, selected)
+	local security = mail.security or {}
+	return security.message == selected.summary.id and ((security.label or "") ~= "" or security.checking or security.decrypting or (security.error or "") ~= "")
+end
+
 local function header_field(label, value, width)
 	return ui.row { height = 19, shrink = false, gap = "small",
 		ui.row { width = width or 52, shrink = false, justify = "end", ui.text { label .. ":", tone = "muted" } },
@@ -473,6 +479,8 @@ return mod {
 			{ label = "Mark as Not Junk (Move Out of Junk)", msg = { action = "not_junk_messages" }, shortcut = "secondary-alt-shift-j" },
 			{ label = "Mute Thread", msg = { action = "mute_thread" }, shortcut = "secondary-ctrl-m" },
 			{ label = "Unmute Thread", msg = { action = "unmute_thread" } },
+			"-",
+			{ label = "Decrypt Message", msg = { action = "reader_decrypt" }, to = "provider:mail" },
 			"-",
 			{ label = "Next Message", msg = { action = "move", value = "down" }, shortcut = "secondary-down" },
 			{ label = "Previous Message", msg = { action = "move", value = "up" }, shortcut = "secondary-up" },
@@ -965,9 +973,10 @@ return mod {
 						if mail.remote_images.can_load then ui.button { label = "Load images", small = true,
 							msg = { action = "reader_remote_images", message = selected.summary.id } } else nil,
 					} else nil,
+				if security_notice_visible(mail, selected) then security_notice { mail = mail, selected = selected } else nil,
 				if mail.reader_images and mail.reader_images ~= "" then ui.text { mail.reader_images, size = "small", tone = "muted" } else nil,
 				if #(mail.thread_warnings or {}) > 0 then ui.text { table.concat(mail.thread_warnings, "\n"), size = "small", tone = "muted" } else nil,
-				ui.column { grow = true, if mail.preferences and mail.preferences.reader_renderer == "native" then
+				ui.column { grow = true, if mail.preferences and mail.preferences.reader_renderer == "native" or (mail.security or {}).in_memory then
 					ui.view { name = "mail-reader", id = "message-reader-native", props = { revision = mail.reader_revision, rich = state.rich and selected.html } }
 				else ui.browser { id = "message-reader", url = if state.rich and mail.html_url ~= "" then mail.html_url else mail.plain_url } },
 			} else ui.column { class = "form", ui.text { "No message selected", tone = "muted" } }

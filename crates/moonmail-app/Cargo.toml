@@ -23,6 +23,7 @@ kuchikiki.workspace        = true
 linkify.workspace          = true
 moonframe.workspace        = true
 moonmail-core.workspace    = true
+moonmail-crypto.workspace  = true
 moonmail-mime.workspace    = true
 moonmail-network.workspace = true
 moonmail-search.workspace  = true

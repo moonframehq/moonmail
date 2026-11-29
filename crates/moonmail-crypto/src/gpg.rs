@@ -1,0 +1,494 @@
+//! OpenPGP through the user's own `gpg --batch`. Keys stay in their GnuPG home
+//! and gpg-agent; passphrases go to pinentry, never through Moonmail.
+//! Results come from machine-readable `--status-fd` lines, not exit codes or
+//! localized messages.
+use {
+    crate::{
+        DetachedSignature, Encryptor, Opened, Opener, SignatureStatus, Signer, Verification,
+        Verifier,
+    },
+    std::{
+        io::Write,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    },
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum GpgError {
+    #[error("GnuPG (gpg) is not installed; install it to read or send OpenPGP mail")]
+    Missing,
+    #[error("could not run gpg")]
+    Run(#[source] std::io::Error),
+    #[error("could not stage the signature for gpg")]
+    Stage(#[source] std::io::Error),
+    #[error("gpg did not report a signature result")]
+    NoResult,
+    #[error("no OpenPGP secret key can decrypt this message")]
+    NoSecretKey,
+    #[error("gpg could not decrypt this message ({0})")]
+    Decrypt(String),
+    #[error("no usable OpenPGP secret key for the sender")]
+    NoSigningKey,
+    #[error("no usable OpenPGP key for {0}; import and certify it in GnuPG first")]
+    Recipient(String),
+    #[error("gpg failed ({0})")]
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Gpg {
+    program: PathBuf,
+    home: Option<PathBuf>,
+}
+
+/// Apps opened from Finder do not inherit a shell PATH, so look in the usual
+/// install locations too.
+const FALLBACKS: &[&str] = &[
+    "/opt/homebrew/bin/gpg",
+    "/usr/local/bin/gpg",
+    "/usr/local/MacGPG2/bin/gpg2",
+    "/opt/local/bin/gpg",
+    "/usr/bin/gpg",
+];
+
+impl Gpg {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            home: None,
+        }
+    }
+
+    /// The first `gpg` on PATH, then common install locations.
+    pub fn discover() -> Result<Self, GpgError> {
+        let on_path = std::env::var_os("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("gpg"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        on_path
+            .into_iter()
+            .chain(FALLBACKS.iter().map(PathBuf::from))
+            .find(|candidate| candidate.is_file())
+            .map(Self::new)
+            .ok_or(GpgError::Missing)
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Use a separate GnuPG home, as tests do. Production uses the user's.
+    pub fn with_home(mut self, home: impl AsRef<Path>) -> Self {
+        self.home = Some(home.as_ref().to_owned());
+        self
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        if let Some(home) = &self.home {
+            command.arg("--homedir").arg(home);
+        }
+        command.args(["--batch", "--no-tty", "--no-auto-key-retrieve"]);
+        command
+    }
+
+    /// Run gpg with `input` on stdin; returns stdout and status lines.
+    ///
+    /// Status lines go to a private file of their own, never to stderr:
+    /// human-readable diagnostics there can quote signer- or message-chosen
+    /// text (notations, file names, user IDs, verbose options from the user's
+    /// gpg.conf), which must never be read as a `[GNUPG:]` result.
+    fn run(&self, mut command: Command, input: &[u8]) -> Result<Run, GpgError> {
+        let status_file = tempfile::NamedTempFile::new().map_err(GpgError::Stage)?;
+        // Global options must precede the command, so rebuild with the file first.
+        let mut staged = Command::new(command.get_program());
+        staged.arg("--status-file").arg(status_file.path());
+        staged.args(command.get_args());
+        command = staged;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => GpgError::Missing,
+                _ => GpgError::Run(error),
+            })?;
+        let writer = child.stdin.take().map(|mut stdin| {
+            let input = input.to_vec();
+            std::thread::spawn(move || {
+                // gpg may stop reading early, for example on a bad recipient;
+                // its status lines then explain the failure.
+                let _ = stdin.write_all(&input);
+            })
+        });
+        let output = child.wait_with_output().map_err(GpgError::Run)?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        let status_bytes = std::fs::read(status_file.path()).map_err(GpgError::Stage)?;
+        let status = String::from_utf8_lossy(&status_bytes)
+            .lines()
+            .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+            .map(str::to_owned)
+            .collect();
+        Ok(Run {
+            stdout: output.stdout,
+            status,
+            success: output.status.success(),
+        })
+    }
+
+    /// Addresses of every non-revoked user ID on the key.
+    fn addresses(&self, fingerprint: &str) -> Result<Vec<String>, GpgError> {
+        let mut command = self.command();
+        command.args([
+            "--with-colons",
+            "--fixed-list-mode",
+            "--list-keys",
+            fingerprint,
+        ]);
+        let run = self.run(command, &[])?;
+        Ok(String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .filter(|line| line.starts_with("uid:"))
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                let validity = fields.get(1).copied().unwrap_or_default();
+                (validity != "r")
+                    .then(|| fields.get(9).map(|uid| unescape(uid)))
+                    .flatten()
+            })
+            .filter_map(|uid| email(&uid))
+            .collect())
+    }
+
+    fn verification(&self, status: &[String]) -> Result<Option<Verification>, GpgError> {
+        let Some(signature) = Signature::parse(status) else {
+            return Ok(None);
+        };
+        let addresses = match &signature.fingerprint {
+            Some(fingerprint) => self.addresses(fingerprint)?,
+            None => email(&signature.signer).into_iter().collect(),
+        };
+        Ok(Some(Verification {
+            status: signature.status,
+            signer: signature.signer,
+            addresses,
+        }))
+    }
+}
+
+struct Run {
+    stdout: Vec<u8>,
+    status: Vec<String>,
+    success: bool,
+}
+
+impl Run {
+    fn has(&self, keyword: &str) -> bool {
+        self.status.iter().any(|line| keyword_of(line) == keyword)
+    }
+
+    fn keywords(&self) -> String {
+        let mut keywords: Vec<&str> = self.status.iter().map(|line| keyword_of(line)).collect();
+        keywords.dedup();
+        keywords.join(", ")
+    }
+}
+
+fn keyword_of(line: &str) -> &str {
+    line.split(' ').next().unwrap_or_default()
+}
+
+/// The outcome of the signatures gpg reported.
+struct Signature {
+    status: SignatureStatus,
+    signer: String,
+    fingerprint: Option<String>,
+}
+
+impl Signature {
+    /// Each signature starts with `NEWSIG`. With several signatures, the
+    /// weakest one decides, so an extra good signature cannot mask a bad one.
+    fn parse(lines: &[String]) -> Option<Self> {
+        let mut blocks: Vec<&[String]> = Vec::new();
+        let mut start = 0;
+        for (index, line) in lines.iter().enumerate() {
+            if keyword_of(line) == "NEWSIG" && index > start {
+                blocks.push(&lines[start..index]);
+                start = index;
+            }
+        }
+        blocks.push(&lines[start..]);
+        let rank = |status: SignatureStatus| match status {
+            SignatureStatus::Invalid => 0,
+            SignatureStatus::UnknownKey => 1,
+            SignatureStatus::Untrusted => 2,
+            SignatureStatus::Valid => 3,
+        };
+        let mut worst: Option<Self> = None;
+        for signature in blocks.into_iter().filter_map(Self::parse_one) {
+            if worst
+                .as_ref()
+                .is_none_or(|current| rank(signature.status) < rank(current.status))
+            {
+                worst = Some(signature);
+            }
+        }
+        worst
+    }
+
+    /// One signature's lines. A second result inside one block is malformed.
+    fn parse_one(lines: &[String]) -> Option<Self> {
+        let mut result: Option<(SignatureStatus, String)> = None;
+        let mut fingerprint = None;
+        let mut trusted = false;
+        for line in lines {
+            let mut words = line.splitn(3, ' ');
+            let keyword = words.next().unwrap_or_default();
+            let _key = words.next();
+            let rest = words.next().unwrap_or_default().to_owned();
+            let status = match keyword {
+                "GOODSIG" => Some(SignatureStatus::Valid),
+                "BADSIG" | "REVKEYSIG" => Some(SignatureStatus::Invalid),
+                "EXPSIG" | "EXPKEYSIG" => Some(SignatureStatus::Untrusted),
+                "ERRSIG" => Some(if line.split(' ').nth(6) == Some("9") {
+                    SignatureStatus::UnknownKey
+                } else {
+                    SignatureStatus::Invalid
+                }),
+                "VALIDSIG" => {
+                    // The last field is the primary key fingerprint.
+                    fingerprint = line.split(' ').next_back().map(str::to_owned);
+                    None
+                },
+                "TRUST_FULLY" | "TRUST_ULTIMATE" | "TRUST_MARGINAL" => {
+                    trusted = true;
+                    None
+                },
+                _ => None,
+            };
+            if let Some(status) = status {
+                if result.is_some() {
+                    return Some(Self {
+                        status: SignatureStatus::Invalid,
+                        signer: String::new(),
+                        fingerprint: None,
+                    });
+                }
+                let signer = if keyword == "ERRSIG" {
+                    String::new()
+                } else {
+                    unescape(&rest)
+                };
+                result = Some((status, signer));
+            }
+        }
+        let (mut status, signer) = result?;
+        if status == SignatureStatus::Valid && !trusted {
+            status = SignatureStatus::Untrusted;
+        }
+        Some(Self {
+            status,
+            signer,
+            fingerprint,
+        })
+    }
+}
+
+/// gpg escapes `:` and control bytes in colon listings as `\xNN`.
+fn unescape(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && bytes.get(i + 1) == Some(&b'x')
+            && let Some(hex) = value.get(i + 2..i + 4)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The address in `Name <address>`, or a bare address user ID.
+fn email(uid: &str) -> Option<String> {
+    let address = match (uid.rfind('<'), uid.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &uid[open + 1..close],
+        _ => uid.trim(),
+    };
+    address.contains('@').then(|| address.trim().to_owned())
+}
+
+impl Verifier for Gpg {
+    type Error = GpgError;
+
+    fn verify_detached(&self, content: &[u8], signature: &[u8]) -> Result<Verification, GpgError> {
+        let mut staged = tempfile::NamedTempFile::new().map_err(GpgError::Stage)?;
+        staged.write_all(signature).map_err(GpgError::Stage)?;
+        staged.flush().map_err(GpgError::Stage)?;
+        let mut command = self.command();
+        command.arg("--verify").arg(staged.path()).arg("-");
+        let run = self.run(command, content)?;
+        self.verification(&run.status)?.ok_or(GpgError::NoResult)
+    }
+}
+
+impl Opener for Gpg {
+    type Error = GpgError;
+
+    fn open(&self, payload: &[u8]) -> Result<Opened, GpgError> {
+        let mut command = self.command();
+        command.arg("--decrypt");
+        let run = self.run(command, payload)?;
+        if !run.has("DECRYPTION_OKAY") || run.has("DECRYPTION_FAILED") {
+            return Err(if run.has("NO_SECKEY") {
+                GpgError::NoSecretKey
+            } else {
+                GpgError::Decrypt(run.keywords())
+            });
+        }
+        Ok(Opened {
+            signature: self.verification(&run.status)?,
+            content: run.stdout,
+            encrypted: true,
+        })
+    }
+}
+
+impl Signer for Gpg {
+    type Error = GpgError;
+
+    fn sign_detached(&self, sender: &str, content: &[u8]) -> Result<DetachedSignature, GpgError> {
+        let mut command = self.command();
+        command
+            .args([
+                "--armor",
+                "--detach-sign",
+                "--digest-algo",
+                "SHA256",
+                "--local-user",
+            ])
+            .arg(format!("<{sender}>"));
+        let run = self.run(command, content)?;
+        let created = run
+            .status
+            .iter()
+            .find(|line| keyword_of(line) == "SIG_CREATED");
+        let Some(created) = created.filter(|_| run.success) else {
+            return Err(if run.has("INV_SGNR") || run.has("NO_SGNR") {
+                GpgError::NoSigningKey
+            } else {
+                GpgError::Failed(run.keywords())
+            });
+        };
+        let micalg = match created.split(' ').nth(3) {
+            Some("2") => "pgp-sha1",
+            Some("9") => "pgp-sha384",
+            Some("10") => "pgp-sha512",
+            Some("11") => "pgp-sha224",
+            _ => "pgp-sha256",
+        };
+        Ok(DetachedSignature {
+            bytes: run.stdout,
+            micalg: micalg.into(),
+        })
+    }
+}
+
+impl Encryptor for Gpg {
+    type Error = GpgError;
+
+    fn encrypt(&self, recipients: &[String], content: &[u8]) -> Result<Vec<u8>, GpgError> {
+        let mut command = self.command();
+        command.args(["--armor", "--encrypt"]);
+        for recipient in recipients {
+            command.arg("--recipient").arg(format!("<{recipient}>"));
+        }
+        let run = self.run(command, content)?;
+        if let Some(line) = run
+            .status
+            .iter()
+            .find(|line| keyword_of(line) == "INV_RECP")
+        {
+            let requested = line.split(' ').nth(2).unwrap_or_default();
+            return Err(GpgError::Recipient(
+                requested.trim_matches(['<', '>']).to_owned(),
+            ));
+        }
+        if !run.success || !run.has("END_ENCRYPTION") {
+            return Err(GpgError::Failed(run.keywords()));
+        }
+        Ok(run.stdout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn good_signature_needs_key_validity() {
+        let good = lines(
+            "NEWSIG\nGOODSIG 1234 Alice <a@example.test>\nVALIDSIG AA 2026 0 4 0 1 8 00 FPR\nTRUST_UNDEFINED 0 pgp",
+        );
+        let parsed = Signature::parse(&good);
+        assert!(
+            parsed
+                .as_ref()
+                .is_some_and(|s| s.status == SignatureStatus::Untrusted)
+        );
+        assert_eq!(parsed.and_then(|s| s.fingerprint).as_deref(), Some("FPR"));
+        let trusted = lines("GOODSIG 1234 Alice <a@example.test>\nTRUST_ULTIMATE 0 pgp");
+        assert!(Signature::parse(&trusted).is_some_and(|s| s.status == SignatureStatus::Valid));
+    }
+
+    #[test]
+    fn a_second_signature_cannot_mask_a_bad_one() {
+        let mixed = lines(
+            "NEWSIG\nGOODSIG 1 Alice <a@example.test>\nTRUST_ULTIMATE 0 pgp\nNEWSIG\nBADSIG 2 Mallory <m@example.test>",
+        );
+        assert!(Signature::parse(&mixed).is_some_and(|s| s.status == SignatureStatus::Invalid));
+        let doubled = lines(
+            "NEWSIG\nGOODSIG 1 Alice <a@example.test>\nGOODSIG 1 Alice <a@example.test>\nTRUST_ULTIMATE 0 pgp",
+        );
+        assert!(Signature::parse(&doubled).is_some_and(|s| s.status == SignatureStatus::Invalid));
+    }
+
+    #[test]
+    fn bad_and_missing_keys() {
+        let bad = lines("BADSIG 1234 Alice <a@example.test>");
+        assert!(Signature::parse(&bad).is_some_and(|s| s.status == SignatureStatus::Invalid));
+        let missing = lines("ERRSIG 1234 1 8 00 1700000000 9 FPR\nNO_PUBKEY 1234");
+        assert!(
+            Signature::parse(&missing).is_some_and(|s| s.status == SignatureStatus::UnknownKey)
+        );
+        assert!(Signature::parse(&lines("DECRYPTION_OKAY")).is_none());
+    }
+
+    #[test]
+    fn user_ids() {
+        assert_eq!(unescape("A\\x3a B"), "A: B");
+        assert_eq!(
+            email("Alice <a@example.test>").as_deref(),
+            Some("a@example.test")
+        );
+        assert_eq!(email("b@example.test").as_deref(), Some("b@example.test"));
+        assert_eq!(email("No address"), None);
+    }
+}

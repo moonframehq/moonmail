@@ -1,0 +1,20 @@
+From: Bob <bob@example.test>
+To: bob@example.test
+Subject: Encrypted
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <encrypted@example.test>
+MIME-Version: 1.0
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7m"
+
+MIICIwYJKoZIhvcNAQcDoIICFDCCAhACAQAxggFZMIIBVQIBADA9MDgxGTAXBgNVBAMMEE1vb25t
+YWlsIFRlc3QgQ0ExGzAZBgNVBAoMEk1vb25tYWlsIFN5bnRoZXRpYwIBAjANBgkqhkiG9w0BAQEF
+AASCAQA0eGCsGezfM713dX1q9TZOhgau8JGj+vERmo61WWYPxjeLPcuPzHkB/10Wkx+efy89Csyg
+IyxlZwayV6JiS/PhnfZGBO+q67Mafxhf7a1mQZPlrQteNAwSl/D8ioZzUJZ47FMxR1QZmivwNUgO
+eHGtp0izSuL7MFk4UnEh8vhDOPONL26ETNlf3wG2z72hxfq3s9IFBnXIEO8/7ZnVR6NVvFoLjrU0
+vgbirHCOBseHXseDRc0JBWQT+qjJ7nlbXRyD0tdY58vqK7HTHC+bdOIOCitRlPmRgLJ0wfndrsSv
+oPFJeQOFdZ+JIa9FPDRTV1gZiez21cQbvi1T8+g9BNbYMIGtBgkqhkiG9w0BBwEwHQYJYIZIAWUD
+BAEqBBA3mu1MCdf/gVfiLg5MKrNLgIGAnFlq46ydfLaFcrgaRUVXgMXUTReZXWUZJJest5I0Lu1j
+ymWLygsBGj/CgmXBj3W119yXmXt6hovz0q8Dubr8+N6e7zp8jFbT3+c/yc9g3wGmkxcpyLEFaIfS
+z89aP8ry4ycq/pJ5QvcU8vGKELQao4nRHcsljA6GDWvlODehTgg=

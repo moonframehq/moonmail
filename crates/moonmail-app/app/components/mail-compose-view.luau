@@ -59,6 +59,31 @@ local function tool(icon, tip, msg, disabled)
 	return ui.button { icon = icon, tooltip = tip, small = true, variant = "ghost", msg = msg, disabled = disabled }
 end
 
+local protocols = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
+
+-- Sign and encrypt before freezing into the Outbox; choices last this session.
+local function security_controls(mail, draft)
+	local protection = mail.draft_protection or {}
+	local current = protection.protocol or ""
+	local nextp = protocols[1]
+	for index, choice in protocols do
+		if choice.value == current then nextp = protocols[index % #protocols + 1] end
+	end
+	local label = "No security"
+	for _, choice in protocols do if choice.value == current then label = choice.label end end
+	local function toggle(name, icon, on, tip)
+		return ui.button { icon = icon, label = name, small = true, variant = if on then "primary" else "ghost", tooltip = tip,
+			disabled = protection.busy, msg = { action = "draft_protection", id = draft.id, field = string.lower(name) }, to = "provider:mail" }
+	end
+	return ui.row { align = "center", gap = "small", shrink = false,
+		ui.button { icon = "shield", label = label, small = true, variant = "ghost", disabled = protection.busy,
+			tooltip = "Switch to " .. nextp.label .. ". S/MIME uses your keychain; OpenPGP uses your gpg keys",
+			msg = { action = "draft_protection", id = draft.id, field = "protocol", value = nextp.value }, to = "provider:mail" },
+		if current ~= "" then toggle("Sign", "square-pen", protection.sign, "Sign with your " .. label .. " key") else nil,
+		if current ~= "" then toggle("Encrypt", "lock", protection.encrypt, "Encrypt to every recipient and to you; fails if a key is missing") else nil,
+	}
+end
+
 local function build(props)
 	local mail, state = props.mail, props.state
 	local draft = mail.draft
@@ -125,6 +150,7 @@ local function build(props)
 			if redirect then nil else tool("paperclip", "Attach files", { attach_draft = draft.id }),
 			if redirect then nil else tool("square-pen", "Insert signature", { action = "draft_signature", id = draft.id }, not draft.identity or draft.identity.signature == ""),
 			if redirect then ui.text { "Resent unchanged", size = "small", tone = "muted" } else ui.button { label = if draft.markdown then "Markdown" else "Plain text", small = true, variant = if draft.markdown then "primary" else "ghost", tooltip = if draft.markdown then "Sends your text as typed plus an HTML version rendered from its Markdown. Click for plain text only." else "Sends plain text only. Click to also send an HTML version rendered from Markdown.", msg = { action = "draft_markdown", id = draft.id } },
+			if redirect then nil else security_controls(mail, draft),
 			ui.spacer {},
 			ui.button { label = "Save & close", small = true, variant = "ghost", msg = { action = "draft_close", id = draft.id } },
 			tool("trash-2", "Discard draft", { action = "draft_discard", id = draft.id }),
