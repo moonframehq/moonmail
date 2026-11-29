@@ -1,5 +1,10 @@
 use {
-    crate::{Error, Result, store::Store, wire::Wire},
+    crate::{
+        Error, Result,
+        corpus::{self, CorpusEntry},
+        store::{Limits, MAX_BYTES, MAX_MESSAGE, MAX_MESSAGES, Store},
+        wire::Wire,
+    },
     rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
@@ -25,6 +30,17 @@ pub struct Config {
     /// Make `SEARCH HEADER` return no results, as Stalwart 0.15.5 does for
     /// `HEADER Message-ID`, so clients must find messages another way.
     pub header_search_misses: bool,
+    /// Opt-in limits; defaults match the small test fixture bounds.
+    pub max_messages: usize,
+    pub max_bytes: usize,
+    pub max_message_bytes: usize,
+    /// Omit IDLE from CAPABILITY and refuse IDLE commands.
+    pub disable_idle: bool,
+    /// Per-session read/write inactivity timeout.
+    pub io_timeout: Duration,
+    /// When non-zero, seed this many deterministic synthetic messages into
+    /// `alice@moonmail.test`'s INBOX on startup.
+    pub seed_corpus: usize,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +49,12 @@ impl Default for Config {
             ports: [0; 4],
             server_sent: false,
             header_search_misses: false,
+            max_messages: MAX_MESSAGES,
+            max_bytes: MAX_BYTES,
+            max_message_bytes: MAX_MESSAGE,
+            disable_idle: false,
+            io_timeout: Duration::from_secs(10),
+            seed_corpus: 0,
         }
     }
 }
@@ -47,6 +69,9 @@ pub struct Endpoints {
 pub(crate) struct Shared {
     store: Mutex<Store>,
     pub tls: Arc<ServerConfig>,
+    pub limits: Limits,
+    pub disable_idle: bool,
+    pub io_timeout: Duration,
     stop: AtomicBool,
     sockets: Mutex<BTreeMap<u64, TcpStream>>,
     next: AtomicU64,
@@ -65,6 +90,7 @@ pub struct Server {
     pub endpoints: Endpoints,
     pub ca_der: Vec<u8>,
     pub ca_pem: String,
+    pub corpus_manifest: Vec<CorpusEntry>,
     shared: Arc<Shared>,
     listeners: Vec<JoinHandle<()>>,
 }
@@ -79,6 +105,32 @@ impl Server {
     }
     pub fn start(config: Config) -> Result<Self> {
         let (tls, ca_der, ca_pem) = certificates()?;
+        let limits = if config.seed_corpus > 0 {
+            Limits {
+                max_messages: config
+                    .max_messages
+                    .max(config.seed_corpus.saturating_add(64)),
+                max_message_bytes: config.max_message_bytes.max(2 * 1024 * 1024),
+                max_bytes: config.max_bytes.max(
+                    config
+                        .seed_corpus
+                        .saturating_mul(64 * 1024)
+                        .max(256 * 1024 * 1024),
+                ),
+            }
+        } else {
+            Limits {
+                max_messages: config.max_messages,
+                max_message_bytes: config.max_message_bytes,
+                max_bytes: config.max_bytes,
+            }
+        };
+        let mut store = Store::with_limits(config.server_sent, config.header_search_misses, limits);
+        let corpus_manifest = if config.seed_corpus > 0 {
+            corpus::seed(&mut store, config.seed_corpus)?
+        } else {
+            Vec::new()
+        };
         let sockets: Vec<_> = config
             .ports
             .into_iter()
@@ -100,9 +152,13 @@ impl Server {
             },
             ca_der,
             ca_pem,
+            corpus_manifest,
             shared: Arc::new(Shared {
-                store: Mutex::new(Store::new(config.server_sent, config.header_search_misses)),
+                store: Mutex::new(store),
                 tls: Arc::new(tls),
+                limits,
+                disable_idle: config.disable_idle,
+                io_timeout: config.io_timeout,
                 stop: AtomicBool::new(false),
                 sockets: Mutex::new(BTreeMap::new()),
                 next: AtomicU64::new(1),
@@ -149,12 +205,8 @@ fn accept(listener: TcpListener, shared: Arc<Shared>, imap: bool, implicit: bool
                 let Ok(copy) = socket.try_clone() else {
                     continue;
                 };
-                if socket
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .is_err()
-                    || socket
-                        .set_write_timeout(Some(Duration::from_secs(10)))
-                        .is_err()
+                if socket.set_read_timeout(Some(shared.io_timeout)).is_err()
+                    || socket.set_write_timeout(Some(shared.io_timeout)).is_err()
                 {
                     continue;
                 }
@@ -304,6 +356,116 @@ mod tests {
         for port in ports {
             assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn seed_corpus_and_no_idle_work_over_imap_tls() -> Result {
+        use std::io::Write;
+        let server = Server::start(Config {
+            disable_idle: true,
+            seed_corpus: 300,
+            ..Default::default()
+        })?;
+        assert_eq!(server.corpus_manifest.len(), crate::BENCH_WINDOW);
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(rustls::pki_types::CertificateDer::from(
+            server.ca_der.clone(),
+        ))?;
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let socket = TcpStream::connect(("127.0.0.1", server.endpoints.imap_tls))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|_| Error::Invalid("bad server name"))?;
+        let conn = rustls::ClientConnection::new(client_cfg, server_name)?;
+        let mut tls = rustls::StreamOwned::new(conn, socket);
+        let mut reader = BufReader::new(&mut tls);
+        let read_until_tag = |reader: &mut BufReader<
+            &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        >,
+                              tag: &str|
+         -> Result<String> {
+            let mut all = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                all.push_str(&line);
+                if line.starts_with(tag) {
+                    break;
+                }
+            }
+            Ok(all)
+        };
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting)?;
+        assert!(greeting.starts_with("* OK"));
+
+        reader.get_mut().write_all(b"c1 CAPABILITY\r\n")?;
+        let cap = read_until_tag(&mut reader, "c1 ")?;
+        assert!(!cap.contains(" IDLE"), "IDLE should be omitted: {cap}");
+        assert!(cap.contains("CONDSTORE"));
+
+        reader
+            .get_mut()
+            .write_all(b"c2 LOGIN alice@moonmail.test moonmail-test-only\r\n")?;
+        assert!(read_until_tag(&mut reader, "c2 ")?.contains("c2 OK"));
+
+        reader.get_mut().write_all(b"c3 SELECT INBOX\r\n")?;
+        let sel = read_until_tag(&mut reader, "c3 ")?;
+        assert!(sel.contains("* 300 EXISTS"), "{sel}");
+
+        reader.get_mut().write_all(b"c4 IDLE\r\n")?;
+        let idle = read_until_tag(&mut reader, "c4 ")?;
+        assert!(idle.contains("c4 NO"), "IDLE should be refused: {idle}");
+
+        reader
+            .get_mut()
+            .write_all(b"c5 FETCH 1,300 (UID INTERNALDATE MODSEQ ENVELOPE BODYSTRUCTURE)\r\n")?;
+        let fetch = read_until_tag(&mut reader, "c5 ")?;
+        assert!(fetch.contains("c5 OK"), "{fetch}");
+        assert!(fetch.contains("MODSEQ ("), "{fetch}");
+        assert!(fetch.contains("INTERNALDATE \""), "{fetch}");
+        assert!(
+            !fetch.contains("01-Jan-2026"),
+            "seeded messages should carry real INTERNALDATEs: {fetch}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opt_in_limits_allow_more_than_default_messages() -> Result {
+        let mut store = Store::with_limits(
+            false,
+            false,
+            Limits {
+                max_message_bytes: 1024,
+                max_bytes: 1024 * 1024,
+                max_messages: 400,
+            },
+        );
+        for _ in 0..350 {
+            store.append(
+                crate::ACCOUNTS[0],
+                "INBOX",
+                b"Subject: hi\r\n\r\nbody",
+                std::collections::BTreeSet::new(),
+            )?;
+        }
+        assert_eq!(
+            store.folder(crate::ACCOUNTS[0], "INBOX")?.messages.len(),
+            350
+        );
         Ok(())
     }
 }
