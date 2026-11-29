@@ -2,6 +2,7 @@
 //! through the user's `gpg`, behind narrow per-operation traits. Nothing here
 //! stores keys, decrypted content, or changes the original message bytes.
 mod analyze;
+mod cms;
 mod engine;
 pub mod gpg;
 mod outgoing;

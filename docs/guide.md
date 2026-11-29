@@ -496,9 +496,11 @@ cover the part you read.
 **Decrypting.** Encrypted mail shows **Encrypted with S/MIME** or **Encrypted
 with OpenPGP** and a **Decrypt** button (also **Message → Decrypt Message**). Nothing is decrypted until you click
 it. gpg or the keychain may then ask for your passphrase. Whether an S/MIME
-message is encrypted comes from its CMS content type, not the sender's
-`smime-type` label, so a message labelled signed-data that is really
-encrypted still waits for **Decrypt**. A signature inside
+message is encrypted comes from its CMS structure, not the sender's
+`smime-type` label. Only a signature over plain data opens without
+**Decrypt**: a message labelled signed-data that is really encrypted, a
+signature wrapped around an encrypted layer, or data Moonmail cannot parse
+exactly all wait for **Decrypt**. A signature inside
 the encrypted part is checked too. The decrypted text and HTML stay in memory.
 They are never written to the archive, the search index, a blob, or a reader
 file: decrypted messages always use the native in-memory reader, even when
