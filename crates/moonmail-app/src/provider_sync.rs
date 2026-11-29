@@ -110,8 +110,19 @@ impl Workers {
         if self.paused {
             return;
         }
-        if let Some(connection) = self.accounts.get(account) {
-            connection.worker.focus(folder);
+        for (email, connection) in &self.accounts {
+            if email == account {
+                connection.worker.focus(folder);
+            } else {
+                connection.worker.clear_focus();
+            }
+        }
+    }
+
+    /// Clear any pending folder focus when navigating away from a specific folder.
+    pub fn clear_focus(&self) {
+        for connection in self.accounts.values() {
+            connection.worker.clear_focus();
         }
     }
 

@@ -1316,3 +1316,47 @@ fn focusing_a_folder_syncs_it_in_manual_mode_without_syncing_other_folders() -> 
     );
     Ok(())
 }
+
+#[test]
+fn focusing_drafts_in_manual_mode_imports_remote_drafts_for_editing() -> Result {
+    use {
+        moonmail_network::{LiveAccount, LiveStatus},
+        std::time::{Duration, Instant},
+    };
+    let fixture = Fixture::new(false, true)?;
+    let peer = fixture.peer(0, TlsMode::Implicit)?;
+    let mut probe = fixture.incoming(&peer)?;
+    let draft_raw = b"From: alice@moonmail.test\r\nTo: bob@moonmail.test\r\nSubject: Focused draft\r\nMessage-ID: <focused-draft@moonmail.test>\r\n\r\nDraft body from server\r\n";
+    probe.append_draft("Drafts", draft_raw)?;
+
+    let archive = Archive::open(peer.root.path())?;
+    let drafts_id = archive.mailbox(&peer.account.email, "Drafts")?;
+    archive.mailbox_server_role(drafts_id, Some(MailboxRole::Drafts))?;
+
+    let imap = fixture.imap.clone();
+    let secret = peer.secret.clone();
+    let live = LiveAccount::start_with(
+        peer.root.path().to_owned(),
+        peer.account.clone(),
+        0,
+        move |a| RustImap::connect_with_tls(a, &secret, &imap),
+    )?;
+    fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready()? {
+            assert!(Instant::now() < end, "timed out waiting for focused drafts");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+    until(|| Ok(live.events().any(|s| matches!(s, LiveStatus::Manual))))?;
+    live.focus("Drafts");
+    until(|| {
+        Ok(archive
+            .drafts(None, 10)?
+            .rows
+            .iter()
+            .any(|draft| draft.subject == "Focused draft"))
+    })?;
+    Ok(())
+}

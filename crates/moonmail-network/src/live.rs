@@ -41,8 +41,10 @@ struct Control {
     minutes: AtomicU16,
     /// The user asked for the next pass with Sync: it ignores mailbox schedules.
     requested: AtomicBool,
-    /// The mailbox the user is currently viewing, prioritized over background backfill.
-    focused: Mutex<Option<String>>,
+    /// One-time focus request `(generation, folder)` from clicking a folder.
+    /// Cleared once satisfied (or when navigating away) so later scheduled
+    /// passes keep honoring per-mailbox schedules.
+    focused: Mutex<Option<(u64, String)>>,
     focus_generation: AtomicU64,
     events: mpsc::Sender<LiveStatus>,
 }
@@ -124,10 +126,10 @@ impl LiveAccount {
     /// Prioritize syncing `folder`: preempts background backfill during a pass
     /// and refreshes the folder right away when the worker is Idle, Waiting, or Manual.
     pub fn focus(&self, folder: impl Into<String>) {
+        let generation = self.control.focus_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.control.focused.lock() {
-            *guard = Some(folder.into());
+            *guard = Some((generation, folder.into()));
         }
-        self.control.focus_generation.fetch_add(1, Ordering::AcqRel);
         if self
             .control
             .command
@@ -135,6 +137,13 @@ impl LiveAccount {
             .is_ok()
         {
             self.wake();
+        }
+    }
+    /// Clear any pending folder focus (for example when navigating away).
+    pub fn clear_focus(&self) {
+        self.control.focus_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.control.focused.lock() {
+            *guard = None;
         }
     }
     pub fn interval(&self, minutes: u16) {
@@ -172,8 +181,17 @@ impl Control {
     fn command(&self) -> u8 {
         self.command.load(Ordering::Acquire)
     }
-    fn focused_folder(&self) -> Option<String> {
+    fn pending_focus(&self) -> Option<(u64, String)> {
         self.focused.lock().ok().and_then(|guard| guard.clone())
+    }
+    fn complete_focus(&self, generation: u64) {
+        if let Ok(mut guard) = self.focused.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(current, _)| *current == generation)
+        {
+            *guard = None;
+        }
     }
     fn emit(&self, status: LiveStatus) {
         let _ = self.events.send(status);
@@ -303,9 +321,17 @@ impl Control {
         failures: &mut u32,
         refreshes: &mut crate::mailbox_schedule::Refreshes,
     ) -> Result<()> {
-        if self.command() >= PAUSE {
+        // Consume the triggering command before connecting so a failed startup
+        // or user-requested connect leaves command < SYNC for retry backoff and
+        // permanent-error pauses.
+        let Ok(mut pending) = self
+            .command
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < PAUSE).then_some(NONE)
+            })
+        else {
             return Ok(());
-        }
+        };
         self.emit(LiveStatus::Syncing);
         let mut first = true;
         if account.transport == crate::Transport::Jmap {
@@ -317,7 +343,7 @@ impl Control {
         archive.invalidate_jmap(&account.email)?;
         let mut inbox_to_watch = None;
         loop {
-            if self.command() == FLUSH {
+            if pending == FLUSH || self.command() == FLUSH {
                 thread::sleep(Duration::from_millis(200));
             }
             let command = self
@@ -325,46 +351,61 @@ impl Control {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                     (c < PAUSE).then_some(NONE)
                 });
-            let Ok(previous) = command else {
+            let Ok(next) = command else {
                 return Ok(());
             };
+            let previous = next.max(std::mem::replace(&mut pending, NONE));
             self.emit(LiveStatus::Syncing);
             let requested = self.requested.swap(false, Ordering::AcqRel);
             if previous == FOCUS && !requested {
                 first = false;
-                let generation = self.focus_generation.load(Ordering::Acquire);
-                if let Some(folder) = self.focused_folder()
-                    && archive
+                if let Some((generation, folder)) = self.pending_focus() {
+                    if archive
                         .mailbox_sync_target(&account.email, &folder)?
                         .is_some()
-                {
-                    let result = crate::sync::sync_folder(
-                        &mut imap,
-                        account,
-                        &mut archive,
-                        &moonmail_store::FileBlobs::new(root),
-                        &folder,
-                        |_| {},
-                        || {
-                            self.command() >= FLUSH
-                                || self.focus_generation.load(Ordering::Acquire) != generation
-                        },
-                    );
-                    match result {
-                        Ok((0, _)) => refreshes.mark(&folder),
-                        Ok((n, _)) => return Err(Error::IncompleteSync(n)),
-                        Err(crate::SyncError::Cancelled) => {
-                            if self.focus_generation.load(Ordering::Acquire) != generation {
-                                let _ = self.command.compare_exchange(
-                                    NONE,
-                                    FOCUS,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                );
-                            }
-                            continue;
-                        },
-                        Err(e) => return Err(e.into()),
+                    {
+                        let result = crate::sync::sync_focused_folder(
+                            &mut imap,
+                            account,
+                            &mut archive,
+                            &moonmail_store::FileBlobs::new(root),
+                            &folder,
+                            |_| {},
+                            || {
+                                self.command() >= FLUSH
+                                    || self.focus_generation.load(Ordering::Acquire) != generation
+                            },
+                        );
+                        match result {
+                            Ok(0) => {
+                                self.complete_focus(generation);
+                                refreshes.mark(&folder);
+                            },
+                            Ok(n) => {
+                                self.complete_focus(generation);
+                                return Err(Error::IncompleteSync(n));
+                            },
+                            Err(crate::SyncError::Cancelled) => {
+                                if self
+                                    .pending_focus()
+                                    .is_some_and(|(current, _)| current != generation)
+                                {
+                                    let _ = self.command.compare_exchange(
+                                        NONE,
+                                        FOCUS,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                }
+                                continue;
+                            },
+                            Err(e) => {
+                                self.complete_focus(generation);
+                                return Err(e.into());
+                            },
+                        }
+                    } else {
+                        self.complete_focus(generation);
                     }
                 }
             } else {
@@ -386,7 +427,8 @@ impl Control {
                     |_| {},
                     || self.command() >= PAUSE,
                     || self.command() == FLUSH,
-                    || self.focused_folder(),
+                    || self.pending_focus(),
+                    |generation| self.complete_focus(generation),
                     &mut crate::mailbox_schedule::Pass::scheduled(refreshes, trigger, minutes),
                 );
                 if matches!(result, Err(Error::Cancelled)) {
@@ -503,6 +545,38 @@ mod tests {
         live.sync();
         live.pause();
         live.flush();
+        live.focus("INBOX");
         assert_eq!(live.control.command(), STOP);
+    }
+
+    #[test]
+    fn failed_connect_pauses_permanent_error_instead_of_retrying_nonstop()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let account = Account::fastmail("me@example.com")?;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let live = LiveAccount::start_with(dir.path().to_owned(), account, 5, move |_| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Err(Error::Invalid("Rejected login"))
+        })?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while !live
+            .events()
+            .any(|event| matches!(event, LiveStatus::Error { retry: None, .. }))
+        {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for permanent error"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            1,
+            "permanent connection failure must pause until explicit Sync"
+        );
+        Ok(())
     }
 }

@@ -156,6 +156,9 @@ impl Mail {
 
     /// An unread message was just read: show it in the counts at once.
     pub(super) fn counted_read(&mut self, id: MessageId) {
+        // Supersede any in-flight count requested before this local read so it
+        // cannot briefly restore the old unread figure before the recount lands.
+        self.boxes.counts_applied = self.counts_generation;
         let decrement = |count: &mut ScopeCount| {
             if !count.unread_more {
                 count.unread = count.unread.saturating_sub(1);

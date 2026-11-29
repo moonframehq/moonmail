@@ -80,6 +80,7 @@ pub fn synchronize_cancellable<I: IncomingMail>(
         cancelled,
         || false,
         || None,
+        |_| {},
         &mut Pass::all(),
     )
     .map(|_| ())
@@ -112,7 +113,8 @@ fn synchronize_prioritized<I: IncomingMail>(
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
-    focused: impl Fn() -> Option<String>,
+    focused: impl Fn() -> Option<(u64, String)>,
+    complete_focus: impl Fn(u64),
     pass: &mut Pass<'_>,
 ) -> std::result::Result<Option<String>, SyncError<I::Error>> {
     check_cancel(&cancelled)?;
@@ -158,7 +160,7 @@ fn synchronize_prioritized<I: IncomingMail>(
     };
     let mut draft_error = None;
     let mut skipped = 0usize;
-    let initial_focus = focused();
+    let initial_focus = focused().map(|(_, name)| name);
     folders.sort_by_key(|folder| folder_rank(folder, initial_focus.as_deref()));
     let mut inbox_to_watch = None;
     crate::remote_drafts::deletions(incoming, &account.email, archive, &cancelled)?;
@@ -192,32 +194,42 @@ fn synchronize_prioritized<I: IncomingMail>(
     let mut completed = HashSet::new();
     loop {
         check_cancel(&cancelled)?;
-        let focused_idx = focused()
-            .and_then(|name| index_by_name.get(&name).copied())
-            .filter(|idx| !completed.contains(idx));
-        let (idx, limit, from_stage1) = if let Some(idx) = focused_idx {
-            stage1.retain(|&i| i != idx);
-            stage2.retain(|&i| i != idx);
-            (idx, None, false)
-        } else if let Some(idx) = stage1.pop_front() {
-            if completed.contains(&idx) {
-                continue;
-            }
-            let limit =
-                (!stage1.is_empty() || !stage2.is_empty()).then_some(INITIAL_FOLDER_HYDRATION);
-            (idx, limit, true)
-        } else if let Some(idx) = stage2.pop_front() {
-            if completed.contains(&idx) {
-                continue;
-            }
-            (idx, None, false)
-        } else {
-            break;
+        let pending_focus = match focused() {
+            Some((generation, name)) => match index_by_name.get(&name).copied() {
+                Some(idx) if !completed.contains(&idx) => Some((generation, idx)),
+                // Folder was already completed in this pass, disabled, or removed:
+                // clear the one-time focus request so it cannot override later schedules.
+                _ => {
+                    complete_focus(generation);
+                    None
+                },
+            },
+            None => None,
         };
+        let (idx, limit, from_stage1, focus_generation) =
+            if let Some((generation, idx)) = pending_focus {
+                stage1.retain(|&i| i != idx);
+                stage2.retain(|&i| i != idx);
+                (idx, None, false, Some(generation))
+            } else if let Some(idx) = stage1.pop_front() {
+                if completed.contains(&idx) {
+                    continue;
+                }
+                let limit =
+                    (!stage1.is_empty() || !stage2.is_empty()).then_some(INITIAL_FOLDER_HYDRATION);
+                (idx, limit, true, None)
+            } else if let Some(idx) = stage2.pop_front() {
+                if completed.contains(&idx) {
+                    continue;
+                }
+                (idx, None, false, None)
+            } else {
+                break;
+            };
         let (ref folder, mailbox) = enabled[idx];
         let preempted = || {
             focused()
-                .and_then(|name| index_by_name.get(&name).copied())
+                .and_then(|(_, name)| index_by_name.get(&name).copied())
                 .is_some_and(|target| target != idx && !completed.contains(&target))
         };
         let outcome = sync_folder_budgeted(
@@ -236,6 +248,14 @@ fn synchronize_prioritized<I: IncomingMail>(
                     stage2.push_back(idx);
                 } else {
                     completed.insert(idx);
+                    if let Some(generation) = focus_generation {
+                        complete_focus(generation);
+                    }
+                    if let Some((generation, name)) = focused()
+                        && name == folder.name
+                    {
+                        complete_focus(generation);
+                    }
                     skipped += result.skipped;
                     pass.refreshed(&folder.name);
                     if drafts == Some(mailbox) {
@@ -279,6 +299,51 @@ fn synchronize_prioritized<I: IncomingMail>(
     } else {
         Ok(inbox_to_watch)
     }
+}
+
+/// Refresh one user-focused mailbox on demand, including Drafts sync and Sent
+/// reconciliation when the focused mailbox holds those roles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_focused_folder<I: IncomingMail>(
+    incoming: &mut I,
+    account: &Account,
+    archive: &mut Archive,
+    blobs: &FileBlobs,
+    folder: &str,
+    mut progress: impl FnMut(String),
+    cancelled: impl Fn() -> bool,
+) -> std::result::Result<usize, SyncError<I::Error>> {
+    let mailbox = archive.mailbox(&account.email, folder)?;
+    let drafts = match archive.role_mailbox(&account.email, moonmail_core::MailboxRole::Drafts) {
+        Ok(id) => Some(id),
+        Err(moonmail_store::Error::Invalid(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if drafts == Some(mailbox) {
+        crate::remote_drafts::deletions(incoming, &account.email, archive, &cancelled)?;
+    }
+    let (skipped, epoch) = sync_folder(
+        incoming,
+        account,
+        archive,
+        blobs,
+        folder,
+        &mut progress,
+        &cancelled,
+    )?;
+    if drafts == Some(mailbox) {
+        crate::remote_drafts::sync(
+            incoming,
+            &account.email,
+            archive,
+            blobs,
+            (folder, mailbox, epoch),
+            &cancelled,
+        )?;
+        crate::remote_drafts::deletions(incoming, &account.email, archive, &cancelled)?;
+    }
+    archive.reconcile_sent(&account.email)?;
+    Ok(skipped)
 }
 
 /// Refresh one selected mailbox after a push using its durable UID inventory.
@@ -594,6 +659,7 @@ where
         cancelled,
         || false,
         || None,
+        |_| {},
         &mut Pass::all(),
     )
     .map(|_| ())
@@ -608,7 +674,8 @@ pub(crate) fn sync_session(
     progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
-    focused: impl Fn() -> Option<String>,
+    focused: impl Fn() -> Option<(u64, String)>,
+    complete_focus: impl Fn(u64),
     pass: &mut Pass<'_>,
 ) -> Result<Option<String>> {
     let inbox_to_watch = synchronize_prioritized(
@@ -620,6 +687,7 @@ pub(crate) fn sync_session(
         &cancelled,
         writes_waiting,
         focused,
+        complete_focus,
         pass,
     )?;
     // A copy awaiting read-back stays pending; check each entry once per Sync.
@@ -791,6 +859,7 @@ mod tests {
             || false,
             || false,
             || None,
+            |_| {},
             &mut Pass::all(),
         )?;
         // Stage 1: INBOX (5), newest 100 of Archive, all 12 of cardinalmercier.
@@ -844,8 +913,10 @@ mod tests {
         let mut archive = Archive::open(dir.path())?;
         let blobs = FileBlobs::new(dir.path());
         let account = Account::fastmail("me@example.com")?;
-        let focus = std::rc::Rc::new(RefCell::new(None::<String>));
+        let focus = std::rc::Rc::new(RefCell::new(None::<(u64, String)>));
+        let triggered = std::rc::Rc::new(std::cell::Cell::new(false));
         let trigger = focus.clone();
+        let flag = triggered.clone();
         let mut server = MultiFolder {
             folders: vec![
                 (folder("Archive", Some(MailboxRole::Archive)), 150),
@@ -854,11 +925,12 @@ mod tests {
             current: String::new(),
             fetched: Vec::new(),
             on_fetch: Some(Box::new(move |name, _| {
-                if name == "Archive" && trigger.borrow().is_none() {
-                    *trigger.borrow_mut() = Some("cardinalmercier".into());
+                if name == "Archive" && !flag.replace(true) {
+                    *trigger.borrow_mut() = Some((1, "cardinalmercier".into()));
                 }
             })),
         };
+        let complete = focus.clone();
         synchronize_prioritized(
             &mut server,
             &account,
@@ -868,8 +940,18 @@ mod tests {
             || false,
             || false,
             || focus.borrow().clone(),
+            move |generation| {
+                let mut guard = complete.borrow_mut();
+                if guard.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    *guard = None;
+                }
+            },
             &mut Pass::all(),
         )?;
+        assert!(
+            focus.borrow().is_none(),
+            "satisfied focus request must be cleared"
+        );
         let first_cardinal = server
             .fetched
             .iter()
@@ -893,6 +975,71 @@ mod tests {
             "focused folder downloads all 120 messages uninterrupted before Archive resumes"
         );
         assert_eq!(archive.total()?, 270);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_focus_request_does_not_override_later_mailbox_schedules()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let mut account = Account::fastmail("me@example.com")?;
+        account.mailbox_schedules.insert("Archive".into(), 0);
+        let focus = std::rc::Rc::new(RefCell::new(Some((1_u64, "Archive".to_owned()))));
+        let mut server = MultiFolder {
+            folders: vec![
+                (folder("INBOX", Some(MailboxRole::Inbox)), 1),
+                (folder("Archive", Some(MailboxRole::Archive)), 2),
+            ],
+            current: String::new(),
+            fetched: Vec::new(),
+            on_fetch: None,
+        };
+        let mut refreshes = crate::mailbox_schedule::Refreshes::default();
+        let complete = focus.clone();
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut archive,
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || focus.borrow().clone(),
+            move |generation| {
+                let mut guard = complete.borrow_mut();
+                if guard.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    *guard = None;
+                }
+            },
+            &mut Pass::scheduled(&mut refreshes, crate::mailbox_schedule::Trigger::Timer, 15),
+        )?;
+        assert!(focus.borrow().is_none(), "one-time focus is cleared");
+        assert!(
+            server.fetched.iter().any(|(name, _)| name == "Archive"),
+            "explicit focus overrides manual schedule once"
+        );
+        // Add a new message to Archive and run a later automatic timer pass
+        // with no new focus request: Archive's manual schedule (0) must hold.
+        server.folders[1].1 = 3;
+        server.fetched.clear();
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut archive,
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || focus.borrow().clone(),
+            |_| {},
+            &mut Pass::scheduled(&mut refreshes, crate::mailbox_schedule::Trigger::Timer, 15),
+        )?;
+        assert!(
+            !server.fetched.iter().any(|(name, _)| name == "Archive"),
+            "later automatic pass must honor Archive's manual schedule"
+        );
         Ok(())
     }
 }

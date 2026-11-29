@@ -1098,6 +1098,8 @@ impl Mail {
                 self.query.filter = ViewFilter::All;
                 if let Some((account, name)) = focused_folder {
                     self.workers.focus(&account, &name);
+                } else {
+                    self.workers.clear_focus();
                 }
                 self.set_search(String::new(), None, false)?;
                 if self.selected.as_ref().is_some_and(|detail| {
