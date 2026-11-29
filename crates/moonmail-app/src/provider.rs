@@ -37,8 +37,12 @@ mod drafts;
 mod export_tests;
 #[path = "provider_folders.rs"]
 mod folders;
+#[path = "provider_history.rs"]
+mod history;
 #[path = "provider_identities.rs"]
 mod identities;
+#[path = "provider_junk.rs"]
+mod junk;
 #[path = "provider_keywords.rs"]
 mod keywords;
 #[path = "provider_mailboxes.rs"]
@@ -70,6 +74,8 @@ mod rules;
 mod search;
 #[path = "provider_sync.rs"]
 mod sync;
+#[path = "provider_toolbar.rs"]
+mod toolbar;
 
 #[cfg(test)]
 #[path = "provider_forward_tests.rs"]
@@ -163,6 +169,7 @@ pub struct Mail {
     discovery_error: String,
     outside: outside::Outside,
     boxes: mailboxes::Boxes,
+    history: crate::history::History,
 }
 
 impl Mail {
@@ -239,6 +246,7 @@ impl Mail {
             discovery_error: String::new(),
             outside: outside::Outside::default(),
             boxes: Default::default(),
+            history: Default::default(),
         }
     }
     pub fn with_composers(mut self, windows: crate::composer_windows::Windows) -> Self {
@@ -460,6 +468,9 @@ impl Mail {
         snapshot["folder_operations"] = json!(archive.folder_operations()?);
         self.keyword_snapshot(&mut snapshot)?;
         self.mailbox_snapshot(&mut snapshot)?;
+        self.junk_snapshot(&mut snapshot)?;
+        self.toolbar_snapshot(&mut snapshot)?;
+        self.history_snapshot(&mut snapshot);
         self.rule_snapshot(&mut snapshot)?;
         self.partition_snapshot(&mut snapshot)?;
         snapshot["columns_key"] = json!(serde_json::to_string(&self.preferences.columns)?);
@@ -683,6 +694,10 @@ impl Mail {
             | "mailing_lists"
             | "mailbox_style"
             | "unread_badges" => self.handle_mailbox(&action, &message)?,
+            "junk_messages" | "not_junk_messages" | "mute_thread" | "unmute_thread"
+            | "mute_archive" => self.handle_junk(&action, &message)?,
+            "history_back" | "history_forward" => return self.go_history(action == "history_back"),
+            "toolbar_edit" => self.edit_toolbar(&message)?,
             "confirm_empty_folder" | "confirm_delete_message" => {
                 self.confirm_expunge(&action, &message)?
             },
@@ -1158,6 +1173,7 @@ impl Mail {
                     },
                     columns: self.preferences.columns.clone(),
                     badges: self.preferences.badges,
+                    toolbar: self.preferences.toolbar.clone(),
                 };
                 settings.validate()?;
                 settings.apply_fonts(&self.font_config)?;
@@ -1339,6 +1355,7 @@ impl Mail {
             },
             _ => {},
         }
+        self.record_history();
         Ok(())
     }
 }
@@ -1378,6 +1395,7 @@ impl Mail {
         if let Some(row) = self.page.rows.first() {
             self.select(row.id, true)?;
         }
+        self.record_history();
         Ok(())
     }
 }

@@ -13,6 +13,8 @@ local tags = use "keyword-manager"
 local entry_rules = use "entry-rules"
 local search_partitions = use "search-partitions"
 local mailbox_views = use "mailbox-views"
+local mail_toolbar = use "mail-toolbar"
+local toolbar_editor = use "toolbar-editor"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
 
@@ -174,26 +176,6 @@ local function flat_tool(icon, tip, msg, to, disabled, on, color)
 	}
 end
 
-local function tool_divider()
-	return ui.row { width = 1, height = 16, shrink = false, class = "mail-tool-divider" }
-end
-
-local function capsule_btn(icon, tip, msg, to, disabled, on, color)
-	return ui.row { width = 32, height = 30, shrink = false, align = "center", justify = "center", class = "mail-capsule-btn",
-		state = if disabled then "disabled" elseif on then "on" else nil,
-		tooltip = tip, msg = if disabled then nil else msg, to = if disabled then nil else to,
-		ui.icon { name = icon, style = { font_size = 15, color = if on then "accent" else color } },
-	}
-end
-
-local function capsule_sep()
-	return ui.row { width = 1, height = 14, shrink = false, class = "mail-capsule-sep" }
-end
-
-local function capsule(...)
-	return ui.row { height = 32, shrink = false, align = "center", class = "mail-capsule", ... }
-end
-
 local function circle_btn(icon, tip, msg, to, disabled, on)
 	return ui.row { width = 32, height = 32, shrink = false, align = "center", justify = "center", class = "mail-circle-btn",
 		state = if disabled then "disabled" elseif on then "on" else nil,
@@ -208,10 +190,6 @@ local function sq_btn(icon, tip, msg, to, disabled, on, color)
 		tooltip = tip, msg = if disabled then nil else msg, to = if disabled then nil else to,
 		ui.icon { name = icon, style = { font_size = 14, color = if on then "accent" else color } },
 	}
-end
-
-local function sq_group(...)
-	return ui.row { height = 30, shrink = false, align = "center", class = "mail-sq-group", ... }
 end
 
 local function rail_btn(icon, tip, selected, msg)
@@ -456,6 +434,10 @@ return mod {
 			{ label = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail", shortcut = "secondary--" },
 			{ label = "Show Raw Message", msg = { action = "reader_source", value = "raw" }, to = "provider:mail", shortcut = "secondary-alt-u" },
 			{ label = "Show HTML Source", msg = { action = "reader_source", value = "html" }, to = "provider:mail" },
+			"-",
+			{ label = "Back", msg = { action = "history_back" }, shortcut = "secondary-[" },
+			{ label = "Forward", msg = { action = "history_forward" }, shortcut = "secondary-]" },
+			{ label = "Customize Toolbar…", msg = "customize-toolbar" },
 		} },
 		{ title = "Mailbox", items = {
 			{ label = "Go to Mailbox…", msg = "mailbox-chooser", shortcut = "secondary-l" },
@@ -487,6 +469,11 @@ return mod {
 			{ label = "Mark Entire Thread Read", msg = { action = "thread_read" } },
 			{ label = "Mark Entire Thread Unread", msg = { action = "thread_unread" } },
 			"-",
+			{ label = "Mark as Junk", msg = { action = "junk_messages" }, shortcut = "secondary-shift-j" },
+			{ label = "Mark as Not Junk (Move Out of Junk)", msg = { action = "not_junk_messages" }, shortcut = "secondary-alt-shift-j" },
+			{ label = "Mute Thread", msg = { action = "mute_thread" }, shortcut = "secondary-ctrl-m" },
+			{ label = "Unmute Thread", msg = { action = "unmute_thread" } },
+			"-",
 			{ label = "Next Message", msg = { action = "move", value = "down" }, shortcut = "secondary-down" },
 			{ label = "Previous Message", msg = { action = "move", value = "up" }, shortcut = "secondary-up" },
 			{ label = "Next Unread", msg = { action = "seek_unread", value = "down" }, shortcut = "secondary-alt-down" },
@@ -514,7 +501,7 @@ return mod {
 			if type(msg) == "table" and msg.action then
 				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
 				if mapped then return state, { { to = "provider:mail", msg = { action = mapped, value = msg.value } } } end
-				if ({ archive_messages = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true })[msg.action] then return state end
+				if ({ archive_messages = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true, junk_messages = true, not_junk_messages = true, mute_thread = true, unmute_thread = true })[msg.action] then return state end
 			elseif COMPOSE_FROM_MESSAGE[msg] or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
 		end
 		if msg == "compose" or COMPOSE_FROM_MESSAGE[msg] then
@@ -550,6 +537,7 @@ return mod {
 			return state, { { to = "app:pick", msg = { kind = if msg == "import-folder" then "folder" else "open", prompt = if msg == "import-folder" then "Import Maildir or message folder" else "Import mbox or EML file", reply = { action = "mail_import" } } } }
 		elseif msg == "export-selected" then state.pane = "export"
 		elseif msg == "tags" then state.pane = "tags"
+		elseif msg == "customize-toolbar" then state.pane = "toolbar"
 		elseif msg == "rules" then state.pane = "rules"
 		elseif type(msg) == "table" then
 			if msg.cancelled then return state
@@ -626,6 +614,7 @@ return mod {
 				-- Outbox, Drafts and the other non-list views have no mail
 				-- scope of their own: a search from one searches All Messages.
 				if msg.action == "search" and state.pane ~= "mail" and not msg.scope then msg.scope = "all" end
+				if msg.action == "history_back" or msg.action == "history_forward" then state.pane = "mail"; state.query = "" end
 				if msg.action == "inbox" or msg.action == "folder" or msg.action == "account" or msg.action == "filter" or msg.action == "select" or msg.action == "related" or msg.action == "search" then state.pane = "mail" end
 				return state, { { to = "provider:mail", msg = msg } }
 			elseif msg.msg == "query" then state.query = msg.value
@@ -709,6 +698,8 @@ return mod {
 			reader = folder_manager { state = state, mail = mail }
 		elseif state.pane == "tags" then
 			reader = tags { state = state, mail = mail }
+		elseif state.pane == "toolbar" then
+			reader = toolbar_editor { state = state, mail = mail }
 		elseif state.pane == "rules" then
 			reader = entry_rules { state = state, mail = mail }
 		elseif state.pane == "partitions" then
@@ -951,6 +942,11 @@ return mod {
 				ui.row { class = "reader-notice", height = 27, shrink = false, align = "center",
 					ui.icon { name = "shield", size = "small" },
 					ui.text { if mail.reader_source == "raw" then "Raw message · read-only" elseif mail.reader_source == "html" then "HTML source · read-only" elseif selected.html and state.rich then "HTML" else "Plain text", size = "small" },
+					if mail.selected_muted then ui.icon { name = "bell-off", size = "small" } else nil,
+					if mail.selected_muted then ui.text { "Muted thread", size = "small", tone = "muted" } else nil,
+					if mail.selected_muted and mail.mute_account then ui.button { label = if mail.mute_archive then "New replies: read + archived" else "New replies: read", small = true, variant = "ghost",
+						tooltip = "Toggle whether this account's muted replies that reach the Inbox also move to its Archive folder",
+						msg = { action = "mute_archive", account = mail.mute_account, value = not mail.mute_archive }, to = "provider:mail" } else nil,
 					ui.spacer {},
 					if (mail.unsubscribe or {}).available then ui.button { label = "Unsubscribe…", small = true, variant = "ghost", msg = { unsubscribe_prompt = selected.summary.id } } else nil,
 					ui.button { label = "Save .eml…", small = true, variant = "ghost", msg = { save_message = selected.summary.id } }, ui.button { label = "Links…", small = true, variant = "ghost", msg = "links" }, ui.button { label = "Attachments…", small = true, variant = "ghost", msg = { action = "attachments", message = selected.summary.id } },
@@ -1081,21 +1077,7 @@ return mod {
 				ui.row { class = "toolbar-mailmate", height = 46, shrink = false, align = "center", drag = true,
 					ui.row { width = 76, shrink = false },
 					flat_tool("panel-left", "Toggle sidebar · ⌥⌘S", "toggle-sidebar", nil, false, not state.sidebar_hidden, "muted-foreground"),
-					flat_tool("chevron-up", "Previous message · ⌘↑", { action = "move", value = "up" }, nil, false, false, "muted-foreground"),
-					flat_tool("chevron-down", "Next message · ⌘↓", { action = "move", value = "down" }, nil, false, false, "muted-foreground"),
-					tool_divider(),
-					flat_tool("square-pen", "Compose · ⌘N", "compose"),
-					tool_divider(),
-					flat_tool("reply", "Reply", "reply", nil, not selected),
-					flat_tool("app-reply-all", "Reply All", "reply_all", nil, not selected),
-					flat_tool("app-forward", "Forward · ⇧⌘F", "forward", nil, not selected),
-					tool_divider(),
-					flat_tool("archive", "Archive selected or checked messages", { action = "archive_messages" }, "provider:mail", no_bulk),
-					flat_tool("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
-					flat_tool("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing),
-					tool_divider(),
-					flat_tool("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
-					flat_tool("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action),
+					mail_toolbar { mail = mail, layout = "mailmate", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 					ui.spacer {},
 					ui.row { align = "center", shrink = false, style = { gap = 6 }, msg = if outgoing then "outbox" else "mail",
 						ui.text { title, style = { font_size = 13, weight = "semibold" } },
@@ -1104,8 +1086,6 @@ return mod {
 					},
 					ui.spacer {},
 					if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
-					flat_tool("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
-					flat_tool("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo, false, "muted-foreground"),
 					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 					ui.mount "feedback",
@@ -1154,26 +1134,7 @@ return mod {
 								if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 								ui.spacer {},
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
-								ui.row { height = 30, shrink = false, align = "center", class = "mail-compose-accent", tooltip = "Compose · ⌘N", msg = "compose",
-									ui.icon { name = "square-pen", style = { font_size = 14, color = "#ffffff" } },
-									ui.text { "Compose", style = { font_size = 12, weight = "semibold", color = "#ffffff" } },
-								},
-								sq_group(
-									sq_btn("reply", "Reply", "reply", nil, not selected),
-									sq_btn("app-reply-all", "Reply All", "reply_all", nil, not selected),
-									sq_btn("app-forward", "Forward · ⇧⌘F", "forward", nil, not selected)
-								),
-								sq_group(
-									sq_btn("archive", "Archive selected or checked messages", { action = "archive_messages" }, "provider:mail", no_bulk),
-									sq_btn("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
-									sq_btn("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing)
-								),
-								sq_group(
-									sq_btn("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
-									sq_btn("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action),
-									sq_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
-									sq_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
-								),
+								mail_toolbar { mail = mail, layout = "moonmail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail),
 								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 								ui.mount "feedback",
@@ -1226,31 +1187,7 @@ return mod {
 								},
 								ui.spacer {},
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
-								circle_btn("square-pen", "Compose · ⌘N", "compose"),
-								capsule(
-									capsule_btn("reply", "Reply", "reply", nil, not selected),
-									capsule_sep(),
-									capsule_btn("app-reply-all", "Reply All", "reply_all", nil, not selected),
-									capsule_sep(),
-									capsule_btn("app-forward", "Forward · ⇧⌘F", "forward", nil, not selected)
-								),
-								capsule(
-									capsule_btn("archive", "Archive selected or checked messages", { action = "archive_messages" }, "provider:mail", no_bulk),
-									capsule_sep(),
-									capsule_btn("trash-2", "Move selected or checked messages to Trash", { action = "trash_messages" }, "provider:mail", no_bulk),
-									capsule_sep(),
-									capsule_btn("folder-open", "Move to folder / configure folder roles", "organize", nil, outgoing)
-								),
-								capsule(
-									capsule_btn("flag", "Toggle flag", { action = "star" }, "provider:mail", no_action, false, "#f59e0b"),
-									capsule_sep(),
-									capsule_btn("mail-open", "Mark unread", { action = "unread" }, "provider:mail", no_action)
-								),
-								capsule(
-									capsule_btn("list-tree", if mail.threaded then "Show individual messages" else "Group messages into expandable threads", { action = "threaded" }, "provider:mail", outgoing, not outgoing and mail.threaded),
-									capsule_sep(),
-									capsule_btn("refresh-cw", "Sync · ⌘R", { action = "sync" }, "provider:mail", mail.busy or mail.demo)
-								),
+								mail_toolbar { mail = mail, layout = "mail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail),
 								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
 								ui.mount "feedback",

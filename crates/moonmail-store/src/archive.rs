@@ -238,6 +238,8 @@ impl Archive {
             }
             transaction.execute_batch("PRAGMA user_version=34;")?;
         }
+        // Additive tables without a schema version of their own.
+        transaction.execute_batch(include_str!("mute.sql"))?;
         transaction.commit()?;
         connection.execute_batch(
             "PRAGMA temp_store=FILE;

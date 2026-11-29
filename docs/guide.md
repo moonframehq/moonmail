@@ -392,12 +392,15 @@ shortcut, and the shortcut works wherever the item does.
 | View | Toggle Sidebar, Toggle Assistant | ⌥⌘S, ⌘J |
 | View | Actual Size, Zoom In, Zoom Out | ⌘0, ⌘=, ⌘- |
 | View | Show Raw Message | ⌥⌘U |
+| View | Back, Forward | ⌘[, ⌘] |
 | Mailbox | Go to Mailbox… | ⌘L |
 | Mailbox | Sync | ⌘R |
 | Message | Forward | ⇧⌘F |
 | Message | Move to Mailbox…, Copy to Mailbox… | ⇧⌘M, ⌥⌘M |
 | Message | Archive, Mark as Unread | ⇧⌘A, ⇧⌘U |
 | Message | Next/Previous Message, Unread, Thread | ⌘↓/↑, ⌥⌘↓/↑, ⇧⌘↓/↑ |
+| Message | Mark as Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
+| Message | Mute Thread | ⌃⌘M |
 | Window | Minimize | ⌘M |
 
 **Window** also offers Zoom and lists the open windows (the main window and
@@ -410,6 +413,53 @@ Modules, Undo Last Change, Inspect Element, Developer Tools, Slow Animations)
 are hidden in a bundled app: turn on **Moonmail → Developer Mode** to show
 them; the choice is kept. A `just run` build from source starts with them on,
 and `--release` or `--dev` overrides the choice for one run.
+
+### Junk, muting, history, and the toolbar
+
+**Message → Mark as Junk** (⇧⌘J) acts on the checked messages, or the selected one.
+It adds the IMAP keyword `$Junk`, removes `$NotJunk`, and moves the message to its
+account's Junk folder. **Mark as Not Junk (Move Out of Junk)** (⌥⇧⌘J) does the
+opposite. A message in Junk moves back to the Inbox. A message elsewhere only
+changes keywords. Keyword edits and moves use the same durable queues as Tags,
+Archive, and Trash. They upload on the next Sync, and failures appear in
+**Mail operations**. The message stays where it is in three cases: the account
+has no single Junk folder (set one in **Move & Folders**), or no single Inbox, or
+a cross-folder view finds the message in several folders and none is the Inbox.
+The status line reports how many messages moved. Moonmail sets the keywords a
+server-side junk filter can learn from, but has no junk classifier of its own.
+A server that refuses custom keywords blocks the keyword edit, and the move
+waits until you retry or discard it in **Tags & keywords**.
+
+**Message → Mute Thread** (⌃⌘M) mutes the selected message's whole thread in its
+account and marks its unread messages read. New replies to a muted message
+arrive already read and are muted in turn, following MailMate. A reply whose
+To includes the account's address or one of its identities is not muted.
+Neither are the replies beneath it, so a conversation addressed to you stays
+visible. When a reply's parent is not in the archive, Moonmail checks the
+nearest ancestor it does have. The reader shows **Muted thread** with a button
+that also moves this account's muted replies from the Inbox to its Archive
+folder. Without an Archive folder they stay in the Inbox, read. Mute state is
+local to Moonmail and keyed by Message-ID: it survives restarts and reindexing
+but is not shared with other mail clients. MailMate can file a reply in its
+parent's mailbox; Moonmail only offers Archive.
+
+**View → Back** (⌘[) and **Forward** (⌘]) return to mailboxes and messages you
+viewed in this window. Opening a mailbox and reading a message there is one
+step. History keeps the last 100 places and is not saved when you quit. A
+mailbox that has been deleted is skipped. If a message has gone, Back opens its
+mailbox.
+
+**View → Customize Toolbar…** chooses the main toolbar's buttons and their order.
+It adds Back, Forward, Junk, Not Junk, and Mute to the usual buttons. Separators
+group buttons: a capsule in the Mail.app layout, a square group in Moonmail, a
+divider in MailMate. The sidebar toggle, title, search, and Assistant always
+stay. Until you change it, each layout shows its own default. After a change,
+every layout uses your list. **Restore layout default** returns to the default.
+The list is saved in `preferences.json`.
+
+Moonmail has no window tabs yet: Moonframe does not open main windows as native
+macOS tabs. [Window tabs](window-tabs.md) describes the Moonframe change this
+needs.
 
 ## Connect email accounts
 

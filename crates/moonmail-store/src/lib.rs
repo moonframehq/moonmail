@@ -12,6 +12,7 @@ mod external_blobs;
 mod folder_operations;
 mod gmail;
 mod identities;
+mod junk;
 mod keywords;
 mod lists;
 mod mailbox_commands;
@@ -19,6 +20,7 @@ mod mailboxes;
 mod maildir;
 mod moves;
 mod msgvault;
+mod mute;
 mod operations;
 mod outbox;
 mod partitions;
@@ -56,12 +58,14 @@ pub use {
     folder_operations::{FolderEdit, FolderMember, FolderOperation, FolderOperationSummary},
     gmail::valid_gmail_label,
     identities::Identity,
+    junk::{JUNK_KEYWORD, JunkOutcome, NOT_JUNK_KEYWORD},
     keywords::{KeywordLabel, KeywordOperation},
     lists::{ListId, MailingList, canonical_id as canonical_list_id, extract as extract_list_id},
     mailbox_commands::MarkedRead,
     maildir::{MaildirAccount, MaildirFile, MaildirLocation},
     moves::{MoveOperation, MoveTarget},
     msgvault::{MsgvaultAccount, MsgvaultChange, MsgvaultState},
+    mute::MuteOutcome,
     operations::PendingFlag,
     outbox::{OutboxItem, OutboxPage},
     partitions::{PartitionBucket, PartitionField, PartitionPage},

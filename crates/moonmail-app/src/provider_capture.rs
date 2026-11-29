@@ -130,6 +130,9 @@ impl Mail {
             mail.archive()?
                 .set_keyword_label(&account, "$label1", "Follow up")?;
         }
+        if view == "toolbar-custom" {
+            mail.archive_mut()?.set_thread_muted(selected, true)?;
+        }
         if view == "rules" {
             let folder = mail
                 .archive()?

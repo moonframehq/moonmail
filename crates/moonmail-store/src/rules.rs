@@ -108,6 +108,8 @@ fn run(db: &Connection, rule: &KeywordRule, id: MessageId, mode: &str) -> Result
 }
 
 pub(crate) fn on_entry(db: &Connection, mailbox: i64, id: MessageId) -> Result<()> {
+    // Muting first: a muted reply is read before any rule files it.
+    crate::mute::on_entry(db, mailbox, id)?;
     for rule in list(db, Some(mailbox))?.into_iter().filter(|r| r.enabled) {
         run(db, &rule, id, "entry")?;
     }

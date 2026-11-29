@@ -57,6 +57,8 @@ pub struct Preferences {
     pub layout: crate::layout::Layout,
     pub columns: crate::columns::Columns,
     pub badges: crate::unread_badges::Badges,
+    /// Customized toolbar buttons; `None` follows the layout's default.
+    pub toolbar: Option<Vec<String>>,
 }
 
 impl Default for Preferences {
@@ -78,6 +80,7 @@ impl Default for Preferences {
             layout: crate::layout::Layout::default(),
             columns: crate::columns::Columns::default(),
             badges: crate::unread_badges::Badges::default(),
+            toolbar: None,
         }
     }
 }
@@ -96,6 +99,9 @@ impl Preferences {
     }
     pub fn validate(&self) -> Result<()> {
         self.columns.validate()?;
+        if let Some(toolbar) = &self.toolbar {
+            crate::toolbar::validate(toolbar)?;
+        }
         anyhow::ensure!(
             (20..=32).contains(&self.folder_row_height),
             "Folder row height must be between 20 and 32 points"

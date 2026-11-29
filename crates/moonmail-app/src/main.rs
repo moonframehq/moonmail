@@ -8,6 +8,7 @@ mod composer_windows;
 mod file_export;
 mod fonts;
 mod forward;
+mod history;
 mod layout;
 mod live_maildir;
 mod local;
@@ -25,6 +26,7 @@ mod reader_message;
 mod reader_resources;
 mod reader_unsubscribe;
 mod remote_images;
+mod toolbar;
 mod unread_badges;
 
 use {

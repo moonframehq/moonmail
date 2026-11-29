@@ -50,27 +50,7 @@ impl Archive {
     /// Prefer the user's explicit role mapping. Never guess a destructive
     /// destination from a translated/display folder name or an ambiguous role.
     pub fn role_mailbox(&self, account: &str, role: MailboxRole) -> Result<i64> {
-        if let Some((id, _)) = self.role_override(account, role)? {
-            return Ok(id);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM mailboxes WHERE account=?1 AND active=1 AND selectable=1
-             AND user_role IS NULL AND server_role=?2 ORDER BY id LIMIT 2",
-        )?;
-        let ids = statement
-            .query_map(params![account, role.as_str()], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some(id) = ids.first().copied() else {
-            return Err(Error::Invalid(
-                "Choose a folder role in Move & folders first",
-            ));
-        };
-        if ids.len() > 1 {
-            return Err(Error::Invalid(
-                "Multiple folders advertise this role; choose an explicit folder in Move & folders",
-            ));
-        }
-        Ok(id)
+        role_mailbox_on(&self.connection, account, role)
     }
 
     pub fn role_override(&self, account: &str, role: MailboxRole) -> Result<Option<(i64, String)>> {
@@ -151,4 +131,46 @@ impl Archive {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// [`Archive::role_mailbox`] for a caller that owns the transaction.
+pub(crate) fn role_mailbox_on(
+    connection: &rusqlite::Connection,
+    account: &str,
+    role: MailboxRole,
+) -> Result<i64> {
+    let explicit = connection
+        .query_row(
+            "SELECT id,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
+            params![account, role.as_str()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, active)) = explicit {
+        return if active {
+            Ok(id)
+        } else {
+            Err(Error::Invalid(
+                "The configured role folder is unavailable; choose a new folder override",
+            ))
+        };
+    }
+    let mut statement = connection.prepare(
+        "SELECT id FROM mailboxes WHERE account=?1 AND active=1 AND selectable=1
+         AND user_role IS NULL AND server_role=?2 ORDER BY id LIMIT 2",
+    )?;
+    let ids = statement
+        .query_map(params![account, role.as_str()], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(id) = ids.first().copied() else {
+        return Err(Error::Invalid(
+            "Choose a folder role in Move & folders first",
+        ));
+    };
+    if ids.len() > 1 {
+        return Err(Error::Invalid(
+            "Multiple folders advertise this role; choose an explicit folder in Move & folders",
+        ));
+    }
+    Ok(id)
 }
