@@ -1494,8 +1494,14 @@ impl Mail {
                 let email = text("account");
                 let account =
                     Account::load_for(&self.root, &email)?.context("Choose a connected account")?;
+                anyhow::ensure!(
+                    !self.demo && self.job.is_none(),
+                    "Wait for the current operation before disconnecting"
+                );
+                let disconnect = self.calendar_slot.begin_disconnect(&account.email)?;
                 self.evict_calendar_account(&account.email, true)?;
                 self.launch(move |root, _| {
+                    let _disconnect = disconnect;
                     Auth::new(Keychain).forget_calendar(account.provider, &account.email)?;
                     Auth::new(Keychain).disconnect(&account.email)?;
                     Account::remove(&root, &account.email)?;
@@ -1878,14 +1884,19 @@ impl Native for Mail {
             self.error = format!("{error:#}");
             true
         });
-        if mail_changed {
+        let throttle_interval = std::time::Duration::from_millis(1500);
+        let flush_due = self.deferred_mail_refresh
+            && self
+                .last_calendar_mail_publish
+                .is_none_or(|at| at.elapsed() >= throttle_interval);
+        if mail_changed || flush_due {
             // While the user is viewing the Calendar, throttle background mail
             // sync redraws so GPUI stays responsive for calendar interactions.
             let throttled = self.calendar_slot.is_active()
                 && !other_changed
                 && self
                     .last_calendar_mail_publish
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+                    .is_some_and(|at| at.elapsed() < throttle_interval);
             if throttled {
                 self.deferred_mail_refresh = true;
             } else {

@@ -384,6 +384,8 @@ where
         thread,
         time::Duration,
     };
+    // Initialize WAL and run migrations once before account workers open their connections.
+    drop(Archive::open(root)?);
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         let (sender, events) = mpsc::sync_channel(64);

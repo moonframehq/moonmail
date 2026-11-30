@@ -12,6 +12,8 @@ pub struct Calendar {
 pub struct Event {
     pub id: String,
     pub etag: String,
+    #[serde(skip)]
+    pub recurrence_id: String,
     pub title: String,
     pub start: String,
     pub end: String,
@@ -37,8 +39,7 @@ fn wall_time(value: &str, zone: &impl TimeZone) -> Option<NaiveDateTime> {
     {
         return Some(t.with_timezone(zone).naive_local());
     }
-    let time = NaiveDateTime::parse_from_str(value.get(..16)?, "%Y-%m-%d %H:%M").ok()?;
-    let label = value.get(17..).unwrap_or("");
+    let (time, label) = split_time(value)?;
     if label == "UTC" {
         Some(
             Utc.from_utc_datetime(&time)
@@ -61,6 +62,16 @@ fn wall_time(value: &str, zone: &impl TimeZone) -> Option<NaiveDateTime> {
             .map(|t| t.with_timezone(zone).naive_local())
     }
 }
+pub(super) fn split_time(value: &str) -> Option<(NaiveDateTime, &str)> {
+    let (date, rest) = value.split_once(' ')?;
+    let (clock, label) = rest.split_once(' ').unwrap_or((rest, ""));
+    let datetime = format!("{date} {clock}");
+    let time = NaiveDateTime::parse_from_str(&datetime, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(&datetime, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    Some((time, label))
+}
+
 impl Event {
     pub fn span_in(&self, zone: &impl TimeZone) -> Option<(NaiveDateTime, NaiveDateTime)> {
         let start = wall_time(&self.start, zone)?;
@@ -68,7 +79,7 @@ impl Event {
             start.checked_add_signed(if self.start.len() == 10 {
                 chrono::Duration::days(1)
             } else {
-                chrono::Duration::minutes(30)
+                chrono::Duration::zero()
             })?
         } else {
             wall_time(&self.end, zone)?

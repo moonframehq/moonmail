@@ -74,6 +74,7 @@ fn parse_event_field(
     key: &str,
     value: &str,
     email: &str,
+    duration: &mut Option<String>,
 ) -> (bool, bool) {
     let mut recurring = false;
     let mut cancelled = false;
@@ -96,12 +97,23 @@ fn parse_event_field(
         }
     } else if key.eq_ignore_ascii_case("DTSTART") || key.eq_ignore_ascii_case("DTEND") {
         let date = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
-            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+            .map(|d| {
+                d.format(if value.ends_with("00Z") {
+                    "%Y-%m-%d %H:%M UTC"
+                } else {
+                    "%Y-%m-%d %H:%M:%S UTC"
+                })
+                .to_string()
+            })
             .or_else(|_| {
                 chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").map(|d| {
                     format!(
                         "{} {}",
-                        d.format("%Y-%m-%d %H:%M"),
+                        d.format(if value.ends_with("00") {
+                            "%Y-%m-%d %H:%M"
+                        } else {
+                            "%Y-%m-%d %H:%M:%S"
+                        }),
                         head.split(';')
                             .filter_map(|p| p.split_once('='))
                             .find(|(k, _)| k.eq_ignore_ascii_case("TZID"))
@@ -116,6 +128,8 @@ fn parse_event_field(
         } else {
             e.end = date
         }
+    } else if key.eq_ignore_ascii_case("DURATION") {
+        *duration = Some(value.to_owned());
     } else if key.eq_ignore_ascii_case("ATTENDEE") {
         if !email.is_empty() {
             e.pending |= attendee(head, value, email).is_some();
@@ -133,6 +147,9 @@ fn parse_event_field(
         }
     } else if key.eq_ignore_ascii_case("RECURRENCE-ID") || key.eq_ignore_ascii_case("RRULE") {
         recurring = true;
+        if key.eq_ignore_ascii_case("RECURRENCE-ID") {
+            e.recurrence_id = value.to_owned();
+        }
     } else if key.eq_ignore_ascii_case("STATUS") {
         cancelled = value.eq_ignore_ascii_case("CANCELLED");
     }
@@ -142,6 +159,7 @@ fn parse_event_field(
 pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event> {
     let mut result = Vec::new();
     let mut event = None;
+    let mut duration: Option<String> = None;
     let mut depth = 0usize;
     let mut recurring = false;
     let mut cancelled = false;
@@ -153,7 +171,9 @@ pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event>
         if key.eq_ignore_ascii_case("BEGIN") {
             depth += 1;
             if depth == 2 && value.eq_ignore_ascii_case("VEVENT") {
+                duration = None;
                 event = Some(Event {
+                    recurrence_id: String::new(),
                     id: id.into(),
                     etag: etag.into(),
                     title: "(Untitled event)".into(),
@@ -171,6 +191,15 @@ pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event>
                 && value.eq_ignore_ascii_case("VEVENT")
                 && let Some(mut e) = event.take()
             {
+                if e.end.is_empty()
+                    && let Some(d) = &duration
+                {
+                    if let Some(end) = crate::duration::end(&e.start, d) {
+                        e.end = end;
+                    } else {
+                        cancelled = true;
+                    }
+                }
                 e.pending &= !recurring && !cancelled && !etag.is_empty();
                 if !cancelled {
                     result.push(e)
@@ -180,7 +209,7 @@ pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event>
         } else if depth == 2
             && let Some(e) = event.as_mut()
         {
-            let (r, c) = parse_event_field(e, head, key, value, email);
+            let (r, c) = parse_event_field(e, head, key, value, email, &mut duration);
             recurring |= r;
             cancelled |= c;
         }
@@ -204,6 +233,7 @@ pub(super) fn parse_folder_events(raw: &str, file_name: &str) -> Result<Vec<Even
     let mut stack: Vec<String> = Vec::new();
     let mut result = Vec::new();
     let mut event = None;
+    let mut duration: Option<String> = None;
     let mut cancelled = false;
     let mut index = 0usize;
     for line in lines(trimmed) {
@@ -213,7 +243,9 @@ pub(super) fn parse_folder_events(raw: &str, file_name: &str) -> Result<Vec<Even
         if head.eq_ignore_ascii_case("BEGIN") {
             stack.push(value.to_ascii_uppercase());
             if stack.len() == 2 && value.eq_ignore_ascii_case("VEVENT") {
+                duration = None;
                 event = Some(Event {
+                    recurrence_id: String::new(),
                     id: String::new(),
                     etag: String::new(),
                     title: "(Untitled event)".into(),
@@ -237,6 +269,12 @@ pub(super) fn parse_folder_events(raw: &str, file_name: &str) -> Result<Vec<Even
                 && let Some(mut e) = event.take()
                 && !cancelled
             {
+                if e.end.is_empty()
+                    && let Some(d) = &duration
+                {
+                    e.end = crate::duration::end(&e.start, d)
+                        .ok_or(Error::Invalid("Invalid event duration"))?;
+                }
                 e.id = format!("{file_name}#{index}");
                 index += 1;
                 result.push(e);
@@ -256,7 +294,7 @@ pub(super) fn parse_folder_events(raw: &str, file_name: &str) -> Result<Vec<Even
         if stack.len() == 2
             && let Some(e) = event.as_mut()
         {
-            let (_, c) = parse_event_field(e, head, key, value, "");
+            let (_, c) = parse_event_field(e, head, key, value, "", &mut duration);
             cancelled |= c;
         }
     }

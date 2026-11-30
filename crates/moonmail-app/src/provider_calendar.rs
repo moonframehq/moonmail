@@ -15,7 +15,7 @@ use {
     },
     serde::{Deserialize, Serialize},
     std::{
-        collections::{BTreeMap, HashMap},
+        collections::{BTreeMap, HashMap, HashSet},
         path::{Path, PathBuf},
         sync::{Arc, Mutex, mpsc},
         time::{Duration, Instant},
@@ -251,8 +251,14 @@ impl CachedRange {
 
     fn merge(&mut self, fetched_range: Window, fetched: Vec<CachedEvent>) {
         self.updated = Some(Local::now());
-        // Drop events that belonged solely to the refreshed window before merging.
-        self.events.retain(|e| !e.intersects(&fetched_range));
+        let replaced: HashSet<_> = fetched
+            .iter()
+            .map(|e| (&e.event.id, &e.event.recurrence_id))
+            .collect();
+        self.events.retain(|e| {
+            !e.intersects(&fetched_range)
+                && !replaced.contains(&(&e.event.id, &e.event.recurrence_id))
+        });
         self.events.extend(fetched);
         self.events.sort_by(|a, b| {
             a.event
@@ -262,7 +268,10 @@ impl CachedRange {
                 .then(a.event.id.cmp(&b.event.id))
         });
         self.events.dedup_by(|a, b| {
-            a.event.id == b.event.id && a.event.start == b.event.start && a.event.end == b.event.end
+            a.event.id == b.event.id
+                && a.event.recurrence_id == b.event.recurrence_id
+                && a.event.start == b.event.start
+                && a.event.end == b.event.end
         });
         self.covered.push(fetched_range);
         self.covered.sort_by_key(|w| (w.start, w.end));
@@ -311,6 +320,7 @@ pub(super) struct RemoteSource {
     checked: Option<Instant>,
     last_error: Option<String>,
     pub(super) writing: bool,
+    job_account: Option<String>,
     #[cfg(test)]
     fixture: Option<url::Url>,
     job: Option<mpsc::Receiver<RemoteJobResult>>,
@@ -415,12 +425,24 @@ pub(super) struct CalendarState {
     pub(super) active: bool,
     pub(super) error: String,
     host: Option<Handle>,
+    disconnecting: HashSet<String>,
 }
 
 /// Thread-safe handle to the shared calendar state. Locks are held only for
 /// sub-millisecond in-memory operations; disk/network I/O runs on background threads.
 #[derive(Clone)]
 pub struct CalendarSlot(Arc<Mutex<CalendarState>>);
+
+pub(super) struct CalendarDisconnect {
+    slot: CalendarSlot,
+    email: String,
+}
+
+impl Drop for CalendarDisconnect {
+    fn drop(&mut self) {
+        self.slot.with(|cal| cal.disconnecting.remove(&self.email));
+    }
+}
 
 impl CalendarSlot {
     pub fn new(root: PathBuf, demo: bool) -> Self {
@@ -433,12 +455,31 @@ impl CalendarSlot {
             active: false,
             error: String::new(),
             host: None,
+            disconnecting: HashSet::new(),
         })))
     }
 
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut CalendarState) -> R) -> R {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
+    }
+
+    pub(super) fn begin_disconnect(&self, email: &str) -> Result<CalendarDisconnect> {
+        self.with(|cal| -> Result<()> {
+            ensure!(
+                !(cal.remote.writing && cal.remote.job_account.as_deref() == Some(email)),
+                "Wait for this account's calendar operation to finish before disconnecting"
+            );
+            ensure!(
+                cal.disconnecting.insert(email.to_owned()),
+                "Account is disconnecting"
+            );
+            Ok(())
+        })?;
+        Ok(CalendarDisconnect {
+            slot: self.clone(),
+            email: email.to_owned(),
+        })
     }
 
     pub(super) fn has_provider(&self) -> bool {
@@ -775,6 +816,10 @@ impl CalendarState {
             self.local.start(self.root.clone(), path, anchor, mode)?;
             return Ok(drained);
         }
+        ensure!(
+            !self.disconnecting.contains(text("account")),
+            "Account is disconnecting"
+        );
         let account = Account::load_for(&self.root, text("account"))?
             .context("Choose a connected calendar account")?;
         ensure!(!account.offline, "This account is offline");
@@ -890,6 +935,11 @@ impl CalendarState {
         let generation = self.remote.generation;
         let (tx, rx) = mpsc::channel();
         let writing = !matches!(op, Operation::Load);
+        ensure!(
+            !self.disconnecting.contains(&account.email),
+            "Account is disconnecting"
+        );
+        let job_account = account.email.clone();
         #[cfg(test)]
         let fixture = self.remote.fixture.clone();
         std::thread::Builder::new()
@@ -907,6 +957,7 @@ impl CalendarState {
                 );
                 let _ = tx.send(RemoteJobResult { generation, result });
             })?;
+        self.remote.job_account = Some(job_account);
         self.remote.writing = writing;
         self.remote.checked = Some(Instant::now());
         self.remote.job = Some(rx);
@@ -1413,6 +1464,71 @@ mod tests {
             json!(folder.path())
         );
         assert_eq!(reopened.snapshot()?["calendar"]["events"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_and_calendar_writes_are_mutually_exclusive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slot = CalendarSlot::new(dir.path().to_owned(), false);
+        let account = Account::fastmail("alice@example.test")?;
+        account.save(dir.path())?;
+        let guard = slot.begin_disconnect(&account.email)?;
+        slot.with(|cal| {
+            assert!(
+                cal.handle("calendar_connect", &data(json!({"account": account.email})))
+                    .is_err()
+            );
+            assert!(cal.remote.job.is_none());
+        });
+        drop(guard);
+        slot.with(|cal| {
+            cal.remote.job_account = Some(account.email.clone());
+            cal.remote.writing = true;
+        });
+        assert!(slot.begin_disconnect(&account.email).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn moved_occurrence_replaces_its_old_date_and_preserves_siblings() -> Result<()> {
+        let event = |start: &str, occurrence: &str| Event {
+            id: "work/meeting.ics".into(),
+            recurrence_id: occurrence.into(),
+            start: start.into(),
+            end: String::new(),
+            etag: String::new(),
+            title: "Meeting".into(),
+            pending: false,
+            own_attendee: String::new(),
+            accepted_guests: Vec::new(),
+        };
+        let mut cache = CachedRange::default();
+        cache.merge(
+            Window {
+                start: "2026-01-01".parse()?,
+                end: "2027-01-01".parse()?,
+            },
+            cache_events(vec![
+                event("2026-03-01", "first"),
+                event("2026-03-02", "second"),
+            ]),
+        );
+        cache.merge(
+            Window {
+                start: "2026-11-01".parse()?,
+                end: "2026-12-01".parse()?,
+            },
+            cache_events(vec![event("2026-11-01", "first")]),
+        );
+        assert_eq!(
+            cache
+                .events
+                .iter()
+                .map(|e| e.event.start.as_str())
+                .collect::<Vec<_>>(),
+            ["2026-03-02", "2026-11-01"]
+        );
         Ok(())
     }
 

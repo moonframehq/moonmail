@@ -1,5 +1,6 @@
 //! Blocking calendar adapters. Call from a connection-owning worker.
 mod dav;
+mod duration;
 mod event;
 mod folder;
 pub use folder::{Folder, FolderFingerprint};

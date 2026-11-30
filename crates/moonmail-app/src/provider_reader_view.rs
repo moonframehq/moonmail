@@ -252,7 +252,7 @@ impl Mail {
         let account = self.archive()?.message_account(id)?;
         let raw = reply.calendar.as_bytes();
         let draft = Draft {
-            id: format!("calendar-reply-{}", id.0),
+            id: self.archive()?.calendar_reply_draft_id(id)?,
             account,
             recipients: reply.organizer.clone(),
             subject: format!("Accepted: {}", detail.summary.subject),

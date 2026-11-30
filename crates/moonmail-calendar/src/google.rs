@@ -140,6 +140,7 @@ impl CalendarApi for Google {
                         .to_string()
                 };
                 Event {
+                    recurrence_id: String::new(),
                     id: r.id,
                     title: r.summary.unwrap_or_else(|| "(Untitled event)".into()),
                     start: date(&r.start),
