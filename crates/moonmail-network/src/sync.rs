@@ -5,8 +5,21 @@ use {
     },
     moonmail_mime::StalwartParser,
     moonmail_store::{Archive, FileBlobs, IncomingMessage, StoredMime, SyncFlags, SyncMessage},
-    std::path::Path,
+    std::{
+        collections::{HashMap, HashSet, VecDeque},
+        path::Path,
+    },
 };
+
+/// Newest messages hydrated per folder during the breadth-first first stage,
+/// so every folder lists recent mail before large archives backfill older mail.
+pub(crate) const INITIAL_FOLDER_HYDRATION: usize = 100;
+
+pub(crate) struct FolderSync {
+    pub skipped: usize,
+    pub epoch: u32,
+    pub has_more: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError<E: std::error::Error + 'static> {
@@ -67,9 +80,27 @@ pub fn synchronize_cancellable<I: IncomingMail>(
         progress,
         cancelled,
         || false,
+        || None,
+        |_| {},
         &mut Pass::all(),
     )
     .map(|_| ())
+}
+
+fn folder_rank(folder: &crate::RemoteFolder, focused: Option<&str>) -> u8 {
+    if focused.is_some_and(|name| name == folder.name) {
+        0
+    } else if folder.name.eq_ignore_ascii_case("INBOX")
+        || folder.role == Some(moonmail_core::MailboxRole::Inbox)
+    {
+        1
+    } else if folder.role == Some(moonmail_core::MailboxRole::Drafts) {
+        2
+    } else if folder.role == Some(moonmail_core::MailboxRole::Sent) {
+        3
+    } else {
+        4
+    }
 }
 
 // The schedule pass joins the existing closures; grouping them would reshape
@@ -83,6 +114,8 @@ fn synchronize_prioritized<I: IncomingMail>(
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
+    focused: impl Fn() -> Option<(u64, String)>,
+    complete_focus: impl Fn(u64),
     pass: &mut Pass<'_>,
 ) -> std::result::Result<Option<String>, SyncError<I::Error>> {
     check_cancel(&cancelled)?;
@@ -133,10 +166,12 @@ fn synchronize_prioritized<I: IncomingMail>(
     };
     let mut draft_error = None;
     let mut skipped = 0usize;
-    // Hydrate the inbox before processing potentially large archives.
-    folders.sort_by_key(|folder| !folder.name.eq_ignore_ascii_case("INBOX"));
+    let initial_focus = focused().map(|(_, name)| name);
+    folders.sort_by_key(|folder| folder_rank(folder, initial_focus.as_deref()));
     let mut inbox_to_watch = None;
     crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+    let mut enabled = Vec::new();
+    let mut stage1 = VecDeque::new();
     for folder in folders {
         let email = account.email.clone();
         let name = folder.name.clone();
@@ -153,33 +188,115 @@ fn synchronize_prioritized<I: IncomingMail>(
         {
             inbox_to_watch = Some(folder.name.clone());
         }
-        if !pass.due(account, &folder.name) {
-            continue;
+        let due = pass.due(account, &folder.name);
+        let idx = enabled.len();
+        enabled.push((folder, mailbox));
+        if due {
+            stage1.push_back(idx);
         }
-        let (missed, epoch) = sync_folder(
+    }
+    let index_by_name: HashMap<String, usize> = enabled
+        .iter()
+        .enumerate()
+        .map(|(idx, (folder, _))| (folder.name.clone(), idx))
+        .collect();
+    let mut stage2 = VecDeque::new();
+    let mut completed = HashSet::new();
+    loop {
+        check_cancel(&cancelled)?;
+        let pending_focus = match focused() {
+            Some((generation, name)) => match index_by_name.get(&name).copied() {
+                Some(idx) if !completed.contains(&idx) => Some((generation, idx)),
+                // Folder was already completed in this pass, disabled, or removed:
+                // clear the one-time focus request so it cannot override later schedules.
+                _ => {
+                    complete_focus(generation);
+                    None
+                },
+            },
+            None => None,
+        };
+        let (idx, limit, from_stage1, focus_generation) =
+            if let Some((generation, idx)) = pending_focus {
+                stage1.retain(|&i| i != idx);
+                stage2.retain(|&i| i != idx);
+                (idx, None, false, Some(generation))
+            } else if let Some(idx) = stage1.pop_front() {
+                if completed.contains(&idx) {
+                    continue;
+                }
+                let limit =
+                    (!stage1.is_empty() || !stage2.is_empty()).then_some(INITIAL_FOLDER_HYDRATION);
+                (idx, limit, true, None)
+            } else if let Some(idx) = stage2.pop_front() {
+                if completed.contains(&idx) {
+                    continue;
+                }
+                (idx, None, false, None)
+            } else {
+                break;
+            };
+        let (ref folder, mailbox) = enabled[idx];
+        let preempted = || {
+            focused()
+                .and_then(|(_, name)| index_by_name.get(&name).copied())
+                .is_some_and(|target| target != idx && !completed.contains(&target))
+        };
+        let outcome = sync_folder_budgeted(
             incoming,
             account,
             store,
             blobs,
             (&folder.name, drafts == Some(mailbox)),
+            limit,
             &mut progress,
-            cancelled,
-        )?;
-        skipped += missed;
-        pass.refreshed(&folder.name);
-        if drafts == Some(mailbox) {
-            match crate::remote_drafts::sync(
-                incoming,
-                &account.email,
-                store,
-                blobs,
-                (&folder.name, mailbox, epoch),
-                &cancelled,
-            ) {
-                Err(e @ SyncError::Draft(_)) => draft_error = Some(e),
-                other => other?,
-            }
-            crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+            || cancelled() || preempted(),
+        );
+        match outcome {
+            Ok(result) => {
+                if result.has_more {
+                    stage2.push_back(idx);
+                } else {
+                    completed.insert(idx);
+                    if let Some(generation) = focus_generation {
+                        complete_focus(generation);
+                    }
+                    if let Some((generation, name)) = focused()
+                        && name == folder.name
+                    {
+                        complete_focus(generation);
+                    }
+                    skipped += result.skipped;
+                    pass.refreshed(&folder.name);
+                    if drafts == Some(mailbox) {
+                        match crate::remote_drafts::sync(
+                            incoming,
+                            &account.email,
+                            store,
+                            blobs,
+                            (&folder.name, mailbox, result.epoch),
+                            &cancelled,
+                        ) {
+                            Err(e @ SyncError::Draft(_)) => draft_error = Some(e),
+                            other => other?,
+                        }
+                        crate::remote_drafts::deletions(
+                            incoming,
+                            &account.email,
+                            store,
+                            &cancelled,
+                        )?;
+                    }
+                }
+            },
+            Err(SyncError::Cancelled) if !cancelled() && preempted() => {
+                if from_stage1 {
+                    stage1.push_front(idx);
+                } else {
+                    stage2.push_front(idx);
+                }
+            },
+            Err(error) => return Err(error),
         }
     }
     check_cancel(&cancelled)?;
@@ -204,6 +321,63 @@ enum OwnedInventoryBatch {
     Vanished(u32, u32, u32, u32),
 }
 
+/// Refresh one user-focused mailbox on demand, including Drafts sync and Sent
+/// reconciliation when the focused mailbox holds those roles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_focused_folder<I: IncomingMail>(
+    incoming: &mut I,
+    account: &Account,
+    store: &mut SyncStore<'_>,
+    blobs: &FileBlobs,
+    folder: &str,
+    mut progress: impl FnMut(String),
+    cancelled: impl Fn() -> bool,
+) -> std::result::Result<usize, SyncError<I::Error>> {
+    let mailbox = {
+        let email = account.email.clone();
+        let name = folder.to_owned();
+        store.write_low("sync_focused_mailbox", move |archive| {
+            archive.mailbox(&email, &name)
+        })?
+    };
+    let drafts = match store
+        .reader()
+        .role_mailbox(&account.email, moonmail_core::MailboxRole::Drafts)
+    {
+        Ok(id) => Some(id),
+        Err(moonmail_store::Error::Invalid(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if drafts == Some(mailbox) {
+        crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+    }
+    let (skipped, epoch) = sync_folder(
+        incoming,
+        account,
+        store,
+        blobs,
+        (folder, drafts == Some(mailbox)),
+        &mut progress,
+        &cancelled,
+    )?;
+    if drafts == Some(mailbox) {
+        crate::remote_drafts::sync(
+            incoming,
+            &account.email,
+            store,
+            blobs,
+            (folder, mailbox, epoch),
+            &cancelled,
+        )?;
+        crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+    }
+    let email = account.email.clone();
+    store.write_low("reconcile_sent", move |archive| {
+        archive.reconcile_sent(&email)
+    })?;
+    Ok(skipped)
+}
+
 /// Refresh one selected mailbox after a push using its durable UID inventory.
 pub(crate) fn sync_folder<I: IncomingMail>(
     incoming: &mut I,
@@ -211,9 +385,33 @@ pub(crate) fn sync_folder<I: IncomingMail>(
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
     (folder, retire_drafts): (&str, bool),
-    mut progress: impl FnMut(String),
+    progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
 ) -> std::result::Result<(usize, u32), SyncError<I::Error>> {
+    let result = sync_folder_budgeted(
+        incoming,
+        account,
+        store,
+        blobs,
+        (folder, retire_drafts),
+        None,
+        progress,
+        cancelled,
+    )?;
+    Ok((result.skipped, result.epoch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_folder_budgeted<I: IncomingMail>(
+    incoming: &mut I,
+    account: &Account,
+    store: &mut SyncStore<'_>,
+    blobs: &FileBlobs,
+    (folder, retire_drafts): (&str, bool),
+    limit: Option<usize>,
+    mut progress: impl FnMut(String),
+    cancelled: impl Fn() -> bool,
+) -> std::result::Result<FolderSync, SyncError<I::Error>> {
     if store.is_managed() {
         return sync_folder_managed(
             incoming,
@@ -221,6 +419,7 @@ pub(crate) fn sync_folder<I: IncomingMail>(
             store,
             blobs,
             (folder, retire_drafts),
+            limit,
             progress,
             cancelled,
         );
@@ -231,28 +430,40 @@ pub(crate) fn sync_folder<I: IncomingMail>(
         )));
     };
     let mut skipped = 0;
+    let mut processed = 0usize;
+    let mut has_more = false;
     let parser = StalwartParser::default();
     progress(format!("Checking {folder}"));
     check_cancel(&cancelled)?;
     let mailbox = archive.mailbox(&account.email, folder)?;
     let (epoch, modseq) = inventory(incoming, archive, mailbox, folder, &cancelled)?;
     let mut before = u64::from(u32::MAX) + 1;
-    loop {
+    'pages: loop {
         check_cancel(&cancelled)?;
         let messages = archive.missing_sync_messages(before)?;
         let Some(last) = messages.last() else { break };
+        if limit.is_some_and(|max| processed >= max) {
+            has_more = true;
+            break;
+        }
         before = u64::from(last.uid);
         let messages = archive.link_cached_messages(mailbox, epoch, messages)?;
         let mut remaining = messages.as_slice();
         while let Some(first) = remaining.first() {
             check_cancel(&cancelled)?;
+            if limit.is_some_and(|max| processed >= max) {
+                has_more = true;
+                break 'pages;
+            }
             if first.size > BODY_LIMIT {
                 skipped += 1;
+                processed += 1;
                 progress(format!("Skipped UID {}: exceeds 64 MiB", first.uid));
                 remaining = &remaining[1..];
                 continue;
             }
-            let count = body_batch_len(remaining);
+            let budget = limit.map_or(usize::MAX, |max| max.saturating_sub(processed));
+            let count = body_batch_len(remaining).min(budget).max(1);
             let (batch, rest) = remaining.split_at(count);
             remaining = rest;
             let uids: Vec<_> = batch.iter().map(|m| m.uid).collect();
@@ -291,29 +502,38 @@ pub(crate) fn sync_folder<I: IncomingMail>(
                     &message.keywords,
                     message.gmail.as_ref(),
                 )?;
+                processed += 1;
                 progress(format!("Downloaded {} · UID {}", folder, message.uid));
             }
         }
     }
     check_cancel(&cancelled)?;
-    if let Some(modseq) = modseq {
+    if !has_more && let Some(modseq) = modseq {
         archive.publish_sync_checkpoint(mailbox, modseq)?;
     }
-    Ok((skipped, epoch))
+    Ok(FolderSync {
+        skipped,
+        epoch,
+        has_more,
+    })
 }
 
 /// Managed `ArchiveWriterHandle` path: keeps network scans and `StoredMime::prepare`
 /// completely off the writer thread and avoids cross-account `TEMP` table collisions.
+#[allow(clippy::too_many_arguments)]
 fn sync_folder_managed<I: IncomingMail>(
     incoming: &mut I,
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
     (folder, retire_drafts): (&str, bool),
+    limit: Option<usize>,
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
-) -> std::result::Result<(usize, u32), SyncError<I::Error>> {
+) -> std::result::Result<FolderSync, SyncError<I::Error>> {
     let mut skipped = 0;
+    let mut processed = 0usize;
+    let mut has_more = false;
     let parser = StalwartParser::default();
     progress(format!("Checking {folder}"));
     check_cancel(&cancelled)?;
@@ -362,7 +582,13 @@ fn sync_folder_managed<I: IncomingMail>(
         })?;
     check_cancel(&cancelled)?;
     let (epoch, modseq, generation, missing_messages) = match outcome {
-        ScanOutcome::Unchanged(base) => return Ok((0, base.epoch)),
+        ScanOutcome::Unchanged(base) => {
+            return Ok(FolderSync {
+                skipped: 0,
+                epoch: base.epoch,
+                has_more: false,
+            });
+        },
         ScanOutcome::Complete { kind, modseq } => {
             // Stage in bounded 250-row `write_low` tasks keyed by an isolated
             // `scan_id` so `write_high` user clicks preempt between slices and
@@ -456,8 +682,12 @@ fn sync_folder_managed<I: IncomingMail>(
         },
     };
     let required_uids: Vec<u32> = missing_messages.iter().map(|m| m.uid).collect();
-    for chunk in missing_messages.chunks(100) {
+    'chunks: for chunk in missing_messages.chunks(100) {
         check_cancel(&cancelled)?;
+        if limit.is_some_and(|max| processed >= max) {
+            has_more = true;
+            break;
+        }
         let chunk_owned = chunk.to_vec();
         let messages = store.write_low("sync_link_cached", move |archive| {
             archive.link_cached_messages_for_generation(mailbox, epoch, generation, chunk_owned)
@@ -465,13 +695,19 @@ fn sync_folder_managed<I: IncomingMail>(
         let mut remaining = messages.as_slice();
         while let Some(first) = remaining.first() {
             check_cancel(&cancelled)?;
+            if limit.is_some_and(|max| processed >= max) {
+                has_more = true;
+                break 'chunks;
+            }
             if first.size > BODY_LIMIT {
                 skipped += 1;
+                processed += 1;
                 progress(format!("Skipped UID {}: exceeds 64 MiB", first.uid));
                 remaining = &remaining[1..];
                 continue;
             }
-            let count = body_batch_len(remaining);
+            let budget = limit.map_or(usize::MAX, |max| max.saturating_sub(processed));
+            let count = body_batch_len(remaining).min(budget).max(1);
             let (batch, rest) = remaining.split_at(count);
             remaining = rest;
             let uids: Vec<_> = batch.iter().map(|m| m.uid).collect();
@@ -522,12 +758,13 @@ fn sync_folder_managed<I: IncomingMail>(
                         generation,
                     )
                 })?;
+                processed += 1;
                 progress(format!("Downloaded {} · UID {}", folder, message.uid));
             }
         }
     }
     check_cancel(&cancelled)?;
-    if let Some(modseq) = modseq {
+    if !has_more && let Some(modseq) = modseq {
         store.write_low("sync_publish_checkpoint", move |archive| {
             archive.publish_sync_checkpoint_for_generation(
                 mailbox,
@@ -539,7 +776,11 @@ fn sync_folder_managed<I: IncomingMail>(
             )
         })?;
     }
-    Ok((skipped, epoch))
+    Ok(FolderSync {
+        skipped,
+        epoch,
+        has_more,
+    })
 }
 
 fn publish_folders(
@@ -764,6 +1005,8 @@ where
         progress,
         cancelled,
         || false,
+        || None,
+        |_| {},
         &mut Pass::all(),
     )
     .map(|_| ())
@@ -778,6 +1021,8 @@ pub(crate) fn sync_session(
     progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
     writes_waiting: impl Fn() -> bool,
+    focused: impl Fn() -> Option<(u64, String)>,
+    complete_focus: impl Fn(u64),
     pass: &mut Pass<'_>,
 ) -> Result<Option<String>> {
     let inbox_to_watch = synchronize_prioritized(
@@ -788,6 +1033,8 @@ pub(crate) fn sync_session(
         progress,
         &cancelled,
         writes_waiting,
+        focused,
+        complete_focus,
         pass,
     )?;
     // A copy awaiting read-back stays pending; check each entry once per Sync.
@@ -832,5 +1079,321 @@ impl From<SyncError<Error>> for Error {
             SyncError::Cancelled => Error::Cancelled,
             SyncError::Incomplete(count) => Error::IncompleteSync(count),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{RemoteFolder, RemoteMessage, RemoteSnapshot},
+        moonmail_core::{MailQuery, MailRepository, MailboxRole},
+        moonmail_store::{InventoryKind, SyncCheckpoint},
+        std::cell::RefCell,
+    };
+
+    type FetchHook = Box<dyn FnMut(&str, u32)>;
+
+    struct MultiFolder {
+        folders: Vec<(RemoteFolder, u32)>,
+        current: String,
+        fetched: Vec<(String, u32)>,
+        on_fetch: Option<FetchHook>,
+    }
+
+    impl IncomingMail for MultiFolder {
+        type Error = std::io::Error;
+
+        fn folders(&mut self) -> std::result::Result<Vec<RemoteFolder>, Self::Error> {
+            Ok(self
+                .folders
+                .iter()
+                .map(|(f, _)| RemoteFolder {
+                    name: f.name.clone(),
+                    delimiter: f.delimiter.clone(),
+                    selectable: f.selectable,
+                    role: f.role,
+                })
+                .collect())
+        }
+
+        fn snapshot(&mut self, folder: &str) -> std::result::Result<RemoteSnapshot, Self::Error> {
+            self.current = folder.to_owned();
+            let count = self
+                .folders
+                .iter()
+                .find(|(f, _)| f.name == folder)
+                .map_or(0, |(_, count)| *count);
+            Ok(RemoteSnapshot {
+                epoch: 11,
+                messages: (1..=count)
+                    .map(|uid| RemoteMessage {
+                        gmail: None,
+                        keywords: Vec::new(),
+                        uid,
+                        seen: false,
+                        starred: false,
+                        size: 80,
+                        received_at: 1_700_000_000 + i64::from(uid),
+                    })
+                    .collect(),
+            })
+        }
+
+        fn scan_changes<S>(
+            &mut self,
+            folder: &str,
+            _previous: Option<SyncCheckpoint>,
+            mut sink: impl FnMut(u32, u32, InventoryBatch<'_>) -> std::result::Result<(), S>,
+        ) -> std::result::Result<ScanOutcome, ScanError<Self::Error, S>> {
+            let snap = self.snapshot(folder).map_err(ScanError::Incoming)?;
+            let upper = snap.messages.last().map_or(0, |m| m.uid);
+            sink(snap.epoch, upper, InventoryBatch::Metadata(&[])).map_err(ScanError::Sink)?;
+            for batch in snap.messages.chunks(1000) {
+                sink(snap.epoch, upper, InventoryBatch::Metadata(batch))
+                    .map_err(ScanError::Sink)?;
+            }
+            Ok(ScanOutcome::Complete {
+                kind: InventoryKind::Full,
+                modseq: Some(42),
+            })
+        }
+
+        fn fetch(&mut self, uid: u32) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
+            let folder = self.current.clone();
+            self.fetched.push((folder.clone(), uid));
+            if let Some(hook) = &mut self.on_fetch {
+                hook(&folder, uid);
+            }
+            Ok(Some(
+                format!(
+                    "From: sender@example.org\r\nTo: me@example.com\r\nSubject: {folder} {uid}\r\n\r\nBody {uid}"
+                )
+                .into_bytes(),
+            ))
+        }
+
+        fn flag(&mut self, _: u32, _: &str, _: bool) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    fn folder(name: &str, role: Option<MailboxRole>) -> RemoteFolder {
+        RemoteFolder {
+            name: name.into(),
+            delimiter: Some("/".into()),
+            selectable: true,
+            role,
+        }
+    }
+
+    #[test]
+    fn breadth_first_hydrates_every_folder_before_backfilling_large_archives()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let account = Account::fastmail("me@example.com")?;
+        let mut server = MultiFolder {
+            folders: vec![
+                (folder("Archive", Some(MailboxRole::Archive)), 150),
+                (folder("INBOX", Some(MailboxRole::Inbox)), 5),
+                (folder("cardinalmercier", None), 12),
+            ],
+            current: String::new(),
+            fetched: Vec::new(),
+            on_fetch: None,
+        };
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut SyncStore::direct(&mut archive),
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || None,
+            |_| {},
+            &mut Pass::all(),
+        )?;
+        // Stage 1: INBOX (5), newest 100 of Archive, all 12 of cardinalmercier.
+        // Stage 2: remaining 50 older messages of Archive.
+        let first_cardinal = server
+            .fetched
+            .iter()
+            .position(|(name, _)| name == "cardinalmercier")
+            .ok_or("cardinalmercier not fetched")?;
+        let last_archive = server
+            .fetched
+            .iter()
+            .rposition(|(name, _)| name == "Archive")
+            .ok_or("Archive not fetched")?;
+        let archive_before_cardinal = server.fetched[..first_cardinal]
+            .iter()
+            .filter(|(name, _)| name == "Archive")
+            .count();
+        assert_eq!(archive_before_cardinal, INITIAL_FOLDER_HYDRATION);
+        assert!(
+            first_cardinal < last_archive,
+            "cardinalmercier must hydrate before Archive finishes backfilling"
+        );
+        assert_eq!(archive.total()?, 167);
+        let cardinal_id = archive.mailbox(&account.email, "cardinalmercier")?;
+        assert_eq!(
+            archive
+                .page(
+                    &MailQuery {
+                        mailbox: Some(cardinal_id),
+                        ..Default::default()
+                    },
+                    50
+                )?
+                .rows
+                .len(),
+            12
+        );
+        let archive_id = archive.mailbox(&account.email, "Archive")?;
+        assert!(
+            archive.sync_checkpoint(archive_id)?.is_some(),
+            "checkpoint publishes once backfill completes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focusing_a_folder_preempts_large_archive_and_completes_selected_folder_first()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let account = Account::fastmail("me@example.com")?;
+        let focus = std::rc::Rc::new(RefCell::new(None::<(u64, String)>));
+        let triggered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let trigger = focus.clone();
+        let flag = triggered.clone();
+        let mut server = MultiFolder {
+            folders: vec![
+                (folder("Archive", Some(MailboxRole::Archive)), 150),
+                (folder("cardinalmercier", None), 120),
+            ],
+            current: String::new(),
+            fetched: Vec::new(),
+            on_fetch: Some(Box::new(move |name, _| {
+                if name == "Archive" && !flag.replace(true) {
+                    *trigger.borrow_mut() = Some((1, "cardinalmercier".into()));
+                }
+            })),
+        };
+        let complete = focus.clone();
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut SyncStore::direct(&mut archive),
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || focus.borrow().clone(),
+            move |generation| {
+                let mut guard = complete.borrow_mut();
+                if guard.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    *guard = None;
+                }
+            },
+            &mut Pass::all(),
+        )?;
+        assert!(
+            focus.borrow().is_none(),
+            "satisfied focus request must be cleared"
+        );
+        let first_cardinal = server
+            .fetched
+            .iter()
+            .position(|(name, _)| name == "cardinalmercier")
+            .ok_or("cardinalmercier not fetched")?;
+        let last_cardinal = server
+            .fetched
+            .iter()
+            .rposition(|(name, _)| name == "cardinalmercier")
+            .ok_or("cardinalmercier not fetched")?;
+        assert_eq!(
+            first_cardinal, 1,
+            "Archive yields right after the user clicks cardinalmercier"
+        );
+        let cardinal_in_window = server.fetched[first_cardinal..=last_cardinal]
+            .iter()
+            .filter(|(name, _)| name == "cardinalmercier")
+            .count();
+        assert_eq!(
+            cardinal_in_window, 120,
+            "focused folder downloads all 120 messages uninterrupted before Archive resumes"
+        );
+        assert_eq!(archive.total()?, 270);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_focus_request_does_not_override_later_mailbox_schedules()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let mut account = Account::fastmail("me@example.com")?;
+        account.mailbox_schedules.insert("Archive".into(), 0);
+        let focus = std::rc::Rc::new(RefCell::new(Some((1_u64, "Archive".to_owned()))));
+        let mut server = MultiFolder {
+            folders: vec![
+                (folder("INBOX", Some(MailboxRole::Inbox)), 1),
+                (folder("Archive", Some(MailboxRole::Archive)), 2),
+            ],
+            current: String::new(),
+            fetched: Vec::new(),
+            on_fetch: None,
+        };
+        let mut refreshes = crate::mailbox_schedule::Refreshes::default();
+        let complete = focus.clone();
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut SyncStore::direct(&mut archive),
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || focus.borrow().clone(),
+            move |generation| {
+                let mut guard = complete.borrow_mut();
+                if guard.as_ref().is_some_and(|(g, _)| *g == generation) {
+                    *guard = None;
+                }
+            },
+            &mut Pass::scheduled(&mut refreshes, crate::mailbox_schedule::Trigger::Timer, 15),
+        )?;
+        assert!(focus.borrow().is_none(), "one-time focus is cleared");
+        assert!(
+            server.fetched.iter().any(|(name, _)| name == "Archive"),
+            "explicit focus overrides manual schedule once"
+        );
+        // Add a new message to Archive and run a later automatic timer pass
+        // with no new focus request: Archive's manual schedule (0) must hold.
+        server.folders[1].1 = 3;
+        server.fetched.clear();
+        synchronize_prioritized(
+            &mut server,
+            &account,
+            &mut SyncStore::direct(&mut archive),
+            &blobs,
+            |_| {},
+            || false,
+            || false,
+            || focus.borrow().clone(),
+            |_| {},
+            &mut Pass::scheduled(&mut refreshes, crate::mailbox_schedule::Trigger::Timer, 15),
+        )?;
+        assert!(
+            !server.fetched.iter().any(|(name, _)| name == "Archive"),
+            "later automatic pass must honor Archive's manual schedule"
+        );
+        Ok(())
     }
 }

@@ -208,6 +208,8 @@ fn run() -> Result<ExitCode> {
     let view_outbox = outbox_documents.clone();
     let sync = sync_slice::SyncSlice::default();
     let sync_for_mail = sync.clone();
+    let calendar = provider::CalendarSlot::new(root.clone(), demo);
+    let mail_calendar = calendar.clone();
     let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
         .view("mail-reader", move |init, _, _| {
@@ -217,8 +219,12 @@ fn run() -> Result<ExitCode> {
             native_reader::ReaderView::new(view_outbox.clone(), init.props())
         })
         .native("sync", move || sync_slice::SyncProvider::new(sync.clone()))
+        .native("calendar", move || {
+            provider::CalendarProvider::new(calendar.clone())
+        })
         .native("mail", move || {
             provider::Mail::new(root.clone(), demo)
+                .with_calendar(mail_calendar.clone())
                 .with_composers(windows.clone())
                 .with_font_config(font_config.clone())
                 .with_documents(documents.clone())

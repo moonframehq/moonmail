@@ -1,7 +1,7 @@
 //! Add Account dialog behavior in the bundled Luau settings mod.
 use {
     super::{
-        tests::{bundled_workspace, data},
+        tests::{bundled_workspace, data, ui_workspace},
         *,
     },
     moonframe::moonframe_core::Workspace,
@@ -36,6 +36,55 @@ fn connect_an_account_opens_internet_accounts_with_add_account_started() -> Resu
     let view = settings_view(&workspace)?;
     assert!(view.contains("Internet Accounts"), "{view}");
     assert!(view.contains("Enter your email address"), "{view}");
+    Ok(())
+}
+
+#[test]
+fn calendar_account_setup_lives_in_internet_accounts() -> Result<()> {
+    let mut workspace = ui_workspace()?;
+    let account = "cal@example.test";
+    workspace.set_host(
+        "mail",
+        data(json!({"account_details":[
+            {"provider":"other","email":account,"offline":false}
+        ]})),
+    );
+    workspace.send("shell", "settings", "open-accounts".into());
+    workspace.send(
+        "shell",
+        "settings",
+        data(json!({
+            "calendar_endpoint":account, "value":"https://calendar.example.test/"
+        })),
+    );
+    let settings = settings_view(&workspace)?;
+    for label in [
+        "Internet Accounts",
+        "Connect Calendar…",
+        "CalDAV discovery URL",
+        "https://calendar.example.test/",
+        "provider:calendar",
+        "calendar_connect",
+    ] {
+        assert!(
+            settings.contains(label),
+            "Missing {label} in account settings"
+        );
+    }
+    workspace.set_host(
+        "calendar",
+        data(json!({"catalog":{
+            (account):[{"id":"work","name":"Engineering meetings"}]
+        }})),
+    );
+    assert!(settings_view(&workspace)?.contains("Reconnect Calendar…"));
+
+    workspace.send("shell", "shell", "calendars".into());
+    let shell = workspace.shell();
+    let tree = format!("{:?}", shell.view().context("Missing calendar view")?);
+    assert!(tree.contains("Engineering meetings"));
+    assert!(tree.contains("Account Settings…"));
+    assert!(!tree.contains("CalDAV discovery URL") && !tree.contains("calendar_connect"));
     Ok(())
 }
 

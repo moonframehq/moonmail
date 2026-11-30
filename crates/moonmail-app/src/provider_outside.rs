@@ -19,6 +19,10 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     // Moving around and selecting.
     "account",
     "attachments",
+    "calendar_folder",
+    "calendar_jump",
+    "calendar_load",
+    "calendar_open",
     "clear_selection",
     "columns_edit",
     "drafts_first",
@@ -345,6 +349,7 @@ impl Mail {
             "busy": self.job.is_some(),
             "status": self.status,
             "error": self.error,
+            "calendar": self.calendar_agent_state(),
         }))
     }
 

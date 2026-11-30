@@ -40,6 +40,7 @@ const SMART_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct CountRequest {
     pub generation: u64,
+    pub scope: u64,
     pub query: MailQuery,
     pub flagged: bool,
 }
@@ -70,6 +71,7 @@ pub(super) enum Request {
 pub(super) enum Reply {
     Counts {
         generation: u64,
+        scope: u64,
         result: Result<Counts, String>,
     },
     Related {
@@ -335,7 +337,15 @@ fn run_queries(root: &Path, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Send
                 count(&archive, &request.query, request.flagged).map_err(|e| e.to_string());
             crate::perf::reader("worker.counts", start);
             let generation = request.generation;
-            if outbox.send(Reply::Counts { generation, result }).is_err() {
+            let scope = request.scope;
+            if outbox
+                .send(Reply::Counts {
+                    generation,
+                    scope,
+                    result,
+                })
+                .is_err()
+            {
                 return;
             }
         }

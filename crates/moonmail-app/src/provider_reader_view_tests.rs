@@ -11,7 +11,7 @@ fn png() -> Result<String> {
 }
 
 fn fixture() -> Result<Vec<u8>> {
-    Ok(format!("From: \"Bob Fixture\" <bob@stal.test>\r\nTo: \"Alice Fixture\" <alice@stal.test>\r\nCc: carol@stal.test\r\nReply-To: list@stal.test\r\nBcc: secret@stal.test\r\nList-Unsubscribe: <mailto:leave@lists.example.org?subject=bye>, <https://lists.example.org/u/1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject: Quarterly invoice\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: multipart/related; boundary=rel\r\n\r\n--rel\r\nContent-Type: text/html\r\n\r\n<p>Your invoice <img src=\"cid:logo@stal.test\"></p>\r\n--rel\r\nContent-Type: image/png\r\nContent-ID: <logo@stal.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--rel--\r\n--outer\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nSUMMARY:Budget review\r\nDTSTART:20261201T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--outer\r\nContent-Type: message/rfc822\r\n\r\nFrom: inner@stal.test\r\nSubject: Inner note\r\n\r\nInner invoice body\r\n--outer\r\nContent-Type: application/pdf; name=report.pdf\r\nContent-Disposition: attachment\r\n\r\n%PDF\r\n--outer--\r\n", png()?).into_bytes())
+    Ok(format!("From: \"Bob Fixture\" <bob@stal.test>\r\nTo: \"Alice Fixture\" <alice@stal.test>\r\nCc: carol@stal.test\r\nReply-To: list@stal.test\r\nBcc: secret@stal.test\r\nList-Unsubscribe: <mailto:leave@lists.example.org?subject=bye>, <https://lists.example.org/u/1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nSubject: Quarterly invoice\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: multipart/related; boundary=rel\r\n\r\n--rel\r\nContent-Type: text/html\r\n\r\n<p>Your invoice <img src=\"cid:logo@stal.test\"></p>\r\n--rel\r\nContent-Type: image/png\r\nContent-ID: <logo@stal.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--rel--\r\n--outer\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:fixture\r\nORGANIZER:mailto:host@example.com\r\nATTENDEE:mailto:you@example.com\r\nSUMMARY:Budget review\r\nDTSTART:20261201T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--outer\r\nContent-Type: message/rfc822\r\n\r\nFrom: inner@stal.test\r\nSubject: Inner note\r\n\r\nInner invoice body\r\n--outer\r\nContent-Type: application/pdf; name=report.pdf\r\nContent-Disposition: attachment\r\n\r\n%PDF\r\n--outer--\r\n", png()?).into_bytes())
 }
 
 fn page(url: &str) -> Result<String> {
@@ -83,6 +83,13 @@ fn reader_shows_full_headers_files_cid_images_invites_and_attached_messages() ->
         .collect();
     assert_eq!(strip, ["invite.ics", "message.eml", "report.pdf"]);
     assert_eq!(snapshot["rows"][0]["attachments"], json!(true));
+    assert_eq!(snapshot["invitation_organizer"], json!("host@example.com"));
+    assert!(
+        mail.handle(data(
+            json!({"action":"calendar_mail_accept","message":id.0+1})
+        ))
+        .is_err()
+    );
     assert_eq!(snapshot["unsubscribe"]["mail"], json!(true));
     assert_eq!(
         snapshot["unsubscribe"]["one_click"],

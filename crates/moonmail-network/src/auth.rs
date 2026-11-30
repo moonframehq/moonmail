@@ -15,6 +15,7 @@ const ISSUER: &str = "https://api.fastmail.com";
 
 #[path = "oauth_external.rs"]
 mod external;
+pub use external::calendar_key;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError<E: std::error::Error + 'static> {
@@ -336,20 +337,27 @@ impl<C: CredentialStore> Auth<C> {
     }
 
     pub fn credentials(&self, email: &str) -> Result<LoginSecret, AuthError<C::Error>> {
-        self.credentials_bound(email, None)
+        self.credentials_bound(email, None, false)
     }
 
     pub fn credentials_for(
         &self,
         account: &crate::Account,
     ) -> Result<LoginSecret, AuthError<C::Error>> {
-        self.credentials_bound(&account.email, Some(account))
+        self.credentials_bound(&account.email, Some(account), false)
+    }
+
+    pub fn google_calendar_token(&self, email: &str) -> Result<SecretString, AuthError<C::Error>> {
+        Ok(self
+            .credentials_bound(&calendar_key(Provider::Google, email), None, true)?
+            .value)
     }
 
     fn credentials_bound(
         &self,
         email: &str,
         account: Option<&crate::Account>,
+        calendar: bool,
     ) -> Result<LoginSecret, AuthError<C::Error>> {
         let _lock = self.store.lock(email).map_err(AuthError::Credentials)?;
         let json = self
@@ -358,9 +366,14 @@ impl<C: CredentialStore> Auth<C> {
             .map_err(AuthError::Credentials)?
             .ok_or(AuthError::Protocol("Connect your account first"))?;
         let mut record: Record = serde_json::from_str(json.expose_secret())?;
+        if calendar != (record.provider == "google-calendar") {
+            return Err(AuthError::Protocol(
+                "Reconnect the selected account for this service",
+            ));
+        }
         if !matches!(
             record.provider.as_str(),
-            "" | "fastmail" | "fastmail-jmap" | "jmap" | "google" | "microsoft"
+            "" | "fastmail" | "fastmail-jmap" | "jmap" | "google" | "google-calendar" | "microsoft"
         ) {
             return Err(AuthError::Protocol(
                 "Unrecognized credential provider; reconnect the account",
@@ -425,7 +438,10 @@ impl<C: CredentialStore> Auth<C> {
                 value: record.access_token.clone(),
             });
         }
-        if matches!(record.provider.as_str(), "google" | "microsoft") {
+        if matches!(
+            record.provider.as_str(),
+            "google" | "google-calendar" | "microsoft"
+        ) {
             return self.refresh_external(email, &mut record);
         }
         let client = self.client()?;
@@ -449,6 +465,16 @@ impl<C: CredentialStore> Auth<C> {
             bearer: true,
             value: tokens.access_token.clone(),
         })
+    }
+
+    pub fn forget_calendar(
+        &self,
+        provider: Provider,
+        email: &str,
+    ) -> Result<(), AuthError<C::Error>> {
+        let key = calendar_key(provider, email);
+        let _lock = self.store.lock(&key).map_err(AuthError::Credentials)?;
+        self.store.delete(&key).map_err(AuthError::Credentials)
     }
 
     pub fn disconnect(&self, email: &str) -> Result<(), AuthError<C::Error>> {

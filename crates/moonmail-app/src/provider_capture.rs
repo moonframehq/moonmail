@@ -19,6 +19,10 @@ impl Mail {
                 ("value", Data::String(name.into())),
             ]))?;
         }
+        if let Some(mode) = view.strip_prefix("calendars") {
+            let captured = calendar::capture(root, mode.trim_start_matches('-'))?;
+            mail.calendar_slot.with(|cal| cal.view = Some(captured));
+        }
         if view == "inbox" {
             let account = "studio@example.net";
             let mailbox = mail.write_high("capture_mailbox", move |archive| {

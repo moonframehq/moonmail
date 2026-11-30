@@ -112,6 +112,42 @@ impl Archive {
         Ok(id)
     }
 
+    /// Keep duplicate accepts idempotent, but give each explicitly cancelled
+    /// reply a new successor. The unique draft ID also serializes concurrent accepts.
+    pub fn calendar_reply_draft_id(&self, message: moonmail_core::MessageId) -> Result<String> {
+        let base = format!("calendar-reply-{}", message.0);
+        let mut draft = base.clone();
+        let mut query = self
+            .connection
+            .prepare("SELECT id, state, restored_draft_id FROM outbox WHERE draft_id=?1")?;
+        loop {
+            let existing = query
+                .query_row([&draft], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .optional()?;
+            match existing {
+                None => return Ok(draft),
+                Some((id, state, None)) if state == "cancelled" => {
+                    draft = format!("{base}-after-{id}")
+                },
+                Some((_, state, _)) if state == "queued" => return Ok(draft),
+                Some((_, state, _)) if state == "sent" => {
+                    return Err(Error::Invalid("Acceptance was already sent"));
+                },
+                Some(_) => {
+                    return Err(Error::Invalid(
+                        "Review the existing acceptance in Drafts or Outbox",
+                    ));
+                },
+            }
+        }
+    }
+
     /// Exact lookup must not be limited by the currently visible history page.
     pub fn outbox_item(&self, id: i64) -> Result<OutboxItem> {
         let item = self

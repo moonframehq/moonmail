@@ -192,7 +192,7 @@ impl<F: Fn() -> bool> Sync<'_, '_, F> {
             cancel(self.stop)?;
             let account = &self.client.account;
             let mut replies = self.client.calls(&[
-                json!(["Email/query",{"accountId":account,"position":position,"limit":self.client.batch},"page"]),
+                json!(["Email/query",{"accountId":account,"sort":[{"property":"receivedAt","isAscending":false}],"position":position,"limit":self.client.batch},"page"]),
                 json!(["Email/get",{"accountId":account,"#ids":{"resultOf":"page","name":"Email/query","path":"/ids"},"properties":PROPERTIES},"messages"]),
             ], false)?.into_iter();
             let mut query = replies.next().ok_or(JmapError::Protocol)?;

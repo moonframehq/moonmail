@@ -46,6 +46,8 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// filenames and identical files are allowed; the stable slot ID binds removals.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DraftAttachment {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub calendar_reply: bool,
     pub id: String,
     pub name: String,
     pub blob: String,

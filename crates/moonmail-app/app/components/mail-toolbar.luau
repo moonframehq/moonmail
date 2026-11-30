@@ -5,6 +5,9 @@
 
 local function items(mail, ctx)
 	local selected, muted = mail.selected, mail.selected_muted == true
+	local sync = ctx.sync or mail
+	local sync_active = if sync.sync_active ~= nil then sync.sync_active else mail.sync_active
+	local busy = if sync.busy ~= nil then sync.busy else mail.busy
 	return {
 		back = { icon = "chevron-left", tip = "Back · ⌘[", msg = { action = "history_back" }, disabled = not mail.history_back, quiet = true },
 		forward = { icon = "chevron-right", tip = "Forward · ⌘]", msg = { action = "history_forward" }, disabled = not mail.history_forward, quiet = true },
@@ -25,7 +28,7 @@ local function items(mail, ctx)
 		unread = { icon = "mail-open", tip = "Mark unread", msg = { action = "unread" }, local_msg = true, disabled = ctx.no_action },
 		threaded = { icon = "list-tree", tip = if mail.threaded then "Show individual messages" else "Group messages into expandable threads", msg = { action = "threaded" },
 			disabled = ctx.outgoing, on = not ctx.outgoing and mail.threaded },
-		sync = { icon = "refresh-cw", tip = "Sync · ⌘R", msg = { action = "sync" }, disabled = mail.busy or mail.demo, quiet = true },
+		sync = { icon = "refresh-cw", tip = if sync_active then "Syncing… · ⌘R" else "Sync · ⌘R", msg = { action = "sync" }, disabled = busy or mail.demo, quiet = true, spin = sync_active == true },
 	}
 end
 
@@ -42,7 +45,7 @@ local function button(layout, item)
 	return ui.row { width = size.width, height = size.height, shrink = false, align = "center", justify = "center", class = size.class,
 		state = if item.disabled then "disabled" elseif item.on then "on" else nil,
 		tooltip = item.tip, msg = if item.disabled then nil else item.msg, to = if item.disabled then nil else to,
-		ui.icon { name = item.icon, style = { font_size = size.font, color = if item.on then "accent" else color } },
+		ui.icon { name = item.icon, spin = item.spin == true, style = { font_size = size.font, color = if item.on then "accent" else color } },
 	}
 end
 

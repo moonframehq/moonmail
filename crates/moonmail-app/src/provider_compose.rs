@@ -93,6 +93,7 @@ impl Mail {
                 );
                 let mut draft = moonmail_network::compose_forward_as_attachment(&detail, &account)?;
                 draft.attachments.push(moonmail_store::DraftAttachment {
+                    calendar_reply: false,
                     id: uuid::Uuid::new_v4().to_string(),
                     name: moonmail_network::attached_message_name(&detail.summary.subject),
                     blob: FileBlobs::attachments(&self.root).put(&raw)?,

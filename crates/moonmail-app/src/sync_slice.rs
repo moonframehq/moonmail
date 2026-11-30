@@ -15,6 +15,7 @@ use {
 pub struct SyncStatusSnapshot {
     pub status: String,
     pub syncing: bool,
+    pub sync_active: bool,
     pub sync_schedule: String,
     pub account_sync_status: Vec<String>,
     pub busy: bool,
@@ -87,6 +88,7 @@ impl SyncProvider {
         let data = Data::map([
             ("status", Data::String(state.status)),
             ("syncing", Data::Bool(state.syncing)),
+            ("sync_active", Data::Bool(state.sync_active)),
             ("sync_schedule", Data::String(state.sync_schedule)),
             ("account_sync_status", accounts),
             ("busy", Data::Bool(state.busy)),

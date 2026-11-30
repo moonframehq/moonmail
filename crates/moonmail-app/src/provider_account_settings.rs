@@ -144,6 +144,9 @@ impl Mail {
             },
             "account_offline" => {
                 account.offline = message.get("offline").and_then(Data::as_bool) == Some(true);
+                if account.offline {
+                    self.evict_calendar_account(&account.email, false)?;
+                }
                 self.status = if account.offline {
                     "Account is offline: no sync or sending until you take it online".into()
                 } else {

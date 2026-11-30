@@ -107,7 +107,7 @@ fn is_busy(error: &rusqlite::Error) -> bool {
 /// Enable WAL mode without failing on simultaneous first-open races, where
 /// SQLite returns `SQLITE_BUSY` immediately instead of waiting `busy_timeout`.
 fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         match connection.pragma_query_value::<String, _>(None, "journal_mode", |row| row.get(0)) {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
