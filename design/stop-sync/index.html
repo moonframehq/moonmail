@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Moonmail · Unified Sync/Stop & Layout-Matched Buttons</title>
+    <link rel="stylesheet" href="stop-sync.css" />
+    <script src="stop-sync.js" defer></script>
+  </head>
+  <body>
+    <header class="page-head">
+      <div class="brand">
+        <span class="moon" aria-hidden="true"></span>
+        <span>moonmail</span>
+        <span class="edition">TOOLBAR &amp; BUTTON SYSTEM / REV 02</span>
+      </div>
+
+      <div class="heading">
+        <div>
+          <h1>Unified Sync/Stop, plus layout-matched buttons.</h1>
+          <p>
+            <b>Part 1:</b> Unified Sync/Stop in the toolbar — hides the spinning
+            wheel on hover and reveals a bold, larger Stop square.
+            <b>Part 2:</b> A reusable layout-matched button system (from style
+            03) that adapts its pill, box, or rounded-square shape across
+            <b>Mail.app</b>, <b>MailMate</b>, and <b>Moonmail</b>.
+          </p>
+        </div>
+
+        <div class="head-actions">
+          <button id="theme" class="quiet" type="button">Dark appearance</button>
+          <button id="approve" class="choose-btn" type="button">
+            Approve this system <span>↗</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="controls-bar" role="region" aria-label="Preview controls">
+        <div class="control-group">
+          <span class="control-label">Selected layout</span>
+          <div class="segmented" role="tablist" aria-label="Window layout">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-layout="mail"
+            >
+              Mail.app
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-layout="mailmate"
+            >
+              MailMate
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-layout="moonmail"
+            >
+              Moonmail
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Sync state</span>
+          <div class="segmented" role="tablist" aria-label="Sync state">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-sync-state="active"
+            >
+              Actively syncing
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-sync-state="live"
+            >
+              Background live
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-sync-state="stopped"
+            >
+              Stopped
+            </button>
+          </div>
+        </div>
+
+        <label class="hover-toggle">
+          <input id="force-hover" type="checkbox" />
+          <span>Preview hover state</span>
+        </label>
+      </div>
+    </header>
+
+    <main>
+      <!-- PART 1: Unified Morphing Sync / Stop -->
+      <section class="section-card" aria-labelledby="part1-title">
+        <div class="section-head">
+          <div>
+            <div class="title-row">
+              <span class="number">01</span>
+              <h2 id="part1-title">Unified Sync / Stop control</h2>
+              <span class="badge-rec">Selected direction · Refined</span>
+            </div>
+            <p class="section-desc">
+              No detached Stop Sync button. While syncing, the Sync slot shows
+              the spinning wheel in accent blue (or a quiet live dot in
+              background). Hovering hides the spinner completely and replaces it
+              with a bold, much larger rounded Stop square.
+            </p>
+          </div>
+        </div>
+
+        <div id="sync-toolbar-stage" class="toolbar-frame"></div>
+
+        <div id="sync-closeup-matrix" class="layout-matrix"></div>
+
+        <div class="specs">
+          <span>Zero extra toolbar button</span>
+          <span>Spinner hidden on hover</span>
+          <span>Bold 16–18px Stop square</span>
+          <span>Click toggles Sync ↔ Stop</span>
+        </div>
+      </section>
+
+      <!-- PART 2: Layout-Matched Standard Button System (from 03) -->
+      <section class="section-card" aria-labelledby="part2-title">
+        <div class="section-head">
+          <div>
+            <div class="title-row">
+              <span class="number">02</span>
+              <h2 id="part2-title">Layout-matched standard buttons</h2>
+              <span class="badge-rec">Based on style 03</span>
+            </div>
+            <p class="section-desc">
+              A shared button language for every other flow (search save,
+              selection actions, remote images, unsubscribe, confirmations,
+              paused sync). Every variant inherits the chosen layout’s shape,
+              surface, and height automatically: <b>Mail.app</b> pills
+              (<code>999px</code>), <b>MailMate</b> compact boxes
+              (<code>6px</code>), and <b>Moonmail</b> rounded squares
+              (<code>8px</code>).
+            </p>
+          </div>
+        </div>
+
+        <div id="button-palette-stage" class="palette-grid"></div>
+
+        <div class="subhead">
+          <h3>Real Moonmail flows in the selected layout</h3>
+          <span id="flows-layout-label" class="muted-note">Mail.app · Pill geometry</span>
+        </div>
+
+        <div id="real-flows-stage" class="flows-grid"></div>
+
+        <div class="subhead">
+          <h3>Same button set across all three layouts</h3>
+          <span class="muted-note">Click any card to switch the active layout above</span>
+        </div>
+
+        <div id="button-layout-matrix" class="layout-matrix"></div>
+      </section>
+
+      <footer>
+        <span>
+          Interactive design spec · exact <code>style.luau</code> color tokens &amp;
+          geometry (Mail.app 32/26px pill · MailMate 28/24px r6 · Moonmail 30/26px r8)
+        </span>
+        <span>
+          Hover or click controls to test, toggle Dark appearance, or Annotate
+          with tweaks.
+        </span>
+      </footer>
+
+      <div id="notice" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>
