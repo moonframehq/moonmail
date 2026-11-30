@@ -108,7 +108,7 @@ pub struct MailDetail {
     pub received_at: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ViewFilter {
     #[default]
     All,
@@ -116,7 +116,7 @@ pub enum ViewFilter {
     Starred,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// An opaque keyset position. Reuse only with the same query, grouping, sort
 /// field and direction. Clear it whenever any of those settings changes.
 pub struct PageCursor {
@@ -134,7 +134,7 @@ pub enum SortField {
     Subject,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MailQuery {
     /// Match occurrences in active, selectable Inbox folders across accounts.
     pub unified_inbox: bool,

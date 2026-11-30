@@ -376,6 +376,9 @@ where
     if accounts.is_empty() {
         return Err(Error::Invalid("Every account is offline"));
     }
+    // Initialize the archive schema and WAL mode once before spawning
+    // per-account sync threads.
+    Archive::open(root)?;
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},

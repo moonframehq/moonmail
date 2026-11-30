@@ -205,6 +205,15 @@ fn related_page_and_saved_searches_do_not_wait_for_a_writer() -> Result {
     writer.execute_batch("BEGIN IMMEDIATE; UPDATE messages SET snippet=snippet;")?;
     let start = std::time::Instant::now();
     archive.saved_searches()?;
+    assert!(
+        archive.mark_opened(anchor)?.is_none(),
+        "already read under a concurrent writer"
+    );
+    assert!(
+        archive
+            .count(&moonmail_core::MailQuery::default(), 1)?
+            .total_more
+    );
     let page = archive.related_page(
         &RelatedQuery {
             anchor,
