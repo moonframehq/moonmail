@@ -1674,23 +1674,33 @@ fn parse_single_received(raw: &str) -> RawHop {
     }
 }
 
-/// Extract ONLY the receiver-generated transport metadata after `with` (or
-/// after `by <host>` when `with` is absent), stopping before any `for <...>`
-/// clause. This excludes sender-controlled `from` HELO/rDNS names so a sender
-/// cannot spoof TLS by naming itself `tlsv1.3.attacker.example`.
+/// Extract ONLY the receiver-generated transport metadata after `by <host>`
+/// (narrowing to `with ...` when present after `by`), stopping before any
+/// `for <...>` clause. Strictly excludes sender-controlled `from` HELO/rDNS
+/// names so a sender cannot spoof TLS via its hostname.
 fn extract_receiver_transport_section(body: &str) -> String {
     let lower = body.to_ascii_lowercase();
-    let start = if let Some(with_pos) = find_keyword(&lower, "with") {
-        with_pos
-    } else if let Some(by_pos) = find_keyword(&lower, "by") {
-        by_pos
+    let base = if let Some(by_pos) = find_keyword(&lower, "by") {
+        let after_by = &body[by_pos + 2..].trim_start();
+        // Skip the `by` hostname token itself so only receiver metadata remains.
+        let host_end = after_by
+            .find(|c: char| c.is_whitespace() || c == '(' || c == ';')
+            .unwrap_or(after_by.len());
+        let after_host = after_by[host_end..].trim_start();
+        let after_host_lower = after_host.to_ascii_lowercase();
+        if let Some(with_pos) = find_keyword(&after_host_lower, "with") {
+            &after_host[with_pos..]
+        } else {
+            after_host
+        }
+    } else if let Some(with_pos) = find_keyword(&lower, "with") {
+        &body[with_pos..]
     } else {
         return String::new();
     };
-    let tail = &body[start..];
-    let tail_lower = tail.to_ascii_lowercase();
-    let end = find_keyword(&tail_lower, "for").unwrap_or(tail.len());
-    tail[..end].trim().to_string()
+    let base_lower = base.to_ascii_lowercase();
+    let end = find_keyword(&base_lower, "for").unwrap_or(base.len());
+    base[..end].trim().to_string()
 }
 
 fn parse_received_from(body: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -1749,8 +1759,13 @@ fn parse_received_by(body: &str) -> Option<String> {
 
 fn parse_received_with(body: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
-    let start = find_keyword(&lower, "with")?;
-    let rest = body[start + 4..].trim_start();
+    let search_region = match find_keyword(&lower, "by") {
+        Some(by_pos) => &body[by_pos..],
+        None => body,
+    };
+    let region_lower = search_region.to_ascii_lowercase();
+    let start = find_keyword(&region_lower, "with")?;
+    let rest = search_region[start + 4..].trim_start();
     let proto = rest
         .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
         .next()?
@@ -1762,6 +1777,27 @@ fn parse_received_with(body: &str) -> Option<String> {
     }
 }
 
+fn format_tls_label(proto_upper: &str, tls_version: &str) -> String {
+    let standard_proto = matches!(
+        proto_upper,
+        "ESMTPS"
+            | "ESMTP"
+            | "ESMTPSA"
+            | "SMTPS"
+            | "SMTP"
+            | "UTF8SMTPS"
+            | "UTF8SMTPSA"
+            | "HTTPS"
+            | "LMTPS"
+            | "LMTP+TLS"
+    );
+    if standard_proto {
+        format!("{proto_upper} · {tls_version}")
+    } else {
+        tls_version.to_string()
+    }
+}
+
 fn detect_hop_transport(
     receiver_section: &str,
     protocol: Option<&str>,
@@ -1770,16 +1806,30 @@ fn detect_hop_transport(
     let lower = receiver_section.to_ascii_lowercase();
     let proto_upper = protocol.unwrap_or_default().to_ascii_uppercase();
 
-    // Check explicit plaintext protocols FIRST before scanning for TLS strings.
-    let explicit_plaintext = matches!(
-        proto_upper.as_str(),
-        "SMTP" | "ESMTP" | "ESMTPA" | "UTF8SMTP" | "UTF8SMTPA" | "HTTP"
-    );
-    if explicit_plaintext {
-        if is_local {
-            return (HopTransport::Local, Some(proto_upper));
-        }
-        return (HopTransport::Plaintext, Some("Plain SMTP (NO TLS)".into()));
+    // Read explicit TLS details from the receiver-only transport section first
+    // so headers such as `with Microsoft SMTP Server (version=TLS1_2, ...)` or
+    // `with ESMTP (version=TLS1_3, ...)` are recognized accurately while still
+    // excluding sender-controlled hostnames.
+    if lower.contains("tlsv1.3") || lower.contains("tls1_3") || lower.contains("tls 1.3") {
+        return (
+            HopTransport::Tls13,
+            Some(format_tls_label(&proto_upper, "TLSv1.3")),
+        );
+    }
+    if lower.contains("tlsv1.2") || lower.contains("tls1_2") || lower.contains("tls 1.2") {
+        return (
+            HopTransport::Tls12,
+            Some(format_tls_label(&proto_upper, "TLSv1.2")),
+        );
+    }
+    if lower.contains("tlsv1.1")
+        || lower.contains("tlsv1.0")
+        || lower.contains("tls1_0")
+        || lower.contains("tls1_1")
+        || lower.contains("sslv3")
+        || lower.contains("sslv2")
+    {
+        return (HopTransport::TlsLegacy, Some("Legacy TLS/SSL".into()));
     }
 
     let encrypted_proto = matches!(
@@ -1793,39 +1843,11 @@ fn detect_hop_transport(
             | "LMTP+TLS"
             | "LMTPS"
     );
-
-    if encrypted_proto || (proto_upper.is_empty() && has_receiver_tls_marker(&lower)) {
-        if lower.contains("tlsv1.3") || lower.contains("tls1_3") || lower.contains("tls 1.3") {
-            let prefix = if proto_upper.is_empty() {
-                "TLSv1.3".into()
-            } else {
-                format!("{proto_upper} · TLSv1.3")
-            };
-            return (HopTransport::Tls13, Some(prefix));
-        }
-        if lower.contains("tlsv1.2") || lower.contains("tls1_2") || lower.contains("tls 1.2") {
-            let prefix = if proto_upper.is_empty() {
-                "TLSv1.2".into()
-            } else {
-                format!("{proto_upper} · TLSv1.2")
-            };
-            return (HopTransport::Tls12, Some(prefix));
-        }
-        if lower.contains("tlsv1.1")
-            || lower.contains("tlsv1.0")
-            || lower.contains("tls1_0")
-            || lower.contains("tls1_1")
-            || lower.contains("sslv3")
-            || lower.contains("sslv2")
-        {
-            return (HopTransport::TlsLegacy, Some("Legacy TLS/SSL".into()));
-        }
-        let label = if proto_upper.is_empty() {
-            "TLS Encrypted".into()
-        } else {
-            format!("{proto_upper} · TLS")
-        };
-        return (HopTransport::EncryptedUnknown, Some(label));
+    if encrypted_proto || has_receiver_tls_marker(&lower) {
+        return (
+            HopTransport::EncryptedUnknown,
+            Some(format_tls_label(&proto_upper, "TLS")),
+        );
     }
 
     if is_local {
@@ -1839,7 +1861,11 @@ fn detect_hop_transport(
         );
     }
 
-    if lower.contains("no tls") {
+    let explicit_plaintext = matches!(
+        proto_upper.as_str(),
+        "SMTP" | "ESMTP" | "ESMTPA" | "UTF8SMTP" | "UTF8SMTPA" | "HTTP"
+    );
+    if explicit_plaintext || lower.contains("no tls") {
         return (HopTransport::Plaintext, Some("Plain SMTP (NO TLS)".into()));
     }
 
@@ -2407,7 +2433,7 @@ mod tests {
     #[test]
     fn plaintext_helo_spoofing_tlsv13_still_reports_plaintext() -> Result<(), AttachmentError> {
         let raw = concat!(
-            "Received: from tlsv1.3.attacker.example (vps.attacker.example [198.51.100.44])\r\n",
+            "Received: from tlsv1.3.attacker.example (with tlsv1.3 [198.51.100.44])\r\n",
             "    by in2-smtp.messagingengine.com with ESMTP for <tlsv1.3@example.com>;\r\n",
             "    Mon, 30 Nov 2026 09:14:02 +0000\r\n",
             "From: Test <a@attacker.example>\r\n",
@@ -2420,6 +2446,34 @@ mod tests {
         assert_eq!(safety.hops[0].transport, HopTransport::Plaintext);
         assert_eq!(safety.route_verdict, SafetyVerdict::Fail);
         assert_eq!(safety.verdict, SafetyVerdict::Fail);
+        Ok(())
+    }
+
+    #[test]
+    fn microsoft_smtp_and_esmtp_with_explicit_receiver_tls_are_recognized()
+    -> Result<(), AttachmentError> {
+        let raw = concat!(
+            "Received: from out.sender.example (out.sender.example [203.0.113.20])\r\n",
+            "    by mx.protection.outlook.com with Microsoft SMTP Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);\r\n",
+            "    Mon, 30 Nov 2026 09:14:02 +0000\r\n",
+            "Received: from app.sender.example (app.sender.example [198.51.100.20])\r\n",
+            "    by out.sender.example with ESMTP (version=TLS1_3, cipher=TLS_AES_256_GCM_SHA384);\r\n",
+            "    Mon, 30 Nov 2026 09:14:00 +0000\r\n",
+            "From: Sender <hi@sender.example>\r\n",
+            "To: alex@example.com\r\n",
+            "Subject: Update\r\n\r\nBody.\r\n",
+        )
+        .as_bytes();
+
+        let safety = inspect_safety(raw)?;
+        assert_eq!(safety.hops.len(), 2);
+        assert_eq!(safety.hops[0].transport, HopTransport::Tls13);
+        assert_eq!(
+            safety.hops[0].tls_detail.as_deref(),
+            Some("ESMTP · TLSv1.3")
+        );
+        assert_eq!(safety.hops[1].transport, HopTransport::Tls12);
+        assert_eq!(safety.hops[1].tls_detail.as_deref(), Some("TLSv1.2"));
         Ok(())
     }
 
