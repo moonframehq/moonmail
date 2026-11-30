@@ -702,6 +702,7 @@ return mod {
 			{ label = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail", shortcut = "secondary--" },
 			{ label = "Show Raw Message", msg = { action = "reader_source", value = "raw" }, to = "provider:mail", shortcut = "secondary-alt-u" },
 			{ label = "Show HTML Source", msg = { action = "reader_source", value = "html" }, to = "provider:mail" },
+			{ label = "Message Safety…", msg = "open", to = "message-safety", shortcut = "secondary-shift-i" },
 			"-",
 			{ label = "Back", msg = { action = "history_back" }, shortcut = "secondary-[" },
 			{ label = "Forward", msg = { action = "history_forward" }, shortcut = "secondary-]" },
@@ -1345,8 +1346,17 @@ return mod {
 					table.unpack(reader_fields(mail, selected)),
 				},
 				reader_strip(mail),
-				ui.row { class = "reader-notice", height = 27, shrink = false, align = "center",
-					ui.icon { name = "shield", size = "small" },
+				ui.row { class = "reader-notice", height = 30, shrink = false, align = "center",
+					if mail.safety and mail.safety.message == selected.summary.id then
+						ui.row {
+							class = "safety-pill safety-pill-" .. (mail.safety.verdict or "neutral"),
+							shrink = false, align = "center",
+							tooltip = (mail.safety.title or "Message Safety") .. " — Click to inspect DMARC, DKIM, SPF & route gates (⇧⌘I)",
+							msg = "open", to = "message-safety",
+							ui.icon { name = "shield", size = "small", style = { color = "safety-" .. (mail.safety.verdict or "neutral") } },
+							ui.text { mail.safety.badge or "Safety", size = "small", style = { color = "safety-" .. (mail.safety.verdict or "neutral"), weight = "semibold" } },
+						}
+					else ui.icon { name = "shield", size = "small" },
 					ui.text { if mail.reader_source == "raw" then "Raw message · read-only" elseif mail.reader_source == "html" then "HTML source · read-only" elseif selected.html and state.rich then "HTML" else "Plain text", size = "small" },
 					if mail.selected_muted then ui.icon { name = "bell-off", size = "small" } else nil,
 					if mail.selected_muted then ui.text { "Muted thread", size = "small", tone = "muted" } else nil,

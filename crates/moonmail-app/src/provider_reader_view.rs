@@ -65,6 +65,10 @@ impl ReaderView {
     pub(super) fn set_notice(&mut self, notice: impl Into<String>) {
         self.notice = notice.into();
     }
+
+    pub(super) fn message(&self) -> &ReaderMessage {
+        &self.message
+    }
 }
 
 pub(super) struct Fragments {

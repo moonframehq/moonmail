@@ -9,7 +9,7 @@ use {
         reader_unsubscribe::{self, Unsubscribe},
     },
     anyhow::Result,
-    moonmail_core::{Attachment, MailboxAddress, MimeAttachments, MimeParser},
+    moonmail_core::{Attachment, MailboxAddress, MessageSafety, MimeAttachments, MimeParser},
     moonmail_mime::MailparseParser,
     serde::Serialize,
     std::collections::HashSet,
@@ -46,6 +46,7 @@ pub struct ReaderMessage {
     pub event: Option<EventSummary>,
     pub invitation: Option<Vec<u8>>,
     pub unsubscribe: Unsubscribe,
+    pub safety: MessageSafety,
 }
 
 impl ReaderMessage {
@@ -156,6 +157,7 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
     } else {
         EmbeddedImages::default()
     };
+    let safety = moonmail_mime::inspect_safety(raw).unwrap_or_default();
     let mut message = ReaderMessage {
         fields,
         has_files,
@@ -164,6 +166,7 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
             headers.list_unsubscribe.as_deref(),
             headers.list_unsubscribe_post.as_deref(),
         ),
+        safety,
         ..Default::default()
     };
     for item in &attachments {
