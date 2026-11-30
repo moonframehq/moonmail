@@ -163,6 +163,7 @@ impl Mail {
     }
 
     pub(super) fn rebuild_reader(&mut self) -> Result<()> {
+        self.reader_view_dirty = true;
         let detail = self.loaded_selected()?;
         let result = self.prepare_reader(&detail);
         self.selected = Some(detail);

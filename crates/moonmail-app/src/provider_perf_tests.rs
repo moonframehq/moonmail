@@ -619,6 +619,74 @@ fn reply_forward_and_flag_toggles_work_while_async_reader_is_in_flight() -> Resu
     Ok(())
 }
 
+#[test]
+fn reader_source_zoom_and_inspection_warnings_survive_async_reader_completion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let m1 = add(
+        &mut archive,
+        dir.path(),
+        inbox,
+        1,
+        "\r\nPlain body for raw source check",
+    )?;
+    let m2 = add(
+        &mut archive,
+        dir.path(),
+        inbox,
+        2,
+        "\r\nBody whose original blob will be removed",
+    )?;
+    let m2_blob = archive.message_blob(m2)?;
+    drop(archive);
+
+    // Delete m2's blob on disk so ReaderWorker inspection produces a real warning.
+    let blob_path = dir
+        .path()
+        .join("messages")
+        .join(&m2_blob[..2])
+        .join(format!("{m2_blob}.eml"));
+    std::fs::remove_file(&blob_path)?;
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // Part 1: Open Raw source and zoom in while m1's ReaderWorker load is in flight.
+    mail.select(m1, true)?;
+    mail.handle(tests::data(json!({"action":"reader_source","value":"raw"})))?;
+    mail.handle(tests::data(json!({"action":"reader_zoom","value":"in"})))?;
+    assert!(mail.reader_view_dirty);
+    // Wait until poll_reader applies m1's completed load (which clears reader_view_dirty).
+    wait(&mut mail, |mail| Ok(!mail.reader_view_dirty))?;
+    let snap = mail.snapshot()?;
+    assert_eq!(snap["reader_source"], "raw");
+    assert_eq!(snap["reader_zoom"], 110);
+    let plain_path = url::Url::parse(&mail.plain_url)?
+        .to_file_path()
+        .map_err(|()| anyhow::anyhow!("WebKit plain_url invalid"))?;
+    let rendered = std::fs::read_to_string(plain_path)?;
+    assert!(
+        rendered.contains("Message-ID: &lt;1@example.org&gt;")
+            || rendered.contains("Message-ID: <1@example.org>"),
+        "pending ReaderWorker reply must not overwrite active Raw source view"
+    );
+
+    // Part 2: Select m2 (missing blob -> inspection warning) and wait for poll_reader.
+    mail.select(m2, true)?;
+    wait(&mut mail, |mail| {
+        Ok(mail.selected.as_ref().is_some_and(|d| !d.blob.is_empty()))
+    })?;
+    let snap2 = mail.snapshot()?;
+    let notice = snap2["reader_notice"].as_str().unwrap_or_default();
+    assert!(
+        notice.contains("Attachments and headers unavailable"),
+        "poll_reader must preserve inspection warnings, got: {notice:?}"
+    );
+    Ok(())
+}
+
 /// Times clicks on a copy of a real archive. Never point it at the live
 /// archive: selecting marks messages read.
 /// `MOONMAIL_MSGVAULT=0 MOONMAIL_PERF_ROOT=/path/to/copy cargo test --release

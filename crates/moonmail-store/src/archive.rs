@@ -97,6 +97,37 @@ pub(crate) fn read_transaction(
     rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
 }
 
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Enable WAL mode without failing on simultaneous first-open races, where
+/// SQLite returns `SQLITE_BUSY` immediately instead of waiting `busy_timeout`.
+fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match connection.pragma_query_value::<String, _>(None, "journal_mode", |row| row.get(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {},
+            Err(error) if is_busy(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            },
+            Err(error) => return Err(error),
+        }
+        match connection.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(error) if is_busy(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Archive {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         std::fs::create_dir_all(root.as_ref())?;
@@ -105,7 +136,7 @@ impl Archive {
         // reading preconditions, avoiding un-retryable WAL snapshot upgrades.
         connection.set_transaction_behavior(TransactionBehavior::Immediate);
         connection.busy_timeout(Duration::from_secs(10))?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal(&connection)?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let transaction = connection.transaction()?;

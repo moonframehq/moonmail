@@ -674,6 +674,9 @@ where
     if accounts.is_empty() {
         return Err(Error::Invalid("Every account is offline"));
     }
+    // Ensure schema and WAL journal mode are initialized once before parallel
+    // account threads open connections to a fresh archive.
+    Archive::open(root)?;
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},

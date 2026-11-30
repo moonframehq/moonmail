@@ -189,6 +189,7 @@ pub struct Mail {
     counts_generation: u64,
     search_generation: u64,
     reader_generation: u64,
+    reader_view_dirty: bool,
     snapshot_seq: u64,
     related_cache: relationships::RelatedCache,
 }
@@ -278,6 +279,7 @@ impl Mail {
             counts_generation: 0,
             search_generation: 0,
             reader_generation: 0,
+            reader_view_dirty: false,
             snapshot_seq: 0,
             related_cache: Default::default(),
         }
@@ -638,6 +640,9 @@ impl Mail {
                         continue;
                     };
                     loaded.detail.summary = fresh_summary;
+                    // Clear the loading notice before applying inspection so any
+                    // attachment, header, or embedded-image warning is preserved.
+                    self.view.set_notice("");
                     self.apply_inspection(id, loaded.inspection);
                     // Re-read summary if `apply_inspection` recorded a legacy attachment flag.
                     if let Some(fresh_summary) = self.archive()?.live_summary(id)? {
@@ -646,7 +651,7 @@ impl Mail {
                     if self.security.view(&loaded.detail).is_none() {
                         self.security.reset();
                     }
-                    if self.security.view(&loaded.detail).is_some() {
+                    if self.reader_view_dirty || self.security.view(&loaded.detail).is_some() {
                         self.prepare_reader(&loaded.detail)?;
                     } else {
                         match loaded.document {
@@ -666,6 +671,7 @@ impl Mail {
                         }
                         self.reader_revision = loaded.revision;
                     }
+                    self.reader_view_dirty = false;
                     let security = match loaded.original {
                         Some(raw) => self.start_security_with(&loaded.detail, false, raw),
                         None => self.start_security(&loaded.detail, false),
@@ -674,7 +680,6 @@ impl Mail {
                         tracing::warn!(error = %error, "security check did not start");
                     }
                     self.selected = Some(loaded.detail);
-                    self.view.set_notice("");
                     self.reader_links = loaded.links;
                     self.auto_load_images();
                     self.reader_images.clear();
@@ -772,6 +777,7 @@ impl Mail {
                 received_at: None,
             });
             self.reader_generation = self.reader_generation.wrapping_add(1);
+            self.reader_view_dirty = false;
             let revision = self.reader_revision.wrapping_add(1);
             let request = crate::reader_worker::ReaderRequest {
                 generation: self.reader_generation,
@@ -844,6 +850,7 @@ impl Mail {
 
     fn clear_reader(&mut self) {
         self.reader_generation = self.reader_generation.wrapping_add(1);
+        self.reader_view_dirty = false;
         if let Some(worker) = &self.reader_worker {
             worker.cancel(self.reader_generation);
         }

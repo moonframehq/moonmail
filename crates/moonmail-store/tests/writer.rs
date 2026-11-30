@@ -502,3 +502,26 @@ fn managed_sync_scans_isolate_interleaved_accounts_and_gmail_linking() -> Result
     writer.shutdown();
     Ok(())
 }
+
+#[test]
+fn concurrent_cold_archive_open_never_hits_sqlite_busy() -> Result {
+    let dir = tempfile::tempdir()?;
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> moonmail_store::Result<()> {
+            barrier.wait();
+            let archive = Archive::open(&root)?;
+            let _ = archive.mailbox(&format!("u{i}@example.org"), "INBOX")?;
+            Ok(())
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| "concurrent open thread panicked")??;
+    }
+    Ok(())
+}

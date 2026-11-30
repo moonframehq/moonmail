@@ -36,6 +36,7 @@ impl Mail {
             None
         };
         self.search = source;
+        self.reader_view_dirty = true;
         if reset_scope {
             self.query.unified_inbox = false;
             self.query.mailbox = None;
