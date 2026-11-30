@@ -86,6 +86,59 @@ impl Archive {
         recipients: &[String],
         message_id: Option<&str>,
     ) -> Result<i64> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = Self::insert_queued(&transaction, draft, account, blob, recipients, message_id)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// Queue only the saved draft the composer prepared. Settle the approval
+    /// and supersede competing requests in the same commit as the outbox row.
+    pub fn queue_saved_draft(
+        &mut self,
+        draft: &Draft,
+        account: &str,
+        blob: &str,
+        recipients: &[String],
+        message_id: Option<&str>,
+        approval: Option<i64>,
+    ) -> Result<i64> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::read_draft(&transaction, &draft.id)?.as_ref() != Some(draft) {
+            return Err(Error::Invalid(
+                "Draft changed or was discarded before queueing",
+            ));
+        }
+        if let Some(request) = approval {
+            let approved = transaction.execute(
+                "UPDATE agent_requests SET state='done', detail='Queued for sending' WHERE id=?1 AND kind='send' AND target=?2 AND state='pending'",
+                params![request, draft.id],
+            )?;
+            if approved != 1 {
+                return Err(Error::Invalid("Send approval no longer pending"));
+            }
+        }
+        transaction.execute(
+            "UPDATE agent_requests SET state='expired',detail='The draft was queued' WHERE kind='send' AND target=?1 AND state='pending'",
+            [&draft.id],
+        )?;
+        let id = Self::insert_queued(&transaction, draft, account, blob, recipients, message_id)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    fn insert_queued(
+        transaction: &rusqlite::Transaction<'_>,
+        draft: &Draft,
+        account: &str,
+        blob: &str,
+        recipients: &[String],
+        message_id: Option<&str>,
+    ) -> Result<i64> {
         if message_id
             .is_some_and(|id| id.is_empty() || id.len() > 998 || id.chars().any(char::is_control))
         {
@@ -98,9 +151,6 @@ impl Archive {
         let mut saved = draft.clone();
         saved.account = account.to_owned();
         saved.validate_identity()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute("INSERT INTO outbox(draft_id,account,blob,sender,recipients,subject,state,created,draft_json,rfc_id,sent_status) VALUES (?1,?2,?3,?8,?4,?5,'queued',unixepoch(),?6,?7,CASE WHEN ?7 IS NULL THEN 'untracked' ELSE 'pending' END) ON CONFLICT(draft_id) DO NOTHING", params![draft.id, account, blob, serde_json::to_string(recipients)?, draft.subject, serde_json::to_string(&saved)?,message_id,saved.sender()])?;
         let id = transaction.query_row(
             "SELECT id FROM outbox WHERE draft_id=?1",
@@ -108,7 +158,6 @@ impl Archive {
             |row| row.get(0),
         )?;
         transaction.execute("DELETE FROM drafts WHERE id=?1", [&draft.id])?;
-        transaction.commit()?;
         Ok(id)
     }
 

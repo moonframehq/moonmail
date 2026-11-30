@@ -387,14 +387,10 @@ impl Mail {
         self.outside.keys.borrow_mut().remove(&id);
         let shown = message.get("digest").and_then(Data::as_str);
         let result = self.approve(&request, shown);
-        if result.is_ok() && self.security.attach_agent_request(&request.target, id) {
-            return result.map(|detail| self.status = detail);
+        if let Err(error) = &result {
+            self.archive()?
+                .settle_request(id, "failed", &format!("{error:#}"))?;
         }
-        let (state, detail) = match &result {
-            Ok(detail) => ("done", detail.clone()),
-            Err(error) => ("failed", format!("{error:#}")),
-        };
-        self.archive()?.settle_request(id, state, &detail)?;
         result.map(|detail| self.status = detail)
     }
 
@@ -422,7 +418,7 @@ impl Mail {
                 .as_ref()
                 .is_some_and(|windows| windows.contains(&draft_id));
         let subject = draft.subject.clone();
-        self.queue_draft(draft, true)?;
+        self.queue_draft(draft, true, Some(request.id))?;
         if open && !self.security.protecting() {
             self.outside.composer = Some("close");
             self.outside.composer_id = Some(draft_id);

@@ -247,6 +247,17 @@ fn empty_mailbox_skips_moving_deletion_inventory_and_dismissed_expunge_is_retrya
         0,
         "UID with active move must never be queued for expunge via deletion_inventory"
     );
+    assert_eq!(
+        archive.queue_expunge(
+            ACCOUNT,
+            trash,
+            "Trash",
+            7,
+            moonmail_core::MailboxRole::Trash,
+            moonmail_store::DeletionTarget::Through(50)
+        )?,
+        0
+    );
     // Cancel the move, queue expunge, claim -> stale -> ensure stale cannot become done.
     let mv_id = archive.pending_moves(ACCOUNT)?[0].id;
     archive.cancel_move(mv_id)?;
@@ -255,6 +266,9 @@ fn empty_mailbox_skips_moving_deletion_inventory_and_dismissed_expunge_is_retrya
         1
     );
     let exp_id = archive.remote_operations(Some(ACCOUNT))?[0].id;
+    assert!(archive.claim_expunge(exp_id)?);
+    archive.finish_expunge(exp_id, "unsupported")?;
+    archive.finish_expunge(exp_id, "queued")?;
     assert!(archive.claim_expunge(exp_id)?);
     archive.finish_expunge(exp_id, "stale")?;
     archive.finish_expunge(exp_id, "done")?;

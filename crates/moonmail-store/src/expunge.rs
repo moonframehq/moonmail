@@ -78,17 +78,12 @@ impl Archive {
                 tx.execute(
                     "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
                      VALUES(?1,?2,?3,?4)",
-                    params![account,name,epoch,uid],
+                    params![account, name, epoch, uid],
                 )?
-            }
+            },
             DeletionTarget::Through(upper) => {
-                tx.execute(
-                    "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
-                     SELECT ?1,?2,?3,uid FROM deletion_inventory WHERE mailbox_id=?4 AND epoch=?3 AND uid<=?5
-                     UNION SELECT ?1,?2,?3,uid FROM occurrences WHERE mailbox_id=?4 AND epoch=?3 AND uid<=?5",
-                    params![account,name,epoch,mailbox,upper]
-                )?
-            }
+                Self::queue_folder_uids(&tx, account, mailbox, name, epoch, upper)?
+            },
         };
         tx.commit()?;
         Ok(count)
@@ -141,6 +136,11 @@ impl Archive {
             tx.execute(
                 "UPDATE expunge_operations SET state=?2 WHERE id=?1 AND state IN ('unknown','stale','unsupported')",
                 params![id, state],
+            )?
+        } else if state == "queued" {
+            tx.execute(
+                "UPDATE expunge_operations SET state='queued' WHERE id=?1 AND state IN ('unknown','unsupported')",
+                [id],
             )?
         } else {
             tx.execute(

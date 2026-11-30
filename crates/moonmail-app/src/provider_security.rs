@@ -53,16 +53,11 @@ fn protect_with_engines(
 
 struct ProtectJob {
     draft: Draft,
-    draft_digest: String,
     account: String,
     recipients: Vec<String>,
     send: bool,
     agent_request: Option<i64>,
     result: Receiver<std::result::Result<Vec<u8>, String>>,
-}
-
-fn draft_fingerprint(draft: &Draft) -> String {
-    moonmail_store::content_digest(serde_json::to_vec(draft).unwrap_or_default().as_slice())
 }
 
 fn gpg() -> Gpg {
@@ -149,16 +144,6 @@ impl SecurityState {
 
     pub(super) fn protecting(&self) -> bool {
         self.protect.is_some()
-    }
-
-    pub(super) fn attach_agent_request(&mut self, draft_id: &str, request_id: i64) -> bool {
-        if let Some(job) = self.protect.as_mut()
-            && job.draft.id == draft_id
-        {
-            job.agent_request = Some(request_id);
-            return true;
-        }
-        false
     }
 }
 
@@ -327,6 +312,7 @@ impl Mail {
         raw: Vec<u8>,
         recipients: Vec<String>,
         send: bool,
+        approval: Option<i64>,
     ) -> Result<()> {
         let protection = self
             .security
@@ -335,7 +321,7 @@ impl Mail {
             .copied()
             .unwrap_or_default();
         if !protection.is_requested() {
-            return self.finish_queue(draft, account, &raw, &recipients, send);
+            return self.finish_queue(draft, account, &raw, &recipients, send, approval);
         }
         anyhow::ensure!(
             self.security.protect.is_none(),
@@ -359,14 +345,12 @@ impl Mail {
             _ => "Encrypting…",
         }
         .into();
-        let draft_digest = draft_fingerprint(&draft);
         self.security.protect = Some(ProtectJob {
             draft,
-            draft_digest,
             account: account.to_owned(),
             recipients,
             send,
-            agent_request: None,
+            agent_request: approval,
             result,
         });
         Ok(())
@@ -386,44 +370,32 @@ impl Mail {
         };
         let outcome: Result<()> = match protected {
             Ok(raw) => {
-                let current = self.archive()?.draft(&job.draft.id)?;
-                let unchanged = current
-                    .as_ref()
-                    .is_some_and(|draft| draft_fingerprint(draft) == job.draft_digest);
-                if !unchanged {
-                    Err(anyhow::anyhow!(
-                        "Draft changed or was discarded while signing or encrypting"
-                    ))
-                } else {
-                    let draft_id = job.draft.id.clone();
+                let draft_id = job.draft.id.clone();
+                let queued = self.finish_queue(
+                    job.draft,
+                    &job.account,
+                    &raw,
+                    &job.recipients,
+                    job.send,
+                    job.agent_request,
+                );
+                if queued.is_ok() {
                     self.security.drafts.remove(&draft_id);
-                    let queued =
-                        self.finish_queue(job.draft, &job.account, &raw, &job.recipients, job.send);
-                    if queued.is_ok() {
-                        self.outside.composer = Some("close");
-                        self.outside.composer_id = Some(draft_id);
-                    }
-                    queued
+                    self.outside.composer = Some("close");
+                    self.outside.composer_id = Some(draft_id);
                 }
+                queued
             },
             Err(error) => Err(anyhow::anyhow!("Could not protect the message: {error}")),
         };
-        match outcome {
-            Ok(()) => {
-                if let Some(request_id) = job.agent_request {
-                    self.archive()?
-                        .settle_request(request_id, "done", &self.status)?;
-                }
-            },
-            Err(error) => {
-                let detail = format!("{error:#}");
-                self.status = "Not queued".into();
-                self.error = detail.clone();
-                if let Some(request_id) = job.agent_request {
-                    self.archive()?
-                        .settle_request(request_id, "failed", &detail)?;
-                }
-            },
+        if let Err(error) = outcome {
+            let detail = format!("{error:#}");
+            self.status = "Not queued".into();
+            self.error = detail.clone();
+            if let Some(request_id) = job.agent_request {
+                self.archive()?
+                    .settle_request(request_id, "failed", &detail)?;
+            }
         }
         Ok(true)
     }

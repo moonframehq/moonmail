@@ -4,7 +4,7 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Draft {
     pub id: String,
@@ -44,7 +44,7 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Frozen content addressed independently of the original local path. Duplicate
 /// filenames and identical files are allowed; the stable slot ID binds removals.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftAttachment {
     pub id: String,
     pub name: String,
@@ -148,7 +148,11 @@ impl Archive {
     }
 
     pub fn draft(&self, id: &str) -> Result<Option<Draft>> {
-        let row = self.connection.query_row("SELECT id,recipients,subject,body,reply_id,references_json,cc,bcc,account,attachments_json,identity_json,markdown,redirect_json FROM drafts WHERE id=?1", [id], |row|Ok((Draft {
+        Self::read_draft(&self.connection, id)
+    }
+
+    pub(crate) fn read_draft(connection: &rusqlite::Connection, id: &str) -> Result<Option<Draft>> {
+        let row = connection.query_row("SELECT id,recipients,subject,body,reply_id,references_json,cc,bcc,account,attachments_json,identity_json,markdown,redirect_json FROM drafts WHERE id=?1", [id], |row|Ok((Draft {
             id:row.get(0)?,recipients:row.get(1)?,subject:row.get(2)?,body:row.get(3)?,reply_id:row.get(4)?,references:Vec::new(),cc:row.get(6)?,bcc:row.get(7)?,account:row.get(8)?,attachments:Vec::new(),identity:None,markdown:row.get(11)?,redirect:None,
         },row.get::<_,String>(5)?,row.get::<_,String>(9)?,row.get::<_,Option<String>>(10)?,row.get::<_,Option<String>>(12)?))).optional()?;
         row.map(|(mut draft, references, attachments, identity, redirect)| {

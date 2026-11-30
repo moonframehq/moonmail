@@ -289,18 +289,19 @@ impl<C: CredentialStore> Auth<C> {
                 // Google, whose refresh tokens do not rotate on refresh).
                 if error.is_connect() || provider == Provider::Google {
                     record.refreshing = false;
-                    let _ = self.save(email, record);
+                    self.save(email, record)?;
                 }
                 return Err(error.into());
             },
         };
         let status = response.status();
-        let tokens: Tokens = match response.error_for_status() {
-            Ok(ok) => ok.json()?,
+        let tokens: Tokens = match response.error_for_status().and_then(|ok| ok.json()) {
+            Ok(tokens) => tokens,
             Err(error) => {
-                if provider == Provider::Google && status.is_server_error() {
+                if provider == Provider::Google && (status.is_success() || status.is_server_error())
+                {
                     record.refreshing = false;
-                    let _ = self.save(email, record);
+                    self.save(email, record)?;
                 }
                 return Err(error.into());
             },

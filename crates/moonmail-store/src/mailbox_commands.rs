@@ -104,7 +104,20 @@ impl Archive {
         if !valid {
             return Err(Error::Invalid("Folder changed; reopen confirmation"));
         }
-        let count = transaction.execute(
+        let count = Self::queue_folder_uids(&transaction, account, mailbox, name, epoch, upper)?;
+        transaction.commit()?;
+        Ok(count)
+    }
+
+    pub(crate) fn queue_folder_uids(
+        transaction: &rusqlite::Transaction<'_>,
+        account: &str,
+        mailbox: i64,
+        name: &str,
+        epoch: u32,
+        upper: u32,
+    ) -> Result<usize> {
+        Ok(transaction.execute(
             &format!(
                 "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
                  SELECT ?1,?2,?3,d.uid FROM deletion_inventory d
@@ -119,8 +132,6 @@ impl Archive {
                  WHERE o.mailbox_id=?4 AND o.epoch=?3 AND o.uid<=?5 AND NOT {MOVING}"
             ),
             params![account, name, epoch, mailbox, upper],
-        )?;
-        transaction.commit()?;
-        Ok(count)
+        )?)
     }
 }

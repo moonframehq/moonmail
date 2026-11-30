@@ -727,11 +727,11 @@ impl Mail {
     }
 
     /// Freeze a draft into the outbox; `send` starts delivery at once.
-    fn queue_draft(&mut self, draft: Draft, send: bool) -> Result<()> {
+    fn queue_draft(&mut self, draft: Draft, send: bool, approval: Option<i64>) -> Result<()> {
         if send && self.demo {
             bail!("Sending is disabled in the synthetic demo");
         }
-        if send && self.job.is_some() {
+        if send && (self.job.is_some() || self.security.protecting()) {
             bail!("Wait for the current network operation to finish");
         }
         let account = if self.demo && draft.account == "you@example.com" {
@@ -744,14 +744,14 @@ impl Mail {
         // or encrypted again.
         if draft.redirect.is_some() {
             let (raw, recipients) = self.prepare_redirect(&account, &draft)?;
-            return self.finish_queue(draft, &account.email, &raw, &recipients, send);
+            return self.finish_queue(draft, &account.email, &raw, &recipients, send, approval);
         }
         let (raw, recipients) = moonmail_network::prepare_message_with_attachments(
             &account,
             &draft,
             &FileBlobs::attachments(&self.root),
         )?;
-        self.protect_and_queue(draft, &account.email, raw, recipients, send)
+        self.protect_and_queue(draft, &account.email, raw, recipients, send, approval)
     }
 
     /// Store the frozen bytes and queue them; `send` starts delivery at once.
@@ -762,6 +762,7 @@ impl Mail {
         raw: &[u8],
         recipients: &[String],
         send: bool,
+        approval: Option<i64>,
     ) -> Result<()> {
         let blob = FileBlobs::new(&self.root).put(raw)?;
         // A redirect keeps the original's Message-ID, which already names a
@@ -772,15 +773,14 @@ impl Mail {
             moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), raw)?
                 .message_id
         };
-        let id = self.archive_mut()?.queue_with_message_id(
+        let id = self.archive_mut()?.queue_saved_draft(
             &draft,
             account,
             &blob,
             recipients,
             message_id.as_deref(),
+            approval,
         )?;
-        self.archive()?
-            .expire_requests("send", &draft.id, "The draft was queued")?;
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
             self.draft = None;
         }
@@ -1432,7 +1432,7 @@ impl Mail {
                     draft.id == text("id"),
                     "This compose view is stale; reopen the intended draft"
                 );
-                self.queue_draft(draft, action == "queue")?;
+                self.queue_draft(draft, action == "queue", None)?;
             },
             "send" => {
                 let id = message
