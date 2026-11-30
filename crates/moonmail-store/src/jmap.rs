@@ -234,10 +234,10 @@ impl Archive {
 impl Archive {
     pub fn mail_edits_pending(&self, account: &str) -> Result<bool> {
         Ok(self.connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM flag_operations f JOIN mailboxes b ON b.id=f.mailbox_id WHERE b.account=?1 )
-            OR EXISTS(SELECT 1 FROM keyword_operations k JOIN mailboxes b ON b.id=k.mailbox_id WHERE b.account=?1 AND k.state='queued')
-            OR EXISTS(SELECT 1 FROM move_operations m JOIN mailboxes b ON b.id=m.source_id WHERE b.account=?1 AND m.state='queued')
-            OR EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND state IN ('queued','running','unknown'))
+            OR EXISTS(SELECT 1 FROM keyword_operations k JOIN mailboxes b ON b.id=k.mailbox_id WHERE b.account=?1 AND k.state IN ('queued','blocked'))
+            OR EXISTS(SELECT 1 FROM move_operations m JOIN mailboxes b ON b.id=m.source_id WHERE b.account=?1 AND m.state IN ('queued','running','unknown'))
+            OR EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND state IN ('queued','unknown'))
             OR EXISTS(SELECT 1 FROM draft_uploads WHERE account=?1)
-            OR EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state='queued')")?.query_row([account],|r|r.get(0))?)
+            OR EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state IN ('queued','running','unknown'))")?.query_row([account],|r|r.get(0))?)
     }
 }

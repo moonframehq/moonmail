@@ -115,55 +115,90 @@ impl AppleSmime {
     }
 
     fn signer(&self, decoder: &CMSDecoder) -> Result<Verification, SmimeError> {
-        if decoder.get_num_signers()? == 0 {
+        let count = decoder.get_num_signers()?;
+        if count == 0 {
             return Err(SmimeError::Unsigned);
         }
         let certificates = decoder.get_all_certs()?;
-        let checked = decoder.get_signer_status(0, &[SecPolicy::create_x509()])?;
-        let mut trust = checked.sec_trust;
-        let certificate = trust.chain().into_iter().next();
-        let status = match checked.signer_status {
-            CMSSignerStatus::kCMSSignerValid => SignatureStatus::Valid,
-            CMSSignerStatus::kCMSSignerInvalidCert if certificates.is_empty() => {
-                SignatureStatus::UnknownKey
-            },
-            CMSSignerStatus::kCMSSignerInvalidCert => {
-                let anchored = !self.anchors.is_empty()
-                    && trust.set_anchor_certificates(&self.anchors).is_ok()
-                    && trust.set_trust_anchor_certificates_only(false).is_ok()
-                    && trust.evaluate_with_error().is_ok();
-                if anchored {
-                    SignatureStatus::Valid
-                } else {
-                    SignatureStatus::Untrusted
-                }
-            },
-            CMSSignerStatus::kCMSSignerInvalidSignature => SignatureStatus::Invalid,
-            _ if certificates.is_empty() => SignatureStatus::UnknownKey,
-            _ => SignatureStatus::Invalid,
+        let rank = |status: SignatureStatus| match status {
+            SignatureStatus::Invalid => 0,
+            SignatureStatus::UnknownKey => 1,
+            SignatureStatus::Untrusted => 2,
+            SignatureStatus::Valid => 3,
         };
-        let addresses = certificate
-            .as_ref()
-            .and_then(|certificate| certificate.email_addresses().ok())
-            .filter(|addresses| !addresses.is_empty())
-            .or_else(|| decoder.get_signer_email_address(0).ok().map(|a| vec![a]))
-            .unwrap_or_default();
-        let mut unique: Vec<String> = Vec::with_capacity(addresses.len());
-        for address in addresses {
-            if !unique
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(&address))
+        let mut worst: Option<Verification> = None;
+        for index in 0..count {
+            let checked = decoder.get_signer_status(index, &[SecPolicy::create_x509()])?;
+            let mut trust = checked.sec_trust;
+            let certificate = trust.chain().into_iter().next();
+            let has_signer_cert = certificate.is_some();
+            let status = match checked.signer_status {
+                CMSSignerStatus::kCMSSignerValid => SignatureStatus::Valid,
+                CMSSignerStatus::kCMSSignerInvalidCert
+                    if certificates.is_empty() || !has_signer_cert =>
+                {
+                    SignatureStatus::UnknownKey
+                },
+                CMSSignerStatus::kCMSSignerInvalidCert => {
+                    // errSecCertificateRevoked (-67635) or revoked trust result is Invalid.
+                    let revoked = checked
+                        .cert_verify_result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|err| err.code() == -67635);
+                    if revoked {
+                        SignatureStatus::Invalid
+                    } else {
+                        let anchored = !self.anchors.is_empty()
+                            && trust.set_anchor_certificates(&self.anchors).is_ok()
+                            && trust.set_trust_anchor_certificates_only(false).is_ok()
+                            && trust.evaluate_with_error().is_ok();
+                        if anchored {
+                            SignatureStatus::Valid
+                        } else {
+                            SignatureStatus::Untrusted
+                        }
+                    }
+                },
+                CMSSignerStatus::kCMSSignerInvalidSignature => SignatureStatus::Invalid,
+                _ if certificates.is_empty() || !has_signer_cert => SignatureStatus::UnknownKey,
+                _ => SignatureStatus::Invalid,
+            };
+            let addresses = certificate
+                .as_ref()
+                .and_then(|certificate| certificate.email_addresses().ok())
+                .filter(|addresses| !addresses.is_empty())
+                .or_else(|| {
+                    decoder
+                        .get_signer_email_address(index)
+                        .ok()
+                        .map(|a| vec![a])
+                })
+                .unwrap_or_default();
+            let mut unique: Vec<String> = Vec::with_capacity(addresses.len());
+            for address in addresses {
+                if !unique
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&address))
+                {
+                    unique.push(address);
+                }
+            }
+            let verification = Verification {
+                status,
+                signer: certificate
+                    .map(|certificate| certificate.subject_summary())
+                    .unwrap_or_default(),
+                addresses: unique,
+            };
+            if worst
+                .as_ref()
+                .is_none_or(|current| rank(verification.status) < rank(current.status))
             {
-                unique.push(address);
+                worst = Some(verification);
             }
         }
-        Ok(Verification {
-            status,
-            signer: certificate
-                .map(|certificate| certificate.subject_summary())
-                .unwrap_or_default(),
-            addresses: unique,
-        })
+        worst.ok_or(SmimeError::Unsigned)
     }
 }
 
@@ -183,6 +218,16 @@ impl Verifier for AppleSmime {
         content: &[u8],
         signature: &[u8],
     ) -> Result<Verification, SmimeError> {
+        // Refuse non-SignedData (e.g., EnvelopedData attempting unconsented
+        // Keychain decryption) and attached SignedData carrying embedded
+        // eContent (which would verify embedded text instead of `content`).
+        if !crate::cms::is_detached_signed_data(signature) {
+            return Ok(Verification {
+                status: SignatureStatus::Invalid,
+                signer: String::new(),
+                addresses: Vec::new(),
+            });
+        }
         let decoder = CMSDecoder::create()?;
         decoder.update_message(signature)?;
         decoder.set_detached_content(content)?;

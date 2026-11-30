@@ -32,6 +32,8 @@ impl Protection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectError<S: std::error::Error + 'static, E: std::error::Error + 'static> {
+    #[error("choose S/MIME or OpenPGP before signing or encrypting")]
+    MissingProtocol,
     #[error("the frozen message has no header/body separator")]
     Malformed,
     #[error("the message body is not 7-bit clean, so it cannot be signed safely")]
@@ -58,14 +60,21 @@ pub fn protect<S: Signer, E: Encryptor>(
     signer: &S,
     encryptor: &E,
 ) -> Result<Vec<u8>, ProtectError<S::Error, E::Error>> {
-    let Some(protocol) = protection.protocol.filter(|_| protection.is_requested()) else {
+    if !protection.sign && !protection.encrypt {
         return Ok(raw.to_vec());
-    };
+    }
+    let protocol = protection.protocol.ok_or(ProtectError::MissingProtocol)?;
     let raw = canonical(raw);
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or(ProtectError::Malformed)?;
+    if protection.encrypt {
+        let bcc = hidden_recipients(&raw[..split + 2], sender, recipients);
+        if !bcc.is_empty() {
+            return Err(ProtectError::Bcc(bcc));
+        }
+    }
     let (outer, mut entity) = headers_split(&raw[..split + 2], &raw[split + 4..]);
     if protection.sign {
         if entity.iter().any(|byte| *byte >= 0x80) {
@@ -77,10 +86,6 @@ pub fn protect<S: Signer, E: Encryptor>(
         entity = signed_entity(protocol, &entity, &signature.bytes, &signature.micalg);
     }
     if protection.encrypt {
-        let bcc = hidden_recipients(&raw[..split + 2], sender, recipients);
-        if !bcc.is_empty() {
-            return Err(ProtectError::Bcc(bcc));
-        }
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len() + 1);
         for address in recipients.iter().map(String::as_str).chain([sender]) {
             if !targets
@@ -301,5 +306,25 @@ mod tests {
             "a@example.test",
         ]);
         assert!(result.is_ok() && encrypted);
+    }
+
+    #[test]
+    fn missing_protocol_fails_closed_instead_of_sending_plaintext() {
+        let engine = Recorder::default();
+        let protection = Protection {
+            protocol: None,
+            sign: false,
+            encrypt: true,
+        };
+        let result = protect(
+            RAW,
+            "a@example.test",
+            &["b@example.test".into()],
+            protection,
+            &engine,
+            &engine,
+        );
+        assert!(matches!(result, Err(ProtectError::MissingProtocol)));
+        assert!(!engine.0.get());
     }
 }

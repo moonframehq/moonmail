@@ -92,7 +92,13 @@ impl Gpg {
         if let Some(home) = &self.home {
             command.arg("--homedir").arg(home);
         }
-        command.args(["--batch", "--no-tty", "--no-auto-key-retrieve"]);
+        command.args([
+            "--batch",
+            "--no-tty",
+            "--no-auto-key-retrieve",
+            "--max-output",
+            "67108864",
+        ]);
         command
     }
 
@@ -145,11 +151,15 @@ impl Gpg {
 
     /// Addresses the key's user IDs bind; see [`bound_addresses`].
     fn addresses(&self, fingerprint: &str, valid: bool) -> Result<Vec<String>, GpgError> {
+        if fingerprint.len() < 16 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
         let mut command = self.command();
         command.args([
             "--with-colons",
             "--fixed-list-mode",
             "--list-keys",
+            "--",
             fingerprint,
         ]);
         let run = self.run(command, &[])?;
@@ -285,8 +295,19 @@ impl Signature {
                     SignatureStatus::Invalid
                 }),
                 "VALIDSIG" => {
-                    // The last field is the primary key fingerprint.
-                    fingerprint = line.split(' ').next_back().map(str::to_owned);
+                    // Per GnuPG doc/DETAILS: field 10 is optional primary-key-fpr,
+                    // field 1 is signing key/subkey fingerprint, field 9 is 2-char sig-class.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let candidate = fields
+                        .get(10)
+                        .or_else(|| {
+                            fields.get(9).filter(|f| {
+                                f.len() != 2 || !f.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        })
+                        .or_else(|| fields.get(1))
+                        .copied();
+                    fingerprint = candidate.filter(|fpr| !fpr.is_empty()).map(str::to_owned);
                     None
                 },
                 "TRUST_FULLY" | "TRUST_ULTIMATE" | "TRUST_MARGINAL" => {

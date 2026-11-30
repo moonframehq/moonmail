@@ -198,7 +198,7 @@ impl Archive {
              FROM occurrences o JOIN messages m ON m.id=o.message_id JOIN bodies b ON b.message_id=m.id
              WHERE o.mailbox_id=?3 AND o.epoch=?4 AND o.uid>?5
                AND NOT EXISTS(SELECT 1 FROM drafts WHERE account=?1 AND remote_mailbox=?2 AND remote_epoch=?4 AND remote_uid=o.uid)
-               AND NOT EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND mailbox=?2 AND epoch=?4 AND uid=o.uid)
+               AND NOT EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND mailbox=?2 AND epoch=?4 AND uid=o.uid AND state<>'dismissed')
              ORDER BY o.uid LIMIT 1",params![account,folder,mailbox,epoch,after],|r|Ok(RemoteDraftSource{uid:r.get(0)?,blob:r.get(1)?,body:r.get(2)?,upload:r.get(3)?})).optional()?)
     }
     pub fn import_remote_draft(
@@ -218,7 +218,7 @@ impl Archive {
                  UNION ALL
                  SELECT 1
                  FROM expunge_operations
-                 WHERE account=?1 AND mailbox=?2 AND epoch=?3 AND uid=?4)",
+                 WHERE account=?1 AND mailbox=?2 AND epoch=?3 AND uid=?4 AND state<>'dismissed')",
             params![draft.account, folder, epoch, uid],
             |r| r.get(0),
         )?;

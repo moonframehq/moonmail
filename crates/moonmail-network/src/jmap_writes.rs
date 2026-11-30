@@ -206,7 +206,7 @@ impl Client {
                 continue;
             }
             let mut patch = json!({format!("mailboxIds/{}",pointer(dest)):true});
-            if op.kind == "move" {
+            if op.kind == "move" && source != dest {
                 patch[format!("mailboxIds/{}", pointer(source))] = Value::Null;
             }
             let args = json!({"ifInState":field(&data,"state")?,"update":{&email:patch}});
@@ -223,6 +223,10 @@ impl Client {
         }
         if let Some(op) = store.reader().pending_folder_edit(account)? {
             boundary()?;
+            // Refresh Mailbox state right before Mailbox/set so unrelated
+            // email arrivals since the last sync do not trigger stateMismatch.
+            self.refresh_folders(store, account)?;
+            let folders = store.reader().jmap_folder_map(account)?;
             let (state, _) = store.reader().jmap_states(account)?;
             let by_path = |path: &str| {
                 folders

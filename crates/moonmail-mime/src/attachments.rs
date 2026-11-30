@@ -25,7 +25,7 @@ pub fn attachment_name(name: &str) -> String {
         .next()
         .unwrap_or_default()
         .chars()
-        .filter(|ch| !ch.is_control() && *ch != ':')
+        .filter(|ch| !ch.is_control() && !is_bidi_override(*ch) && *ch != ':')
         .take(180)
         .collect();
     let name = name.trim_matches(['.', ' ']);
@@ -34,6 +34,13 @@ pub fn attachment_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+fn is_bidi_override(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// A display name for a part that has no filename: the Content-ID local part

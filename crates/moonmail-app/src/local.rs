@@ -76,6 +76,7 @@ pub fn index_batch(
     archive: &Archive,
     index: &mut impl SearchIndex<Error = moonmail_search::Error>,
 ) -> Result<bool> {
+    let generation = archive.index_generation()?;
     let mut work = archive.index_work(100)?;
     let blobs = moonmail_store::FileBlobs::new(root);
     for entry in &mut work {
@@ -96,7 +97,7 @@ pub fn index_batch(
             .map(|entry| IndexChange::Upsert(entry.id, &entry.document))
             .collect::<Vec<_>>(),
     )?;
-    archive.acknowledge_index(last.sequence)?;
+    archive.acknowledge_index_for(generation, last.sequence)?;
     Ok(true)
 }
 
