@@ -15,7 +15,7 @@ const ISSUER: &str = "https://api.fastmail.com";
 
 #[path = "oauth_external.rs"]
 mod external;
-pub use external::calendar_key;
+pub use external::{calendar_key, has_packaged_google_client};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError<E: std::error::Error + 'static> {

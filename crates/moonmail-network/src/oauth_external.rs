@@ -112,6 +112,18 @@ fn packaged_google_client<E: std::error::Error + 'static>(
     parse_client(Provider::Google, secret.expose_secret().as_bytes()).map(Some)
 }
 
+/// True when the running macOS app bundle includes a valid Google desktop OAuth client.
+pub fn has_packaged_google_client() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            packaged_google_client::<std::io::Error>(&exe)
+                .ok()
+                .flatten()
+        })
+        .is_some()
+}
+
 fn resolve_desktop_client<E: std::error::Error + 'static>(
     provider: Provider,
     imported: Option<SecretString>,

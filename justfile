@@ -17,7 +17,9 @@ demo:
 build:
     cargo build --locked -p moonmail-app --release
 
-# Build a locally signed macOS app, optionally including a Google desktop client.
+# Build a locally signed macOS app, including the Google desktop OAuth client
+# when passed explicitly, via MOONMAIL_GOOGLE_CLIENT_JSON, or from Unix pass
+# (`moonmail/google-desktop-client`).
 # `identity` names a code-signing identity (see `security find-identity -p codesigning`).
 # The default ad-hoc signature changes with every build, and the Keychain then
 # asks before each new build reads credentials an earlier build saved.
@@ -26,7 +28,18 @@ bundle google_client="" identity="-":
     set -euo pipefail
     client={{quote(google_client)}}
     identity={{quote(identity)}}
+    tmp_client=""
+    trap '[[ -n "$tmp_client" ]] && rm -f "$tmp_client"' EXIT
     if [[ $(uname -s) != Darwin ]]; then echo "This recipe builds a macOS app" >&2; exit 1; fi
+    if [[ -z "$client" && -n "${MOONMAIL_GOOGLE_CLIENT_JSON:-}" ]]; then
+        client="$MOONMAIL_GOOGLE_CLIENT_JSON"
+    fi
+    if [[ -z "$client" ]] && command -v pass >/dev/null 2>&1 && pass show moonmail/google-desktop-client >/dev/null 2>&1; then
+        tmp_client=$(mktemp)
+        chmod 600 "$tmp_client"
+        pass show moonmail/google-desktop-client > "$tmp_client"
+        client="$tmp_client"
+    fi
     if [[ -n "$client" && ! -f "$client" ]]; then echo "Google desktop client file missing" >&2; exit 1; fi
     cargo run --locked --release -p moonmail-app -- bundle target/bundle
     app=target/bundle/Moonmail.app

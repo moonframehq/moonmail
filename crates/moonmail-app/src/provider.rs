@@ -978,6 +978,7 @@ impl Mail {
         snapshot["action_scope"] = json!(self.action_scope());
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
+        snapshot["google_oauth_packaged"] = json!(moonmail_network::has_packaged_google_client());
         snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
         snapshot["scrambled"] = json!(self.scrambled);
         snapshot["account"] = json!(self.query.account);
