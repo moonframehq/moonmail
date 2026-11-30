@@ -332,6 +332,7 @@ fn round_trip(fixture: &Fixture, mode: TlsMode, server_sent: bool) -> Result {
         subject: format!("Local round trip {}", uuid::Uuid::new_v4()),
         body: "Unicode café 🌙\n.dot-stuffed line\n".into(),
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "fixture".into(),
             name: "fixture.bin".into(),
             blob: FileBlobs::attachments(a.root.path()).put(bytes)?,
@@ -932,6 +933,7 @@ fn remote_draft_round_trip_replace_pull_send_and_discard() -> Result {
     draft.subject = "revised".into();
     draft.bcc = ACCOUNTS[1].into();
     draft.attachments.push(DraftAttachment {
+        calendar_reply: false,
         id: "slot".into(),
         name: "sample.bin".into(),
         blob: FileBlobs::attachments(a.root.path()).put(b"test")?,

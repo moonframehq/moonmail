@@ -168,6 +168,7 @@ impl Mail {
                         );
                         let blob = blobs.put(&bytes)?;
                         draft.attachments.push(moonmail_store::DraftAttachment {
+                            calendar_reply: false,
                             id: uuid::Uuid::new_v4().to_string(),
                             name,
                             blob,

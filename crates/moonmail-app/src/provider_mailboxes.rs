@@ -388,12 +388,15 @@ impl Mail {
         Ok(())
     }
 
-    pub(super) fn mailbox_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+    pub(super) fn mailbox_snapshot(
+        &self,
+        snapshot: &mut serde_json::Value,
+        mailboxes: &[moonmail_core::Mailbox],
+        searches: &[moonmail_store::SavedSearch],
+    ) -> Result<()> {
         let mut laps = crate::perf::Laps::new("mailbox_snapshot");
         snapshot["scope_count"] = json!(self.boxes.scope);
         snapshot["all_count"] = json!(self.boxes.all);
-        let searches = self.archive()?.saved_searches()?;
-        laps.lap("saved searches");
         snapshot["smart_mailboxes"] = json!(
             searches
                 .iter()
@@ -423,10 +426,7 @@ impl Mail {
         let mut empty = serde_json::Value::Null;
         if let Some(id) = self.query.mailbox
             && !self.demo
-            && let Some(folder) = self
-                .sidebar_mailboxes()?
-                .into_iter()
-                .find(|folder| folder.id == id)
+            && let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
             && folder.account != "local"
             && folder.epoch > 0
             && folder.selectable

@@ -9,6 +9,12 @@ struct DesktopClient {
     client_secret: SecretString,
 }
 
+const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events";
+
+pub fn calendar_key(provider: Provider, email: &str) -> String {
+    format!("calendar-{provider:?}:{email}")
+}
+
 struct Endpoints {
     key: &'static str,
     authorize: &'static str,
@@ -137,6 +143,19 @@ fn apply_tokens<E: std::error::Error + 'static>(
             "OAuth returned an incomplete token response; reconnect the account",
         ));
     }
+    if record.provider == "google-calendar"
+        && (initial || tokens.scope.is_some())
+        && !CALENDAR_SCOPE.split_whitespace().all(|required| {
+            tokens
+                .scope
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|scope| scope == required)
+        })
+    {
+        return Err(AuthError::Protocol("Google did not grant calendar access"));
+    }
     if record.provider == "google"
         && (initial || tokens.scope.is_some())
         && !tokens.scope.as_deref().is_some_and(|scope| {
@@ -188,7 +207,29 @@ impl<C: CredentialStore> Auth<C> {
         if provider == Provider::Fastmail {
             return self.authorize(email);
         }
-        let _lock = self.store.lock(email).map_err(AuthError::Credentials)?;
+        self.authorize_desktop(provider, email, email, false)
+    }
+
+    pub fn authorize_google_calendar(&self, email: &str) -> Result<(), AuthError<C::Error>> {
+        self.authorize_desktop(
+            Provider::Google,
+            email,
+            &calendar_key(Provider::Google, email),
+            true,
+        )
+    }
+
+    fn authorize_desktop(
+        &self,
+        provider: Provider,
+        email: &str,
+        record_key: &str,
+        calendar: bool,
+    ) -> Result<(), AuthError<C::Error>> {
+        let _lock = self
+            .store
+            .lock(record_key)
+            .map_err(AuthError::Credentials)?;
         let config = endpoints(provider)?;
         tracing::debug!(provider = config.key, "starting OAuth sign-in");
         let key = format!("oauth-client:{}", config.key);
@@ -215,7 +256,14 @@ impl<C: CredentialStore> Auth<C> {
             ("client_id", desktop.client_id.as_str()),
             ("redirect_uri", redirect.as_str()),
             ("response_type", "code"),
-            ("scope", config.scope),
+            (
+                "scope",
+                if calendar {
+                    CALENDAR_SCOPE
+                } else {
+                    config.scope
+                },
+            ),
             ("state", state.secret()),
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
@@ -246,7 +294,12 @@ impl<C: CredentialStore> Auth<C> {
             .error_for_status()?
             .json()?;
         let mut record = Record {
-            provider: config.key.into(),
+            provider: if calendar {
+                "google-calendar"
+            } else {
+                config.key
+            }
+            .into(),
             client_id: desktop.client_id.clone(),
             client_secret: desktop.client_secret.clone(),
             password: empty_secret(),
@@ -257,7 +310,7 @@ impl<C: CredentialStore> Auth<C> {
         };
         apply_tokens(&mut record, &tokens, true)?;
         tracing::debug!(provider = config.key, "OAuth tokens received; saving them");
-        self.save(email, &record)
+        self.save(record_key, &record)
     }
 
     pub(super) fn refresh_external(
@@ -265,7 +318,7 @@ impl<C: CredentialStore> Auth<C> {
         email: &str,
         record: &mut Record,
     ) -> Result<LoginSecret, AuthError<C::Error>> {
-        let provider = if record.provider == "google" {
+        let provider = if matches!(record.provider.as_str(), "google" | "google-calendar") {
             Provider::Google
         } else {
             Provider::Microsoft
@@ -398,6 +451,10 @@ mod tests {
         assert_eq!(record.refresh_token.expose_secret(), "rotated");
         assert!(apply_tokens::<std::io::Error>(&mut record, &tokens, true).is_err());
         tokens.scope = Some("https://mail.google.com/".into());
+        apply_tokens::<std::io::Error>(&mut record, &tokens, true)?;
+        record.provider = "google-calendar".into();
+        assert!(apply_tokens::<std::io::Error>(&mut record, &tokens, true).is_err());
+        tokens.scope = Some(CALENDAR_SCOPE.into());
         apply_tokens::<std::io::Error>(&mut record, &tokens, true)?;
         Ok(())
     }

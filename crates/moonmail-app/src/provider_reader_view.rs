@@ -24,6 +24,7 @@ pub(super) enum Source {
 
 pub(super) struct ReaderView {
     message: ReaderMessage,
+    reply: Option<moonmail_calendar::MailReply>,
     notice: String,
     zoom: u16,
     source: Option<(Source, String)>,
@@ -36,6 +37,7 @@ impl Default for ReaderView {
     fn default() -> Self {
         Self {
             message: ReaderMessage::default(),
+            reply: None,
             notice: String::new(),
             zoom: 100,
             source: None,
@@ -86,6 +88,7 @@ impl Mail {
                 .is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
             Ok((raw, outgoing, cid))
         })();
+        self.view.reply = None;
         let (raw, outgoing, cid) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return self.apply_inspection(id, Err(format!("{error:#}"))),
@@ -143,7 +146,7 @@ impl Mail {
     fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
         self.view.notice.clear();
         match result {
-            Ok(message) => {
+            Ok(mut message) => {
                 if let Err(error) = self
                     .archive()
                     .and_then(|archive| Ok(archive.record_attachments(id, message.has_files)?))
@@ -159,6 +162,13 @@ impl Mail {
                         1 => "1 embedded image could not be shown".into(),
                         n => format!("{n} embedded images could not be shown"),
                     };
+                }
+                if let Some(invitation) = message.invitation.take()
+                    && let Ok(account) = self
+                        .archive()
+                        .and_then(|archive| Ok(archive.message_account(id)?))
+                {
+                    self.view.reply = moonmail_calendar::mail_reply(&invitation, &account);
                 }
                 self.view.message = message;
             },
@@ -227,6 +237,39 @@ impl Mail {
         }
     }
 
+    pub(super) fn accept_mail_invite(&mut self, message: &Data) -> Result<()> {
+        let id = Self::reader_message_id(message)?;
+        let detail = self
+            .selected
+            .as_ref()
+            .filter(|d| d.summary.id == id)
+            .context("Select the invitation first")?;
+        let reply = self
+            .view
+            .reply
+            .as_ref()
+            .context("No pending invitation for this account")?;
+        let account = self.archive()?.message_account(id)?;
+        let raw = reply.calendar.as_bytes();
+        let draft = Draft {
+            id: self.archive()?.calendar_reply_draft_id(id)?,
+            account,
+            recipients: reply.organizer.clone(),
+            subject: format!("Accepted: {}", detail.summary.subject),
+            body: "I accept your invitation.".into(),
+            attachments: vec![moonmail_store::DraftAttachment {
+                calendar_reply: true,
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "reply.ics".into(),
+                blob: FileBlobs::attachments(&self.root).put(raw)?,
+                bytes: raw.len() as u64,
+            }],
+            ..Default::default()
+        };
+        self.queue_draft(draft, true)?;
+        self.view.reply = None;
+        Ok(())
+    }
     fn reader_message_id(message: &Data) -> Result<MessageId> {
         Ok(MessageId(
             message
@@ -399,6 +442,7 @@ impl Mail {
         snapshot["reader_fields"] = json!(message.fields);
         snapshot["reader_attachments"] = json!(message.strip());
         snapshot["reader_attached_count"] = json!(message.attached.len());
+        snapshot["invitation_organizer"] = json!(self.view.reply.as_ref().map(|r| &r.organizer));
         snapshot["reader_event"] = json!(message.event);
         snapshot["reader_notice"] = json!(self.view.notice);
         snapshot["reader_zoom"] = json!(self.view.zoom);

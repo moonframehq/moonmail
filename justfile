@@ -114,6 +114,14 @@ bench-reader:
 bench-check:
     cargo bench --locked -p moonmail-bench --bench backends -- --test
 
+# Loopback CalDAV fixture with two synthetic accounts and an ephemeral default port.
+test-caldav port="0":
+    python3 fixtures/caldav/server.py {{quote(port)}}
+
+# Offline Work IQ protocol and snapshot replacement tests.
+test-workiq:
+    uv run --no-project --with 'mcp>=1.25,<2' --with 'icalendar>=6,<8' --with azure-identity --with babel --with tzdata python -B scripts/test_workiq_calendar.py
+
 # Native daemon; fixed local ports unless --ephemeral-ports is supplied.
 test-maild *args:
     cargo run --locked -p moonmail-test-maild -- {{args}}

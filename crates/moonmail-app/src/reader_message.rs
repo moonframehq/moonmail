@@ -44,6 +44,7 @@ pub struct ReaderMessage {
     pub images: EmbeddedImages,
     pub attached: Vec<AttachedMessage>,
     pub event: Option<EventSummary>,
+    pub invitation: Option<Vec<u8>>,
     pub unsubscribe: Unsubscribe,
 }
 
@@ -183,11 +184,16 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
             && (matches!(media.as_str(), "text/calendar" | "application/ics")
                 || item.name.to_ascii_lowercase().ends_with(".ics"))
             && item.bytes <= MAX_CALENDAR_BYTES
+            && let Ok(bytes) = parser.attachment(raw, &item.id)
         {
-            message.event = parser
-                .attachment(raw, &item.id)
-                .ok()
-                .and_then(|bytes| reader_calendar::summary(&bytes));
+            message.event = reader_calendar::summary(&bytes);
+            if message
+                .event
+                .as_ref()
+                .is_some_and(|e| e.method == "REQUEST")
+            {
+                message.invitation = Some(bytes)
+            }
         }
     }
     message.attachments = attachments;

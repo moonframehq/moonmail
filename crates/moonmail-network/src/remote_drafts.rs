@@ -99,6 +99,7 @@ fn decode(
     for item in files {
         let bytes = parser.attachment(raw, &item.id)?;
         draft.attachments.push(DraftAttachment {
+            calendar_reply: false,
             id: item.id,
             name: item.name,
             bytes: item.bytes,
