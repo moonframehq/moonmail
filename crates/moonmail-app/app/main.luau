@@ -891,6 +891,11 @@ return mod {
 				if state.calendar_width ~= w or state.calendar_height ~= h then
 					state.calendar_width = w; state.calendar_height = h
 				end
+			elseif msg.ops_measure then
+				local w = math.floor(msg.width or 0)
+				if w > 0 and state.ops_table_width ~= w then
+					state.ops_table_width = w
+				end
 			elseif msg.calendar_mode then
 				state.calendar_pending = { mode = msg.calendar_mode, revision = msg.revision or "" }
 				return state, { { to = "provider:calendar", msg = { action = "calendar_jump", mode = msg.calendar_mode } } }

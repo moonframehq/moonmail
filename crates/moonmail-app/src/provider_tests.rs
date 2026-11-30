@@ -2430,6 +2430,30 @@ fn activity_bar_and_operations_table_shell_behavior() -> Result<()> {
     assert!(ops_tree.contains("Destination folder disappeared"));
     assert!(ops_tree.contains("Cancel failed operation"));
     assert!(ops_tree.contains("Server ID"));
+    assert!(ops_tree.contains("Folder / Route"));
+    assert!(ops_tree.contains("Account"));
+
+    // Narrow table widths progressively hide secondary columns so Subject never collapses.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":480,"height":600})),
+    );
+    let narrow_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(narrow_tree.contains("Subject / Item"));
+    assert!(!narrow_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":640,"height":600})),
+    );
+    let medium_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(medium_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":900,"height":600})),
+    );
 
     // Filtering, sorting, selection, and bulk cancel work cleanly.
     workspace.send("shell", "shell", data(json!({"ops_filter":"queued"})));

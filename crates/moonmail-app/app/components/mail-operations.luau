@@ -364,6 +364,14 @@ local function build(props)
 		}
 	end
 
+	local table_w = state.ops_table_width or 820
+	local show_route = table_w >= 580
+	local show_account = table_w >= 740
+	local action_w = if table_w >= 720 then 124 else 104
+	local route_w = if table_w >= 760 then 168 else 132
+	local account_w = if table_w >= 860 then 148 else 124
+	local status_w = if table_w >= 720 then 100 else 88
+
 	local top_bar = ui.row { height = 40, shrink = false, align = "center", class = "ops-bar",
 		ui.row { shrink = false, align = "center", class = "ops-seg",
 			filter_tab("all", "All", #all_rows),
@@ -371,11 +379,11 @@ local function build(props)
 			filter_tab("queued", "Queued", queued_count),
 			filter_tab("done", "Done", done_count),
 		},
-		ui.text { tostring(attention_count) .. " need attention · " .. tostring(queued_count) .. " queued", size = "small", tone = "muted" },
+		if show_account then ui.text { tostring(attention_count) .. " need attention · " .. tostring(queued_count) .. " queued", size = "small", tone = "muted" } else nil,
 		ui.spacer {},
 		ui.button { label = if queued_count > 0 then "Sync now (" .. tostring(queued_count) .. ")" else "Sync now", icon = "refresh-cw", small = true, variant = if queued_count > 0 then "primary" else nil, disabled = mail.busy or mail.demo, msg = { action = "sync" }, to = "provider:mail" },
 		ui.button { label = "Tags…", small = true, variant = "ghost", msg = "tags" },
-		ui.row { width = 185, height = 28, shrink = false, align = "center", class = "mail-search-box",
+		ui.row { width = if show_account then 185 else 140, height = 28, shrink = false, align = "center", class = "mail-search-box",
 			ui.icon { name = "search", style = { font_size = 13, color = "muted-foreground" } },
 			ui.input { id = "ops-filter-input", class = "mail-search-input", grow = true, value = state.ops_query or "", placeholder = "Filter operations…", change = "ops-query" },
 		},
@@ -399,14 +407,15 @@ local function build(props)
 		ui.row { width = 22, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell",
 			ui.text { "●", size = "small", tone = "muted" },
 		},
-		sort_heading("Action", 128, "kind", sort_key, sort_asc, false),
+		sort_heading("Action", action_w, "kind", sort_key, sort_asc, false),
 		sort_heading("Subject / Item", nil, "subject", sort_key, sort_asc, false),
-		cell("Folder / Route", 176, true, nil, false),
-		sort_heading("Account", 150, "account", sort_key, sort_asc, false),
-		sort_heading("Status", 104, "severity", sort_key, sort_asc, true),
+		if show_route then cell("Folder / Route", route_w, true, nil, false) else nil,
+		if show_account then sort_heading("Account", account_w, "account", sort_key, sort_asc, false) else nil,
+		sort_heading("Status", status_w, "severity", sort_key, sort_asc, true),
 	}
 
-	local list_key = filter .. "-" .. sort_key .. "-" .. (if sort_asc then "a" else "d") .. "-" .. tostring(#filtered)
+	local cols_key = (if show_route then "r" else "") .. (if show_account then "a" else "") .. tostring(action_w) .. "-" .. tostring(route_w) .. "-" .. tostring(account_w)
+	local list_key = filter .. "-" .. sort_key .. "-" .. (if sort_asc then "a" else "d") .. "-" .. cols_key .. "-" .. tostring(#filtered)
 	local table_body = if #filtered > 0 then
 		ui.list {
 			id = "operations-list-" .. list_key,
@@ -430,14 +439,14 @@ local function build(props)
 					ui.row { width = 22, shrink = false, align = "center", justify = "center",
 						ui.row { width = 7, height = 7, shrink = false, style = { background = DOT_COLORS[op.tone] or "muted-foreground", radius = 999 } },
 					},
-					ui.row { width = 128, shrink = false, align = "center", gap = "small", class = "mail-table-cell",
+					ui.row { width = action_w, shrink = false, align = "center", gap = "small", class = "mail-table-cell",
 						ui.icon { name = op.icon, size = "small", tone = "muted" },
 						ui.column { grow = true, shrink = true, ui.text { op.kind_label, truncate = true } },
 					},
 					cell(op.subject, nil, false),
-					cell(op.route, 176, false, "muted"),
-					cell(op.account, 150, false, "muted"),
-					ui.row { width = 104, shrink = false, align = "center", class = "mail-table-cell",
+					if show_route then cell(op.route, route_w, false, "muted") else nil,
+					if show_account then cell(op.account, account_w, false, "muted") else nil,
+					ui.row { width = status_w, shrink = false, align = "center", class = "mail-table-cell",
 						ui.row { shrink = false, align = "center", class = "ops-pill ops-pill-" .. op.tone,
 							ui.text { op.status_label, size = "small", weight = "medium" },
 						},
@@ -452,12 +461,13 @@ local function build(props)
 		}
 
 	local table_footer = ui.row { height = 26, shrink = false, align = "center", class = "mail-table-footer",
-		ui.text { tostring(#filtered) .. (if #filtered == 1 then " operation" else " operations") .. " shown · unresolved first · up to 100 per group", class = "muted" },
+		ui.text { tostring(#filtered) .. (if #filtered == 1 then " operation" else " operations") .. " shown · unresolved first · up to 100 per group", class = "muted", truncate = true },
 		ui.spacer {},
-		ui.text { "Queued changes survive restart", class = "muted" },
+		if show_route then ui.text { "Queued changes survive restart", class = "muted" } else nil,
 	}
 
 	local left_table_pane = ui.column { grow = true, gap = "none",
+		ui.row { height = 0, shrink = false, scroll = "x", measure = { ops_measure = true } },
 		table_header,
 		table_body,
 		table_footer,
@@ -513,7 +523,7 @@ local function build(props)
 		top_bar,
 		bulk_bar,
 		ui.hsplit { id = "operations-split-v1", divider = false,
-			ui.pane { min = 480, class = "mail-pane-right", left_table_pane },
+			ui.pane { min = 360, class = "mail-pane-right", left_table_pane },
 			ui.pane { size = 330, min = 260, max = 460, fixed = true, inspector_pane },
 		},
 	}
