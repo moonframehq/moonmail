@@ -100,9 +100,10 @@ rm -rf "$toolbox/providers"
 for name in changes devtools editor explorer feedback feedback-window forge herdr history skills status system terminal usage; do
     rm -rf "${toolbox:?}/mods/$name"
 done
-if find "$contents/Resources" -type f \( -name '*.sh' -o -name '*.py' -o -perm -u+x \) | grep -q .; then
+leftovers=$(find "$contents/Resources" -type f \( -name '*.sh' -o -name '*.py' -o -perm -u+x \))
+if [[ -n "$leftovers" ]]; then
     echo "The App Store bundle still has scripts or executables in Resources:" >&2
-    find "$contents/Resources" -type f \( -name '*.sh' -o -name '*.py' -o -perm -u+x \) >&2
+    printf '%s\n' "$leftovers" >&2
     exit 1
 fi
 HOME="$scratch" XDG_CACHE_HOME="$scratch/cache" XDG_CONFIG_HOME="$scratch/config" \
@@ -136,7 +137,16 @@ plutil -lint "$entitlements" >/dev/null
 # One executable, no frameworks or helpers: sign the bundle as a whole.
 codesign --force --sign "$identity" --entitlements "$entitlements" --options runtime "$app"
 codesign --verify --strict --verbose=2 "$app"
-codesign --display --entitlements - --xml "$app" 2>/dev/null | plutil -p - | grep -q '"com.apple.security.app-sandbox" => true'
+# Read the XML plist with PlistBuddy rather than `plutil -p | grep`: `plutil -p`
+# formats booleans as `1` on macOS 15 and `true` on newer macOS, and `grep -q`
+# can trip SIGPIPE under `pipefail`.
+signed_entitlements=$scratch/signed.entitlements
+codesign --display --entitlements - --xml "$app" 2>/dev/null >"$signed_entitlements"
+sandbox=$("$plist_buddy" -c "Print :com.apple.security.app-sandbox" "$signed_entitlements")
+if [[ "$sandbox" != "true" ]]; then
+    echo "The signed app is missing com.apple.security.app-sandbox (got: $sandbox)" >&2
+    exit 1
+fi
 
 if [[ -n "$installer" ]]; then
     productbuild --component "$app" /Applications --sign "$installer" "$out/Moonmail.pkg"
