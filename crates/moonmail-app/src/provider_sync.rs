@@ -13,12 +13,34 @@ pub(super) struct Workers {
     paused: bool,
 }
 
+impl Workers {
+    /// Signal every live and retiring account worker to stop and detach them so
+    /// app quit (Cmd-Q) never blocks on in-flight IMAP/JMAP network I/O.
+    pub(super) fn stop_and_detach(&mut self) {
+        for c in self.accounts.values_mut() {
+            c.worker.stop_and_detach();
+        }
+        for (_, worker) in &mut self.retiring {
+            worker.stop_and_detach();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_test_worker(&mut self, account: Account, worker: LiveAccount) {
+        self.accounts.insert(
+            account.email.clone(),
+            Connection {
+                account,
+                worker,
+                status: LiveStatus::Syncing,
+            },
+        );
+    }
+}
+
 impl Drop for Workers {
     fn drop(&mut self) {
-        // Start shutdown on every account before joining any one worker.
-        for c in self.accounts.values() {
-            c.worker.stop();
-        }
+        self.stop_and_detach();
     }
 }
 
@@ -54,6 +76,7 @@ impl Workers {
         root: &std::path::Path,
         accounts: Vec<Account>,
         minutes: u16,
+        writer: Option<&ArchiveWriterHandle>,
     ) -> Result<()> {
         self.retiring.retain(|(_, worker)| !worker.finished());
         let (offline, accounts): (Vec<_>, Vec<_>) =
@@ -80,7 +103,13 @@ impl Workers {
                     .iter()
                     .any(|(email, _)| *email == account.email)
             {
-                let worker = LiveAccount::start(root.to_owned(), account.clone(), minutes)?;
+                let writer = writer.context("Archive writer is starting")?;
+                let worker = LiveAccount::start_with_writer(
+                    root.to_owned(),
+                    account.clone(),
+                    minutes,
+                    writer.clone(),
+                )?;
                 let manual = minutes == 0 && account.mailbox_schedules.values().all(|m| *m == 0);
                 self.accounts.insert(
                     account.email.clone(),
@@ -217,10 +246,12 @@ impl Workers {
 impl Mail {
     pub(super) fn configure_workers(&mut self) -> Result<()> {
         if !self.demo {
+            let writer = self.writer_handle.as_ref();
             self.workers.configure(
                 &self.root,
                 Account::load_all(&self.root)?,
                 self.preferences.sync_minutes,
+                writer,
             )?;
         }
         Ok(())

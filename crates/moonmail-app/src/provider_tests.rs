@@ -422,7 +422,7 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
     let mut index = crate::local::open_index(dir.path(), &archive)?;
     while crate::local::index_batch(dir.path(), &archive, &mut index)? {}
     mail.index = Some(index);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     mail.refresh()?;
     let id = mail.page.rows[0].id;
@@ -656,12 +656,14 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         ..Default::default()
     };
     let blob = FileBlobs::new(dir.path()).put(b"From: you@example.com\r\n\r\nSynthetic")?;
-    mail.archive_mut()?.queue(
-        &outbox_draft,
-        "you@example.com",
-        &blob,
-        &["peer@example.org".into()],
-    )?;
+    mail.write_high("test_queue", move |archive| {
+        archive.queue(
+            &outbox_draft,
+            "you@example.com",
+            &blob,
+            &["peer@example.org".into()],
+        )
+    })?;
     workspace.set_host("mail", data(mail.snapshot()?));
     for pane in [
         "compose",
@@ -841,21 +843,27 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
     let inbox = mail
         .archive()?
         .role_mailbox("you@example.com", MailboxRole::Inbox)?;
-    let fixture = mail.archive_mut()?.ingest(
+    let stored = moonmail_store::StoredMime::prepare(
         &moonmail_mime::StalwartParser::default(),
         &FileBlobs::new(dir.path()),
-        moonmail_store::IncomingMessage {
-            account: "you@example.com",
-            mailbox: inbox,
-            origin: "attachment-layout",
-            epoch: 0,
-            uid: None,
-            seen: true,
-            starred: false,
-            received_at: 1,
-            raw: include_bytes!("../../moonmail-mime/tests/fixtures/attachments.eml"),
-        },
+        include_bytes!("../../moonmail-mime/tests/fixtures/attachments.eml"),
     )?;
+    let fixture = mail.write_high("test_ingest_fixture", move |archive| {
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: "attachment-layout",
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: 1,
+                raw: stored,
+            },
+            &[],
+        )
+    })?;
     mail.select(fixture, true)?;
     mail.handle(data(json!({"action":"attachments","message":fixture})))?;
     workspace.set_host("mail", data(mail.snapshot()?));
@@ -996,7 +1004,7 @@ fn attachment_actions_copy_files_atomically_bind_drafts_and_export_without_overw
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     mail.select(id, true)?;
     mail.handle(data(json!({"action":"attachments","message":id})))?;
@@ -1099,7 +1107,7 @@ fn checked_messages_move_atomically_and_role_overrides_drive_archive_action() ->
     let archive_folder = archive.role_mailbox("you@example.com", MailboxRole::Archive)?;
     let custom = archive.mailbox("you@example.com", "Filed manually")?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(json!({"action":"folder","id":inbox})))?;
     let ids: Vec<_> = mail.page.rows.iter().take(2).map(|row| row.id).collect();
     for id in &ids {
@@ -1155,22 +1163,32 @@ fn checked_messages_move_atomically_and_role_overrides_drive_archive_action() ->
 fn active_search_refreshes_after_indexing_and_applies_live_flag_filters() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut mail = Mail::new(dir.path().to_owned(), true);
-    let archive = Archive::open(dir.path())?;
-    let inbox = archive.mailbox("me@example.org", "INBOX")?;
-    mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    let inbox = Archive::open(dir.path())?.mailbox("me@example.org", "INBOX")?;
+    mail.initialize()?;
     mail.handle(data(json!({"action":"folder","id":inbox})))?;
     mail.handle(data(json!({"action":"search","value":"ccneedle"})))?;
     assert!(mail.page.rows.is_empty());
-    let id = mail.archive_mut()?.ingest(
+    let stored = moonmail_store::StoredMime::prepare(
         &moonmail_mime::StalwartParser::default(),
         &FileBlobs::new(dir.path()),
-        moonmail_store::IncomingMessage {
-            account: "me@example.org", mailbox: inbox, origin: "synthetic", epoch: 1,
-            uid: Some(1), seen: false, starred: false, received_at: 1,
-            raw: b"From: Nickname <sender@example.org>\r\nTo: me@example.org\r\nCc: ccneedle@example.org\r\nSubject: Synthetic\r\n\r\nBody",
-        },
+        b"From: Nickname <sender@example.org>\r\nTo: me@example.org\r\nCc: ccneedle@example.org\r\nSubject: Synthetic\r\n\r\nBody",
     )?;
+    let id = mail.write_high("test_ingest", move |archive| {
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: "me@example.org",
+                mailbox: inbox,
+                origin: "synthetic",
+                epoch: 1,
+                uid: Some(1),
+                seen: false,
+                starred: false,
+                received_at: 1,
+                raw: stored,
+            },
+            &[],
+        )
+    })?;
     assert!(mail.index_pending()?);
     mail.refresh()?;
     assert_eq!(
@@ -1180,7 +1198,9 @@ fn active_search_refreshes_after_indexing_and_applies_live_flag_filters() -> Res
     assert!(!mail.index_pending()?);
     mail.handle(data(json!({"action":"filter","value":"unread"})))?;
     assert_eq!(mail.page.rows.len(), 1);
-    mail.archive_mut()?.set_flag(id, "seen", true)?;
+    mail.write_high("test_set_flag", move |archive| {
+        archive.set_flag(id, "seen", true)
+    })?;
     mail.refresh()?;
     assert!(
         mail.page.rows.is_empty(),
@@ -1209,28 +1229,33 @@ fn reply_action_propagates_references_and_falls_back_to_in_reply_to() -> Result<
     ] {
         let dir = tempfile::tempdir()?;
         let mut mail = Mail::new(dir.path().to_owned(), true);
-        let archive = Archive::open(dir.path())?;
-        let inbox = archive.mailbox("me@example.org", "INBOX")?;
-        mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-        mail.archive = Some(archive);
+        let inbox = Archive::open(dir.path())?.mailbox("me@example.org", "INBOX")?;
+        mail.initialize()?;
         let raw = format!(
             "From: sender@example.org\r\nTo: me@example.org\r\nCc: peer@example.org\r\nMessage-ID: <parent{uid}@example.org>\r\nSubject: Synthetic\r\n{ancestry}\r\nBody"
         );
-        let id = mail.archive_mut()?.ingest(
+        let stored = moonmail_store::StoredMime::prepare(
             &parser,
             &FileBlobs::new(dir.path()),
-            moonmail_store::IncomingMessage {
-                account: "me@example.org",
-                mailbox: inbox,
-                origin: &uid.to_string(),
-                epoch: 1,
-                uid: Some(uid),
-                seen: false,
-                starred: false,
-                received_at: 1,
-                raw: raw.as_bytes(),
-            },
+            raw.as_bytes(),
         )?;
+        let origin = uid.to_string();
+        let id = mail.write_high("test_ingest", move |archive| {
+            archive.ingest_stored_with_keywords(
+                moonmail_store::IncomingMessage {
+                    account: "me@example.org",
+                    mailbox: inbox,
+                    origin: &origin,
+                    epoch: 1,
+                    uid: Some(uid),
+                    seen: false,
+                    starred: false,
+                    received_at: 1,
+                    raw: stored,
+                },
+                &[],
+            )
+        })?;
         mail.selected = Some(mail.archive()?.detail(id)?);
         mail.handle(data(
             json!({"action":if uid == 1 {"reply"} else {"reply_all"}}),
@@ -1273,7 +1298,7 @@ fn independent_drafts_reject_stale_events_and_failed_edits_preserve_saved_conten
     let mut mail = Mail::new(dir.path().to_owned(), false);
     let archive = Archive::open(dir.path())?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     Account::fastmail("me@example.org")?.save(dir.path())?;
     mail.handle(data(json!({"action":"compose"})))?;
     let first = mail
@@ -1397,7 +1422,7 @@ fn queue_only_restoration_and_cancellation_preserve_other_drafts_without_network
     let mut mail = Mail::new(dir.path().to_owned(), true);
     let archive = Archive::open(dir.path())?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(json!({"action":"compose"})))?;
     let draft_id = mail.draft.as_ref().context("missing draft")?.id.clone();
     for (field, value) in [
@@ -1691,7 +1716,7 @@ fn unified_inbox_switches_between_accounts_and_files_each_messages_inbox_occurre
     )?;
     let mut mail = Mail::new(dir.path().to_owned(), true);
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(json!({"action":"inbox"})))?;
     let snapshot = mail.snapshot()?;
     assert_eq!(snapshot["unified_inbox"], true);
@@ -1767,7 +1792,7 @@ fn an_account_root_shows_only_that_accounts_mail() -> Result<()> {
         )?;
     }
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(
         json!({"action":"account","account":"msgvault you@example.com"}),
     ))?;
@@ -1860,16 +1885,23 @@ fn outbox_browses_frozen_messages_without_touching_the_inbox_selection() -> Resu
     let frozen = blobs.put(b"From: you@example.com\r\nTo: peer@example.org\r\nSubject: Review\r\n\r\nFrozen review body")?;
     let mut ids = Vec::new();
     for number in 0..51 {
-        ids.push(mail.archive_mut()?.queue(
-            &Draft {
-                id: format!("outbox-{number}"),
-                subject: format!("Review {number}"),
-                ..Default::default()
-            },
-            "you@example.com",
-            if number == 1 { "missing" } else { &frozen },
-            &["peer@example.org".into()],
-        )?);
+        let blob = if number == 1 {
+            "missing".to_owned()
+        } else {
+            frozen.clone()
+        };
+        ids.push(mail.write_high("test_queue", move |archive| {
+            archive.queue(
+                &Draft {
+                    id: format!("outbox-{number}"),
+                    subject: format!("Review {number}"),
+                    ..Default::default()
+                },
+                "you@example.com",
+                &blob,
+                &["peer@example.org".into()],
+            )
+        })?);
     }
     mail.handle(data(json!({"action":"outbox_open"})))?;
     let snapshot = mail.snapshot()?;

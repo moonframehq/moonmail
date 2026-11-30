@@ -25,15 +25,30 @@ impl Mail {
         }
         if view == "inbox" {
             let account = "studio@example.net";
-            let mailbox = mail.archive()?.mailbox(account, "INBOX")?;
-            let id = mail.archive_mut()?.ingest(
-                &moonmail_mime::StalwartParser::default(), &FileBlobs::new(root),
-                moonmail_store::IncomingMessage {
-                    account, mailbox, origin: "studio-review", epoch: 0, uid: None,
-                    seen: false, starred: false, received_at: 0,
-                    raw: b"From: Mira Lane <mira@example.net>\r\nTo: studio@example.net\r\nSubject: Thursday studio review\r\nDate: Wed, 4 Nov 2026 10:15:00 +0000\r\n\r\nCan we review the revised drawings on Thursday morning?\r\n",
-                },
+            let mailbox = mail.write_high("capture_mailbox", move |archive| {
+                archive.mailbox(account, "INBOX")
+            })?;
+            let stored = moonmail_store::StoredMime::prepare(
+                &moonmail_mime::StalwartParser::default(),
+                &FileBlobs::new(root),
+                b"From: Mira Lane <mira@example.net>\r\nTo: studio@example.net\r\nSubject: Thursday studio review\r\nDate: Wed, 4 Nov 2026 10:15:00 +0000\r\n\r\nCan we review the revised drawings on Thursday morning?\r\n",
             )?;
+            let id = mail.write_high("capture_ingest", move |archive| {
+                archive.ingest_stored_with_keywords(
+                    moonmail_store::IncomingMessage {
+                        account,
+                        mailbox,
+                        origin: "studio-review",
+                        epoch: 0,
+                        uid: None,
+                        seen: false,
+                        starred: false,
+                        received_at: 0,
+                        raw: stored,
+                    },
+                    &[],
+                )
+            })?;
             mail.handle(Data::map([("action", Data::from("inbox"))]))?;
             mail.select(id, true)?;
         }
@@ -53,14 +68,15 @@ impl Mail {
             for email in ["you@example.com", "work@example.org", "studio@example.net"] {
                 Account::fastmail(email)?.save(root)?;
             }
-            mail.archive_mut()?
-                .save_identity(&moonmail_store::Identity {
+            mail.write_high("capture_identity", |archive| {
+                archive.save_identity(&moonmail_store::Identity {
                     id: "studio-alias".into(),
                     account: "studio@example.net".into(),
                     name: "Design team".into(),
                     address: "design@example.net".into(),
                     ..Default::default()
-                })?;
+                })
+            })?;
         }
         if matches!(view, "searches" | "search-results") {
             while mail.index_pending()? {}
@@ -103,7 +119,9 @@ impl Mail {
         }
         if view.starts_with("outbox") {
             mail.handle_outbox("outbox_open", &Data::Nil)?;
-            mail.archive_mut()?.reconcile_sent("you@example.com")?;
+            mail.write_high("capture_reconcile_sent", |archive| {
+                archive.reconcile_sent("you@example.com")
+            })?;
         }
         if view == "unread-navigation" {
             mail.selected = None;
@@ -127,15 +145,16 @@ impl Mail {
         };
         if view == "tags" {
             let account = mail.archive()?.message_account(selected)?;
-            mail.archive_mut()?
-                .set_keywords(&[selected], "project-work", true)?;
-            mail.archive()?
-                .set_keyword_label(&account, "project-work", "Work projects")?;
-            mail.archive()?
-                .set_keyword_label(&account, "$label1", "Follow up")?;
+            mail.write_high("capture_tags", move |archive| {
+                archive.set_keywords(&[selected], "project-work", true)?;
+                archive.set_keyword_label(&account, "project-work", "Work projects")?;
+                archive.set_keyword_label(&account, "$label1", "Follow up")
+            })?;
         }
         if view == "toolbar-custom" {
-            mail.archive_mut()?.set_thread_muted(selected, true)?;
+            mail.write_high("capture_mute", move |archive| {
+                archive.set_thread_muted(selected, true)
+            })?;
         }
         if view == "rules" {
             let folder = mail
@@ -158,18 +177,22 @@ impl Mail {
                 value: true,
                 enabled: true,
             };
-            let id = mail.archive_mut()?.save_keyword_rule(&rule)?;
-            mail.archive_mut()?.apply_keyword_rule(id, 1, &[selected])?;
+            mail.write_high("capture_rule", move |archive| {
+                let id = archive.save_keyword_rule(&rule)?;
+                archive.apply_keyword_rule(id, 1, &[selected])
+            })?;
         }
         if view == "partitions" {
             let predicate = moonmail_core::MailPredicate::Account("you@example.com".into());
-            let id = mail.archive_mut()?.save_search(
-                "All demo senders",
-                "account:you@example.com",
-                &predicate,
-            )?;
-            mail.archive()?
-                .set_search_partition(id, Some(moonmail_store::PartitionField::Sender))?;
+            let id = mail.write_high("capture_partition", move |archive| {
+                let id = archive.save_search(
+                    "All demo senders",
+                    "account:you@example.com",
+                    &predicate,
+                )?;
+                archive.set_search_partition(id, Some(moonmail_store::PartitionField::Sender))?;
+                Ok(id)
+            })?;
             mail.handle(Data::map([
                 ("action", Data::String("partition_open".into())),
                 ("id", Data::Integer(id)),

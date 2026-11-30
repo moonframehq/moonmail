@@ -1,17 +1,33 @@
 //! Recover and observe an accepted submission using only IMAP.
 use {
-    crate::{Account, Auth, Error, IncomingMail, Keychain, Result, RustImap, Transport},
+    crate::{
+        Account, Auth, Error, IncomingMail, Keychain, Result, RustImap, Transport, store::SyncStore,
+    },
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MailboxRole},
-    moonmail_store::{Archive, FileBlobs},
+    moonmail_store::{Archive, ArchiveWriterHandle, FileBlobs},
     std::{collections::BTreeSet, path::Path},
 };
 
 /// Entry point for an explicit Outbox repair, also safe beside the running app.
 /// An older server-managed item may start a single filing attempt.
 pub fn repair_sent_copy(root: &Path, id: i64) -> Result<()> {
-    let archive = Archive::open(root)?;
-    let item = archive.outbox_item(id)?;
+    let mut store = SyncStore::open(root, None)?;
+    repair_sent_copy_store(root, id, &mut store)
+}
+
+/// Repair a Sent copy while routing all archive writes through `writer` (`write_high`).
+pub fn repair_sent_copy_with_writer(
+    root: &Path,
+    id: i64,
+    writer: ArchiveWriterHandle,
+) -> Result<()> {
+    let mut store = SyncStore::managed(root, writer)?;
+    repair_sent_copy_store(root, id, &mut store)
+}
+
+fn repair_sent_copy_store(root: &Path, id: i64, store: &mut SyncStore<'_>) -> Result<()> {
+    let item = store.reader().outbox_item(id)?;
     if item.state != "sent" || item.rfc_id.is_none() {
         return Err(Error::Invalid(
             "Choose an SMTP-accepted message with a tracked Message-ID",
@@ -24,8 +40,18 @@ pub fn repair_sent_copy(root: &Path, id: i64) -> Result<()> {
     }
     let secret = Auth::new(Keychain).credentials_for(&account)?;
     let mut incoming = RustImap::connect(&account, &secret)?;
-    archive.request_sent_verification(id)?;
-    verify_sent_copy(&mut incoming, &account, &archive, &FileBlobs::new(root), id)
+    store.write_high("request_sent_verification", move |archive| {
+        archive.request_sent_verification(id)
+    })?;
+    match check_sent_copy_store(&mut incoming, &account, store, &FileBlobs::new(root), id)? {
+        SentCopyCheck::Verified => Ok(()),
+        SentCopyCheck::Filed => Err(Error::Invalid(
+            "Server acknowledged filing; the Sent copy is awaiting verification",
+        )),
+        SentCopyCheck::Absent => Err(Error::Invalid(
+            "No matching Sent copy is currently visible. A previous filing attempt cannot be repeated automatically.",
+        )),
+    }
 }
 
 /// What one check observed in the live Sent folder.
@@ -173,6 +199,116 @@ pub fn check_sent_copy(
         return Ok(SentCopyCheck::Filed);
     }
     archive.observed_sent_copy(id, &folder)?;
+    Ok(SentCopyCheck::Verified)
+}
+
+pub(crate) fn check_sent_copy_store(
+    incoming: &mut RustImap,
+    account: &Account,
+    store: &mut SyncStore<'_>,
+    blobs: &FileBlobs,
+    id: i64,
+) -> Result<SentCopyCheck> {
+    let item = store.reader().outbox_item(id)?;
+    if item.account != account.email || item.state != "sent" || account.transport != Transport::Imap
+    {
+        return Err(Error::Invalid(
+            "Only an accepted message from this IMAP account can be verified",
+        ));
+    }
+    let mid = item
+        .rfc_id
+        .as_deref()
+        .ok_or(Error::Invalid("Outbox entry has no tracked Message-ID"))?;
+    if mid.is_empty()
+        || mid.len() > 998
+        || !mid
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'<' | b'>'))
+    {
+        return Err(Error::Invalid("Invalid tracked Message-ID"));
+    }
+    let explicit = store
+        .reader()
+        .role_override(&account.email, MailboxRole::Sent)?;
+    let mut folders = incoming.folders()?.into_iter().filter(|folder| {
+        folder.selectable
+            && explicit.as_ref().map_or_else(
+                || folder.role == Some(MailboxRole::Sent),
+                |(_, name)| folder.name == *name,
+            )
+    });
+    let folder = folders
+        .next()
+        .ok_or(Error::Invalid(
+            "Choose an available Sent folder for this account",
+        ))?
+        .name;
+    if folders.next().is_some() {
+        return Err(Error::Invalid("Choose one Sent folder for this account"));
+    }
+    let message_id = format!("<{mid}>");
+    let before = incoming.session.examine(&folder)?;
+    if find_copy(incoming, &message_id, &before, &Hint::default())? {
+        let folder_owned = folder.clone();
+        store.write_high("observed_sent_copy", move |archive| {
+            archive.observed_sent_copy(id, &folder_owned)
+        })?;
+        return Ok(SentCopyCheck::Verified);
+    }
+    if !matches!(item.sent_copy_state.as_str(), "pending" | "verify") {
+        return Ok(SentCopyCheck::Absent);
+    }
+    let raw = blobs.get(&item.blob)?;
+    let folder_for_claim = folder.clone();
+    if !store.write_high("claim_sent_copy", move |archive| {
+        archive.claim_sent_copy(id, &folder_for_claim)
+    })? {
+        return if store.reader().outbox_item(id)?.sent_copy_state == "verified" {
+            Ok(SentCopyCheck::Verified)
+        } else {
+            Err(Error::Invalid(
+                "Sent copy state changed during verification; check Outbox",
+            ))
+        };
+    }
+    let receipt = match incoming
+        .session
+        .append(&folder, &raw)
+        .flag(imap::types::Flag::Seen)
+        .finish()
+    {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            store.write_high("sent_copy_result", move |archive| {
+                archive.sent_copy_result(
+                    id,
+                    "unknown",
+                    "IMAP filing outcome unknown; check Sent before any further action",
+                )
+            })?;
+            return Err(error.into());
+        },
+    };
+    store.write_high("sent_copy_result", move |archive| {
+        archive.sent_copy_result(id, "confirm", "Filed on server; awaiting read-back")
+    })?;
+    let hint = Hint {
+        appended: match (receipt.uid_validity, receipt.uids.as_deref()) {
+            (Some(epoch), Some([imap_proto::UidSetMember::Uid(uid)])) if epoch > 0 && *uid > 0 => {
+                Some((epoch, *uid))
+            },
+            _ => None,
+        },
+        from_uid: before.uid_validity.zip(before.uid_next),
+    };
+    let after = incoming.session.examine(&folder)?;
+    if !find_copy(incoming, &message_id, &after, &hint)? {
+        return Ok(SentCopyCheck::Filed);
+    }
+    store.write_high("observed_sent_copy", move |archive| {
+        archive.observed_sent_copy(id, &folder)
+    })?;
     Ok(SentCopyCheck::Verified)
 }
 

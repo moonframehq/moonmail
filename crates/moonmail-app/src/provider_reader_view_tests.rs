@@ -47,7 +47,7 @@ fn reader_shows_full_headers_files_cid_images_invites_and_attached_messages() ->
     )?;
     assert!(archive.detail(id)?.summary.attachments, "ingest flag");
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     while mail.index_pending()? {}
     mail.search = "invoice".into();
@@ -177,7 +177,7 @@ fn bcc_is_shown_for_sent_copies_and_old_rows_get_their_flag_when_opened() -> Res
     assert!(archive.record_attachments(id, false)?);
     assert!(!archive.detail(id)?.summary.attachments);
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     mail.select(id, true)?;
     let snapshot = mail.snapshot()?;

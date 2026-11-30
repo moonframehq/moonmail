@@ -3,7 +3,7 @@
 use {
     anyhow::{Context, Result, ensure},
     moonmail_mime::StalwartParser,
-    moonmail_store::{Archive, FileBlobs, IncomingMessage},
+    moonmail_store::{Archive, ArchiveWriterHandle, FileBlobs, IncomingMessage, StoredMime},
     std::{
         fs::{self, File},
         io::{BufReader, Read},
@@ -17,6 +17,27 @@ const LIMIT: usize = 64 * 1024 * 1024;
 pub(super) fn from_path(path: &Path, root: &Path) -> Result<usize> {
     check_destination(path, root)?;
     run(path, &mut Archive::open(root)?, &FileBlobs::new(root))
+}
+
+/// Import local mail preparing MIME and blobs off-writer and committing via
+/// `ArchiveWriterHandle::write_low`.
+pub(super) fn from_path_with_writer(
+    path: &Path,
+    root: &Path,
+    writer: ArchiveWriterHandle,
+) -> Result<usize> {
+    check_destination(path, root)?;
+    let blobs = FileBlobs::new(root);
+    let mut reader = Import {
+        target: Target::Writer(writer),
+        blobs: &blobs,
+        parser: StalwartParser::default(),
+        count: 0,
+    };
+    reader
+        .visit(path, "Imported", "Imported", true)
+        .with_context(|| format!("Importing {}", path.display()))?;
+    Ok(reader.count)
 }
 
 // The CLI checks before it creates the archive directory, lock, or database.
@@ -45,9 +66,71 @@ pub(super) fn check_destination(path: &Path, root: &Path) -> Result<()> {
     anyhow::bail!("Cannot resolve the archive directory")
 }
 
+enum Target<'a> {
+    Direct(&'a mut Archive),
+    Writer(ArchiveWriterHandle),
+}
+
+impl Target<'_> {
+    fn mailbox(&mut self, account: &str, name: &str) -> moonmail_store::Result<i64> {
+        match self {
+            Self::Direct(archive) => archive.mailbox(account, name),
+            Self::Writer(writer) => {
+                let account = account.to_owned();
+                let name = name.to_owned();
+                writer.write_low_labeled("import_mailbox", move |archive| {
+                    archive.mailbox(&account, &name)
+                })
+            },
+        }
+    }
+
+    fn ingest_stored(
+        &mut self,
+        mailbox: i64,
+        origin: String,
+        seen: bool,
+        starred: bool,
+        stored: StoredMime,
+    ) -> moonmail_store::Result<moonmail_core::MessageId> {
+        match self {
+            Self::Direct(archive) => archive.ingest_stored_with_keywords(
+                IncomingMessage {
+                    account: "local",
+                    mailbox,
+                    origin: &origin,
+                    epoch: 0,
+                    uid: None,
+                    seen,
+                    starred,
+                    received_at: 0,
+                    raw: stored,
+                },
+                &[],
+            ),
+            Self::Writer(writer) => writer.write_low_labeled("import_ingest", move |archive| {
+                archive.ingest_stored_with_keywords(
+                    IncomingMessage {
+                        account: "local",
+                        mailbox,
+                        origin: &origin,
+                        epoch: 0,
+                        uid: None,
+                        seen,
+                        starred,
+                        received_at: 0,
+                        raw: stored,
+                    },
+                    &[],
+                )
+            }),
+        }
+    }
+}
+
 fn run(path: &Path, archive: &mut Archive, blobs: &FileBlobs) -> Result<usize> {
     let mut reader = Import {
-        archive,
+        target: Target::Direct(archive),
         blobs,
         parser: StalwartParser::default(),
         count: 0,
@@ -59,7 +142,7 @@ fn run(path: &Path, archive: &mut Archive, blobs: &FileBlobs) -> Result<usize> {
 }
 
 struct Import<'a> {
-    archive: &'a mut Archive,
+    target: Target<'a>,
     blobs: &'a FileBlobs,
     parser: StalwartParser,
     count: usize,
@@ -79,7 +162,7 @@ impl Import<'_> {
                 .into_iter()
                 .all(|dir| fs::symlink_metadata(path.join(dir)).is_ok_and(|m| m.is_dir()));
             if maildir {
-                let mailbox = self.archive.mailbox("local", folder)?;
+                let mailbox = self.target.mailbox("local", folder)?;
                 for dir in ["cur", "new"] {
                     for entry in fs::read_dir(path.join(dir))? {
                         let entry = entry?;
@@ -135,7 +218,7 @@ impl Import<'_> {
     fn visit_file(&mut self, path: &Path, folder: &str, explicit: bool) -> Result<()> {
         let extension = path.extension().unwrap_or_default();
         if extension.eq_ignore_ascii_case("eml") {
-            let mailbox = self.archive.mailbox("local", folder)?;
+            let mailbox = self.target.mailbox("local", folder)?;
             self.single(path, mailbox, true, false)?;
         } else if explicit
             || extension.eq_ignore_ascii_case("mbox")
@@ -147,7 +230,7 @@ impl Import<'_> {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("mbox")))
         {
             let file = File::open(path)?;
-            let mailbox = self.archive.mailbox("local", folder)?;
+            let mailbox = self.target.mailbox("local", folder)?;
             mbox::read(BufReader::new(file), |bytes| {
                 self.store(bytes, mailbox, true, false)
             })?;
@@ -170,21 +253,9 @@ impl Import<'_> {
 
     fn store(&mut self, raw: &[u8], mailbox: i64, seen: bool, starred: bool) -> Result<()> {
         let origin = format!("import:{}", moonmail_store::content_digest(raw));
-        self.archive.ingest(
-            &self.parser,
-            self.blobs,
-            IncomingMessage {
-                account: "local",
-                mailbox,
-                origin: &origin,
-                epoch: 0,
-                uid: None,
-                seen,
-                starred,
-                received_at: 0,
-                raw,
-            },
-        )?;
+        let stored = StoredMime::prepare(&self.parser, self.blobs, raw)?;
+        self.target
+            .ingest_stored(mailbox, origin, seen, starred, stored)?;
         self.count += 1;
         Ok(())
     }

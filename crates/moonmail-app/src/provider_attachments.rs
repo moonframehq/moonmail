@@ -185,7 +185,10 @@ impl Mail {
                 }
                 // One durable edit after every selected file has been copied.
                 // Failed batches may leave unreferenced blobs, but no partial draft.
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft_attachments", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
                 self.draft_before = None;
             },

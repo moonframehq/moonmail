@@ -71,8 +71,11 @@ impl Mail {
         );
         if action == "thread_first" {
             self.expanded.insert(id, None);
-        } else if let Some(next) = self.archive()?.page(&self.expanded_query(id), 100)?.next {
-            self.expanded.insert(id, Some(next));
+        } else {
+            self.ensure_prepared_search()?;
+            if let Some(next) = self.archive()?.page(&self.expanded_query(id), 100)?.next {
+                self.expanded.insert(id, Some(next));
+            }
         }
         self.checked.clear();
         Ok(())

@@ -61,6 +61,10 @@ impl ReaderView {
             ..Self::default()
         };
     }
+
+    pub(super) fn set_notice(&mut self, notice: impl Into<String>) {
+        self.notice = notice.into();
+    }
 }
 
 pub(super) struct Fragments {
@@ -147,14 +151,14 @@ impl Mail {
         Ok(true)
     }
 
-    fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
+    pub(super) fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
         self.view.notice.clear();
         match result {
             Ok(mut message) => {
-                if let Err(error) = self
-                    .archive()
-                    .and_then(|archive| Ok(archive.record_attachments(id, message.has_files)?))
-                {
+                let has_files = message.has_files;
+                if let Err(error) = self.write_high("record_attachments", move |archive| {
+                    archive.record_attachments(id, has_files)
+                }) {
                     tracing::warn!("attachment flag not recorded: {error}");
                 }
                 self.attachments = message.attachments.clone();
@@ -196,7 +200,7 @@ impl Mail {
         font
     }
 
-    fn search_terms(&self) -> Vec<String> {
+    pub(super) fn search_terms(&self) -> Vec<String> {
         if !self.query.search_matches || self.search.trim().is_empty() {
             return Vec::new();
         }
@@ -317,11 +321,11 @@ impl Mail {
             },
             None => bail!("Missing message ID"),
         };
-        let detail = self
-            .selected
-            .as_ref()
-            .filter(|detail| detail.summary.id == id)
-            .context("This reader action belongs to a different message")?;
+        let detail = self.loaded_selected()?;
+        anyhow::ensure!(
+            detail.summary.id == id,
+            "This reader action belongs to a different message"
+        );
         match action {
             "reader_source" => {
                 let current = self.view.source.as_ref().map(|(kind, _)| *kind);
@@ -346,9 +350,9 @@ impl Mail {
                     "html" => Some((
                         Source::Html,
                         self.security
-                            .view(detail)
+                            .view(&detail)
                             .as_ref()
-                            .unwrap_or(detail)
+                            .unwrap_or(&detail)
                             .html
                             .clone()
                             .context("This message has no HTML alternative")?,
@@ -411,7 +415,10 @@ impl Mail {
                             ..Default::default()
                         };
                         // A draft only: the user reviews and sends it themselves.
-                        self.archive()?.save_draft(&draft)?;
+                        let draft_to_save = draft.clone();
+                        self.write_high("save_unsubscribe_draft", move |archive| {
+                            archive.save_draft(&draft_to_save)
+                        })?;
                         self.draft = Some(draft);
                         self.draft_before = None;
                     },

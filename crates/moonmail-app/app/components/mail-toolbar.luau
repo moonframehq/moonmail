@@ -5,6 +5,9 @@
 
 local function items(mail, ctx)
 	local selected, muted = mail.selected, mail.selected_muted == true
+	local sync = ctx.sync or mail
+	local sync_active = if sync.sync_active ~= nil then sync.sync_active else mail.sync_active
+	local busy = if sync.busy ~= nil then sync.busy else mail.busy
 	return {
 		back = { icon = "chevron-left", tip = "Back · ⌘[", msg = { action = "history_back" }, disabled = not mail.history_back, quiet = true },
 		forward = { icon = "chevron-right", tip = "Forward · ⌘]", msg = { action = "history_forward" }, disabled = not mail.history_forward, quiet = true },
@@ -14,18 +17,18 @@ local function items(mail, ctx)
 		reply = { icon = "reply", tip = "Reply", msg = "reply", local_msg = true, disabled = not ctx.selected },
 		reply_all = { icon = "app-reply-all", tip = "Reply All", msg = "reply_all", local_msg = true, disabled = not ctx.selected },
 		forward_message = { icon = "app-forward", tip = "Forward · ⇧⌘F", msg = "forward", local_msg = true, disabled = not ctx.selected },
-		archive = { icon = "archive", tip = "Archive selected or checked messages", msg = { action = "archive_messages" }, disabled = ctx.no_bulk },
-		trash = { icon = "trash-2", tip = "Move selected or checked messages to Trash", msg = { action = "trash_messages" }, disabled = ctx.no_bulk },
+		archive = { icon = "archive", tip = "Archive selected or checked messages", msg = { action = "archive_messages" }, local_msg = true, disabled = ctx.no_bulk },
+		trash = { icon = "trash-2", tip = "Move selected or checked messages to Trash", msg = { action = "trash_messages" }, local_msg = true, disabled = ctx.no_bulk },
 		move = { icon = "folder-open", tip = "Move to folder / configure folder roles", msg = "organize", local_msg = true, disabled = ctx.outgoing },
 		junk = { icon = "octagon-alert", tip = "Mark as Junk and move to Junk · ⇧⌘J", msg = { action = "junk_messages" }, disabled = ctx.no_bulk },
 		not_junk = { icon = "thumbs-up", tip = "Mark as Not Junk; move out of Junk · ⌥⇧⌘J", msg = { action = "not_junk_messages" }, disabled = ctx.no_bulk },
 		mute = { icon = if muted then "bell" else "bell-off", tip = if muted then "Unmute thread" else "Mute thread: new replies arrive read · ⌃⌘M",
 			msg = { action = if muted then "unmute_thread" else "mute_thread", id = selected and selected.summary.id }, disabled = ctx.no_action, on = muted },
-		flag = { icon = "flag", tip = "Toggle flag", msg = { action = "star" }, disabled = ctx.no_action, color = "#f59e0b" },
-		unread = { icon = "mail-open", tip = "Mark unread", msg = { action = "unread" }, disabled = ctx.no_action },
+		flag = { icon = "flag", tip = "Toggle flag", msg = { action = "star" }, local_msg = true, disabled = ctx.no_action, color = "#f59e0b" },
+		unread = { icon = "mail-open", tip = "Mark unread", msg = { action = "unread" }, local_msg = true, disabled = ctx.no_action },
 		threaded = { icon = "list-tree", tip = if mail.threaded then "Show individual messages" else "Group messages into expandable threads", msg = { action = "threaded" },
 			disabled = ctx.outgoing, on = not ctx.outgoing and mail.threaded },
-		sync = { icon = "refresh-cw", tip = if mail.sync_active then "Syncing… · ⌘R" else "Sync · ⌘R", msg = { action = "sync" }, disabled = mail.busy or mail.demo, quiet = true, spin = mail.sync_active == true },
+		sync = { icon = "refresh-cw", tip = if sync_active then "Syncing… · ⌘R" else "Sync · ⌘R", msg = { action = "sync" }, disabled = busy or mail.demo, quiet = true, spin = sync_active == true },
 	}
 end
 

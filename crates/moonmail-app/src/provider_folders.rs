@@ -30,14 +30,13 @@ impl Mail {
                 number("selected_uid")?.try_into()?,
             )
         };
-        let count = self.archive_mut()?.queue_expunge(
-            account,
-            number("id")?,
-            text("name")?,
-            number("epoch")?.try_into()?,
-            role,
-            target,
-        )?;
+        let account_owned = account.to_owned();
+        let mailbox_id = number("id")?;
+        let name = text("name")?.to_owned();
+        let epoch: u32 = number("epoch")?.try_into()?;
+        let count = self.write_high("queue_expunge", move |archive| {
+            archive.queue_expunge(&account_owned, mailbox_id, &name, epoch, role, target)
+        })?;
         self.workers.flush(account);
         self.status = format!("{count} permanent deletions queued for Sync");
         Ok(())
@@ -52,8 +51,18 @@ impl Mail {
                 .context("Choose a folder operation")
         };
         match action {
-            "folder_cancel" => self.archive()?.cancel_folder_edit(id()?)?,
-            "folder_dismiss" => self.archive()?.dismiss_folder_edit(id()?)?,
+            "folder_cancel" => {
+                let op_id = id()?;
+                self.write_high("folder_cancel", move |archive| {
+                    archive.cancel_folder_edit(op_id)
+                })?;
+            },
+            "folder_dismiss" => {
+                let op_id = id()?;
+                self.write_high("folder_dismiss", move |archive| {
+                    archive.dismiss_folder_edit(op_id)
+                })?;
+            },
             _ => {
                 let account = text("account");
                 let edit = match action {
@@ -89,7 +98,10 @@ impl Mail {
                     _ => bail!("Unknown folder action"),
                 };
                 if self.demo || account == "local" {
-                    self.archive_mut()?.edit_local_folder(account, edit)?;
+                    let account_owned = account.to_owned();
+                    self.write_high("edit_local_folder", move |archive| {
+                        archive.edit_local_folder(&account_owned, edit)
+                    })?;
                     self.status =
                         "Local folder updated; original message bytes remain archived".into();
                 } else {
@@ -97,7 +109,10 @@ impl Mail {
                         Account::load_for(&self.root, account)?.is_some(),
                         "Connect this account before queuing a server folder change"
                     );
-                    self.archive_mut()?.queue_folder_edit(account, edit)?;
+                    let account_owned = account.to_owned();
+                    self.write_high("queue_folder_edit", move |archive| {
+                        archive.queue_folder_edit(&account_owned, edit)
+                    })?;
                     self.workers.flush(account);
                     self.status = "Folder change queued".into();
                 }

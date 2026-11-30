@@ -21,6 +21,7 @@ pub struct MsgvaultAccount {
 }
 
 /// What Moonmail last observed in msgvault for one mirrored message.
+#[derive(Clone)]
 pub struct MsgvaultState {
     pub message: MessageId,
     pub seen: bool,

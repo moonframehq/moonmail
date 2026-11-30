@@ -16,6 +16,7 @@ impl Archive {
         index: &I,
         phrases: &[&str],
     ) -> Result<(), SearchError<I::Error>> {
+        // Only the connection's TEMP database is written: never acquire a main write lock.
         let transaction =
             crate::archive::read_transaction(&self.connection).map_err(Error::from)?;
         transaction

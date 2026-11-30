@@ -132,7 +132,7 @@ const STATE_ROWS: usize = 50;
 
 #[derive(Default)]
 pub(super) struct Outside {
-    version: i64,
+    pub(super) version: i64,
     seen: i64,
     /// Folder the chat panel's agent works in, when it could be prepared.
     pub(super) agent_dir: Option<PathBuf>,
@@ -149,16 +149,20 @@ pub(super) struct Outside {
 impl Mail {
     pub(super) fn watch_outside(&mut self) -> Result<()> {
         let archive = self.archive()?;
-        let version = archive.data_version()?;
         let seen = archive.latest_activity()?;
         let recent = archive.activity_after(seen.saturating_sub(RECENT as i64), RECENT)?;
         // Requests to show something were for a window that has since
         // closed; sends still wait for the user.
-        for request in archive.pending_requests()? {
+        let pending = archive.pending_requests()?;
+        for request in pending {
             if request.kind != "send" {
-                archive.settle_request(request.id, "expired", "Moonmail was not open")?;
+                let req_id = request.id;
+                self.write_high("expire_request", move |archive| {
+                    archive.settle_request(req_id, "expired", "Moonmail was not open")
+                })?;
             }
         }
+        let version = self.archive()?.data_version()?;
         self.outside.version = version;
         self.outside.seen = seen;
         self.outside.recent = recent;
@@ -232,7 +236,10 @@ impl Mail {
                 ),
                 Err(error) => ("failed", format!("{error:#}")),
             };
-            self.archive()?.settle_request(request.id, state, &detail)?;
+            let req_id = request.id;
+            self.write_high("settle_request", move |archive| {
+                archive.settle_request(req_id, state, &detail)
+            })?;
         }
         Ok(())
     }
@@ -379,8 +386,9 @@ impl Mail {
             .context("The assistant's request was already answered")?;
         if message.get("decision").and_then(Data::as_str) != Some("approve") {
             self.outside.keys.borrow_mut().remove(&id);
-            self.archive()?
-                .settle_request(id, "denied", "The user declined")?;
+            self.write_high("deny_agent_request", move |archive| {
+                archive.settle_request(id, "denied", "The user declined")
+            })?;
             self.status = "Declined the assistant's send".into();
             return Ok(());
         }
@@ -393,8 +401,10 @@ impl Mail {
         let shown = message.get("digest").and_then(Data::as_str);
         let result = self.approve(&request, shown);
         if let Err(error) = &result {
-            self.archive()?
-                .settle_request(id, "failed", &format!("{error:#}"))?;
+            let detail = format!("{error:#}");
+            self.write_high("settle_agent_send", move |archive| {
+                archive.settle_request(id, "failed", &detail)
+            })?;
         }
         result.map(|detail| self.status = detail)
     }
@@ -676,7 +686,7 @@ mod tests {
             );
         }
         // The window refuses them too, even as a request written directly.
-        let raw = mail.archive()?.add_request(
+        let raw = Archive::open(dir.path())?.add_request(
             "mcp",
             "action",
             r#"{"action":"draft_attach","path":"/etc/hosts","id":"x"}"#,
@@ -808,9 +818,12 @@ mod tests {
         // Approving content that changed since it was shown sends nothing.
         let shown = approval["digest"].clone();
         let key = approval["key"].clone();
-        mail.archive()?.save_draft(&Draft {
+        let updated = Draft {
             subject: "Lunch on Friday".into(),
             ..mail.archive()?.draft(&draft)?.context("draft")?
+        };
+        mail.write_high("test_save_draft", move |archive| {
+            archive.save_draft(&updated)
         })?;
         assert!(
             mail.handle(data(

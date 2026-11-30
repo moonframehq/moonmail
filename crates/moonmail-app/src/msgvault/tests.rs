@@ -235,8 +235,8 @@ fn imports_newest_first_and_picks_up_arrivals_and_resumes() -> Result<()> {
     let mut archive = Archive::open(vault.store.path())?;
     let db = open(&vault.path())?;
     let account = archive.msgvault_accounts()?.remove(0);
-    let mut mirror = Mirror::new(&mut archive, &db, &account)?;
-    mirror.archive.begin_msgvault(ADA, 450)?;
+    archive.begin_msgvault(ADA, 450)?;
+    let mut mirror = Mirror::new(Target::Direct(&mut archive), &db, &account)?;
     assert_eq!(mirror.batch(451, false)?, Some((251, 200)));
     drop(mirror);
     let states = archive.msgvault_states(ADA)?;
@@ -288,7 +288,7 @@ fn a_removal_during_import_is_not_undone_by_the_import() -> Result<()> {
     let db = open(&vault.path())?;
     let account = archive.msgvault_accounts()?.remove(0);
     Archive::open(vault.store.path())?.remove_msgvault(ADA)?;
-    let mut mirror = Mirror::new(&mut archive, &db, &account)?;
+    let mut mirror = Mirror::new(Target::Direct(&mut archive), &db, &account)?;
     assert_eq!(mirror.ingest(&mut |_| {})?, 0);
     drop(mirror);
     assert!(archive.mailboxes()?.iter().all(|b| b.account != ADA));

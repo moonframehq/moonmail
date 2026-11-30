@@ -7,5 +7,5 @@ mod sqlite;
 pub use {
     error::{Error, Result},
     parser::{QueryError, parse_query},
-    sqlite::SqliteIndex,
+    sqlite::{SCHEMA_VERSION, SqliteIndex},
 };

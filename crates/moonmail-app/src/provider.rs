@@ -7,7 +7,7 @@ use {
     },
     moonmail_network::{Account, Auth, Keychain},
     moonmail_search::SqliteIndex,
-    moonmail_store::{Archive, Draft, DraftCursor, FileBlobs},
+    moonmail_store::{Archive, ArchiveWriter, ArchiveWriterHandle, Draft, DraftCursor, FileBlobs},
     serde_json::json,
     std::{
         collections::{HashMap, HashSet},
@@ -120,6 +120,8 @@ pub struct Mail {
     demo: bool,
     scrambled: bool,
     archive: Option<Archive>,
+    writer: Option<ArchiveWriter>,
+    writer_handle: Option<ArchiveWriterHandle>,
     index: Option<SqliteIndex>,
     query: MailQuery,
     search: String,
@@ -129,7 +131,7 @@ pub struct Mail {
     partition_after: Option<String>,
     partition_panel: bool,
     people: Vec<moonmail_store::Correspondent>,
-    prepared_search: Option<String>,
+    prepared_search: Option<(String, Option<moonmail_core::MailPredicate>)>,
     page: MailPage,
     collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
@@ -189,10 +191,20 @@ pub struct Mail {
     outside: outside::Outside,
     boxes: mailboxes::Boxes,
     history: crate::history::History,
-    /// Display-only queries off the UI thread; None works inline (tests, or
-    /// when the worker could not start).
+    /// Display-only queries, interactive search, smart counts, and backfill off
+    /// the UI thread; None works inline (tests, or when the worker could not start).
     background: Option<background::Worker>,
+    /// Dedicated background FTS5 indexer owning the single RW `search.sqlite3`.
+    search_indexer: Option<crate::search_worker::SearchIndexer>,
+    /// Dedicated read-only message reader worker for body/blob/MIME/HTML loading.
+    reader_worker: Option<crate::reader_worker::ReaderWorker>,
+    /// Lightweight shared sync status slice backing `provider:sync` (`app.sync`).
+    sync_slice: Option<crate::sync_slice::SyncSlice>,
     counts_generation: u64,
+    search_generation: u64,
+    reader_generation: u64,
+    reader_view_dirty: bool,
+    snapshot_seq: u64,
     related_cache: relationships::RelatedCache,
 }
 
@@ -204,6 +216,8 @@ impl Mail {
             demo,
             scrambled: false,
             archive: None,
+            writer: None,
+            writer_handle: None,
             index: None,
             query: MailQuery::default(),
             search: String::new(),
@@ -279,7 +293,14 @@ impl Mail {
             boxes: Default::default(),
             history: Default::default(),
             background: None,
+            search_indexer: None,
+            reader_worker: None,
+            sync_slice: None,
             counts_generation: 0,
+            search_generation: 0,
+            reader_generation: 0,
+            reader_view_dirty: false,
+            snapshot_seq: 0,
             related_cache: Default::default(),
         }
     }
@@ -297,11 +318,117 @@ impl Mail {
         self.font_config = path;
         self
     }
+
+    pub fn with_sync_slice(mut self, slice: crate::sync_slice::SyncSlice) -> Self {
+        self.sync_slice = Some(slice);
+        self
+    }
+
+    pub(super) fn push_sync_slice(&self) {
+        if let Some(slice) = &self.sync_slice {
+            slice.update(crate::sync_slice::SyncStatusSnapshot {
+                status: self.status.clone(),
+                syncing: self.workers.running(),
+                sync_active: self.workers.active(),
+                sync_schedule: self.workers.label(),
+                account_sync_status: self.workers.details(),
+                busy: self.job.is_some(),
+            });
+        }
+    }
     fn archive(&self) -> Result<&Archive> {
         self.archive.as_ref().context("Archive is starting")
     }
-    fn archive_mut(&mut self) -> Result<&mut Archive> {
-        self.archive.as_mut().context("Archive is starting")
+
+    /// Return the fully loaded detail for the currently selected message.
+    ///
+    /// When `ReaderWorker` is active, `self.selected` initially holds a
+    /// lightweight placeholder (`blob.is_empty()`) so clicks never block on
+    /// blob/MIME/HTML work. Body-dependent actions (Reply, Forward, Raw/HTML
+    /// source, Zoom) call this helper so they always receive the real message
+    /// text, HTML, and blob instead of an empty placeholder.
+    pub(super) fn loaded_selected(&self) -> Result<MailDetail> {
+        let detail = self.selected.as_ref().context("Select a message")?;
+        if !detail.blob.is_empty() {
+            return Ok(detail.clone());
+        }
+        Ok(self.archive()?.detail(detail.summary.id)?)
+    }
+
+    /// Ensure `self.archive`'s connection-local `temp.search_matches` table is
+    /// populated for the active search/saved-search predicate.
+    ///
+    /// Interactive search pages run off-thread on `moonmail-search-reader`, but
+    /// secondary navigation queries (`previous_page`, `seek_message`, expanded
+    /// thread pages, and saved-search `partition_page`) read from `self.archive`
+    /// and call this helper on demand.
+    pub(super) fn ensure_prepared_search(&mut self) -> Result<()> {
+        if !self.query.search_matches || self.search.trim().is_empty() {
+            return Ok(());
+        }
+        let key = (self.search.clone(), self.saved_predicate.clone());
+        if self.prepared_search.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let predicate = match &self.saved_predicate {
+            Some(predicate) => predicate.clone(),
+            None => moonmail_search::parse_query(&self.search)?,
+        };
+        self.archive
+            .as_mut()
+            .context("Archive is starting")?
+            .prepare_predicate(
+                self.index.as_ref().context("Index is starting")?,
+                &predicate,
+            )?;
+        self.prepared_search = Some(key);
+        Ok(())
+    }
+
+    pub(super) fn writer_handle(&self) -> Result<ArchiveWriterHandle> {
+        self.writer_handle
+            .clone()
+            .context("Archive writer is starting")
+    }
+
+    /// Execute an interactive user mutation on the strict high-priority lane
+    /// of the single in-process `ArchiveWriter` thread.
+    ///
+    /// Advances `outside.version` when no concurrent writer committed alongside
+    /// us so `outside_changes()` does not mistake our own commit for an outside
+    /// client edit.
+    pub(super) fn write_high<T, F>(&mut self, label: &'static str, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Archive) -> moonmail_store::Result<T> + Send + 'static,
+    {
+        let handle = self.writer_handle()?;
+        let before_gen = handle.generation();
+        let before_dv = self
+            .archive
+            .as_ref()
+            .and_then(|archive| archive.data_version().ok());
+        let result = handle.write_high_labeled(label, op)?;
+        let after_gen = handle.generation();
+        if before_dv == Some(self.outside.version)
+            && after_gen == before_gen + 1
+            && let Some(after_dv) = self
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.data_version().ok())
+        {
+            self.outside.version = after_dv;
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_test_archive(&mut self, archive: Archive) -> Result<()> {
+        let writer = ArchiveWriter::from_archive(archive)?;
+        self.writer_handle = Some(writer.handle());
+        self.writer = Some(writer);
+        self.archive = Some(Archive::open_read_only_searchable(&self.root)?);
+        Ok(())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -343,38 +470,136 @@ impl Mail {
         }
         if self.search.trim().is_empty() {
             self.query.search_matches = false;
-        } else {
-            if self.prepared_search.as_deref() != Some(&self.search) {
-                let predicate = match &self.saved_predicate {
-                    Some(predicate) => predicate.clone(),
-                    None => moonmail_search::parse_query(&self.search)?,
-                };
-                self.archive
-                    .as_mut()
-                    .context("Archive is starting")?
-                    .prepare_predicate(
-                        self.index.as_ref().context("Index is starting")?,
-                        &predicate,
-                    )?;
-                self.prepared_search = Some(self.search.clone());
+            if let Some(worker) = &self.background {
+                self.search_generation = self.search_generation.wrapping_add(1);
+                worker.cancel_search(self.search_generation);
             }
+        } else {
+            let predicate = match &self.saved_predicate {
+                Some(predicate) => predicate.clone(),
+                None => moonmail_search::parse_query(&self.search)?,
+            };
             self.query.search_matches = true;
+            let key = (self.search.clone(), self.saved_predicate.clone());
+            if self.background.is_some() && self.prepared_search.as_ref() != Some(&key) {
+                return self.dispatch_async_search(predicate, false);
+            }
+            if let Some(worker) = &self.background {
+                self.search_generation = self.search_generation.wrapping_add(1);
+                worker.cancel_search(self.search_generation);
+            }
+            self.ensure_prepared_search()?;
         }
         let start = std::time::Instant::now();
         self.page = self.archive()?.page(&self.query, 75)?;
-        crate::perf::ui("refresh.page", start);
+        crate::perf::reader("refresh.page", start);
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
         self.count_scope()
     }
 
-    /// Start the query worker; on failure everything keeps working inline.
+    pub(super) fn dispatch_async_search(
+        &mut self,
+        predicate: moonmail_core::MailPredicate,
+        retarget_reader: bool,
+    ) -> Result<()> {
+        if !self.expanded.is_empty() || self.partition_panel {
+            self.ensure_prepared_search()?;
+        }
+        if let Some(worker) = &self.background {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            let request = background::SearchRequest {
+                generation: self.search_generation,
+                predicate,
+                query: self.query.clone(),
+                limit: 75,
+                retarget_reader,
+            };
+            if worker.search(request) {
+                self.request_related();
+                return self.count_scope();
+            }
+            tracing::warn!("search reader stopped; searching inline");
+            self.background = None;
+        }
+        self.refresh()
+    }
+
+    /// Start background query, interactive search reader, message reader,
+    /// smart-count, backfill, and FTS5 indexing threads.
+    /// On failure, affected work falls back inline.
     pub(super) fn start_background(&mut self) {
-        match background::Worker::start(self.root.clone()) {
+        let Some(writer) = self.writer_handle.clone() else {
+            tracing::warn!("archive writer unavailable; background workers not started");
+            return;
+        };
+        match crate::search_worker::SearchIndexer::start(self.root.clone(), writer.clone()) {
+            Ok(indexer) => {
+                // Switch provider:mail's own search.sqlite3 handle to strictly read-only
+                // so `SearchIndexer` owns the single RW connection to search.sqlite3.
+                self.index = None;
+                match SqliteIndex::open_read_only(self.root.join("search.sqlite3")) {
+                    Ok(ro) => self.index = Some(ro),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not reopen search.sqlite3 read-only");
+                    },
+                }
+                self.search_indexer = Some(indexer);
+            },
+            Err(error) => {
+                tracing::warn!(%error, "search indexer did not start; indexing inline");
+            },
+        }
+        match background::Worker::start(self.root.clone(), writer) {
             Ok(worker) => self.background = Some(worker),
             Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
         }
+        match crate::reader_worker::ReaderWorker::start(self.root.clone()) {
+            Ok(worker) => self.reader_worker = Some(worker),
+            Err(error) => tracing::warn!(%error, "reader worker did not start; loading inline"),
+        }
+    }
+
+    /// Wake background index/smart-count/backfill workers after archive mutations.
+    pub(super) fn wake_background_workers(&self) {
+        if let Some(indexer) = &self.search_indexer {
+            indexer.wake();
+        }
+        if let Some(worker) = &self.background {
+            worker.wake_smart_counts();
+            worker.wake_backfill();
+        }
+    }
+
+    /// Poll finished batches from the dedicated `SearchIndexer` thread.
+    /// Only triggers a list refresh when an active search or saved search is open.
+    fn poll_search_indexer(&mut self) -> bool {
+        let Some(indexer) = &self.search_indexer else {
+            return false;
+        };
+        let events: Vec<_> = indexer.events.try_iter().collect();
+        let mut refresh_active_search = false;
+        let mut indexed = false;
+        for event in events {
+            match event {
+                crate::search_worker::IndexerEvent::Indexed => {
+                    indexed = true;
+                    self.prepared_search = None;
+                    if !self.search.trim().is_empty() || self.active_saved_search.is_some() {
+                        refresh_active_search = true;
+                    }
+                },
+                crate::search_worker::IndexerEvent::Error(error) => {
+                    self.error = error;
+                    refresh_active_search = true;
+                },
+            }
+        }
+        if indexed && let Some(worker) = &self.background {
+            worker.wake_smart_counts();
+        }
+        refresh_active_search
     }
 
     /// Apply finished background queries. Returns whether the view changed;
@@ -397,8 +622,39 @@ impl Mail {
                 background::Reply::Related { generation, result } => {
                     changed |= self.apply_related(generation, result);
                 },
+                background::Reply::Search {
+                    generation,
+                    retarget_reader,
+                    result,
+                } => {
+                    if generation != self.search_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok((page, scope)) => {
+                            self.page = page;
+                            self.apply_search_scope(scope);
+                            self.expanded
+                                .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
+                            if !self.expanded.is_empty() || self.partition_panel {
+                                self.ensure_prepared_search()?;
+                            }
+                            if retarget_reader {
+                                self.retarget_reader();
+                            }
+                            changed = true;
+                        },
+                        Err(error) => {
+                            self.error = error;
+                            changed = true;
+                        },
+                    }
+                },
                 background::Reply::Folders { generation, result } => {
                     changed |= self.apply_folders(generation, result);
+                },
+                background::Reply::SmartCounts(counts) => {
+                    changed |= self.apply_smart_counts(counts);
                 },
                 background::Reply::ListsBackfilled => changed |= self.lists_backfilled()?,
             }
@@ -406,13 +662,92 @@ impl Mail {
         Ok(changed)
     }
 
+    /// Apply finished async message loads from `moonmail-reader`. Drops stale
+    /// replies superseded by a newer click.
+    pub(super) fn poll_reader(&mut self) -> Result<bool> {
+        let Some(worker) = &self.reader_worker else {
+            return Ok(false);
+        };
+        let replies: Vec<_> = worker.replies.try_iter().collect();
+        let mut changed = false;
+        for reply in replies {
+            if reply.generation != self.reader_generation {
+                continue;
+            }
+            changed = true;
+            match reply.result {
+                Ok(mut loaded) => {
+                    let id = loaded.detail.summary.id;
+                    // Refresh live summary before applying so a flag/unread
+                    // mutation made while ReaderWorker was decoding is never
+                    // overwritten by the earlier snapshot.
+                    let Some(fresh_summary) = self.archive()?.live_summary(id)? else {
+                        self.clear_reader();
+                        continue;
+                    };
+                    loaded.detail.summary = fresh_summary;
+                    // Clear the loading notice before applying inspection so any
+                    // attachment, header, or embedded-image warning is preserved.
+                    self.view.set_notice("");
+                    self.apply_inspection(id, loaded.inspection);
+                    // Re-read summary if `apply_inspection` recorded a legacy attachment flag.
+                    if let Some(fresh_summary) = self.archive()?.live_summary(id)? {
+                        loaded.detail.summary = fresh_summary;
+                    }
+                    if self.security.view(&loaded.detail).is_none() {
+                        self.security.reset();
+                    }
+                    if self.reader_view_dirty || self.security.view(&loaded.detail).is_some() {
+                        self.prepare_reader(&loaded.detail)?;
+                    } else {
+                        match loaded.document {
+                            crate::reader_worker::PreparedDocument::Native(pages) => {
+                                self.documents.replace(pages);
+                                self.plain_url.clear();
+                                self.html_url.clear();
+                            },
+                            crate::reader_worker::PreparedDocument::Webkit {
+                                plain_url,
+                                html_url,
+                            } => {
+                                self.plain_url = plain_url;
+                                self.html_url = html_url;
+                                self.documents.replace(Default::default());
+                            },
+                        }
+                        self.reader_revision = loaded.revision;
+                    }
+                    self.reader_view_dirty = false;
+                    let security = match loaded.original {
+                        Some(raw) => self.start_security_with(&loaded.detail, false, raw),
+                        None => self.start_security(&loaded.detail, false),
+                    };
+                    if let Err(error) = security {
+                        tracing::warn!(error = %error, "security check did not start");
+                    }
+                    self.selected = Some(loaded.detail);
+                    self.reader_links = loaded.links;
+                    self.auto_load_images();
+                    self.reader_images.clear();
+                },
+                Err(error) => {
+                    self.view.set_notice("");
+                    self.error = error;
+                },
+            }
+        }
+        Ok(changed)
+    }
+
     fn index_pending(&mut self) -> Result<bool> {
-        let (Some(archive), Some(index)) = (&self.archive, &mut self.index) else {
+        let (Some(archive), Some(index), Some(writer)) =
+            (&self.archive, &mut self.index, &self.writer_handle)
+        else {
             return Ok(false);
         };
         // A failed journal acknowledgment can still follow a successful index
         // commit, so discard the cached match set on errors as well.
-        let result = crate::local::index_batch(&self.root, archive, index);
+        let result = crate::local::index_batch_with_writer(&self.root, archive, writer, index);
         if !matches!(result, Ok(false)) {
             self.prepared_search = None;
         }
@@ -437,7 +772,9 @@ impl Mail {
                 .archive()?
                 .live_summary(id)?
                 .is_some_and(|summary| summary.unread);
-            self.archive_mut()?.set_flag(id, "seen", true)?;
+            self.write_high("select_mark_read", move |archive| {
+                archive.set_flag(id, "seen", true)
+            })?;
             self.flush_messages(&[id])?;
             if was_unread {
                 // Shown at once; the background recount confirms it.
@@ -445,6 +782,75 @@ impl Mail {
             }
         }
         laps.lap("mark read");
+        if self.reader_worker.is_some() {
+            let mut summary = self
+                .page
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .cloned()
+                .or_else(|| {
+                    self.archive
+                        .as_ref()
+                        .and_then(|a| a.live_summary(id).ok())
+                        .flatten()
+                })
+                .context("Message not found")?;
+            if self.preferences.mark_read {
+                summary.unread = false;
+            }
+            if self
+                .selected
+                .as_ref()
+                .is_none_or(|current| current.summary.id != id)
+            {
+                self.image_state.reset();
+                self.reset_reader_view();
+                self.attachments.clear();
+                self.attachment_message = None;
+                self.reader_links = Default::default();
+                self.reader_images.clear();
+                self.security.reset();
+            }
+            self.view.set_notice("Loading message…");
+            self.selected = Some(MailDetail {
+                summary,
+                text: String::new(),
+                html: None,
+                blob: String::new(),
+                rfc_message_id: None,
+                header_date: None,
+                received_at: None,
+            });
+            self.reader_generation = self.reader_generation.wrapping_add(1);
+            self.reader_view_dirty = false;
+            let revision = self.reader_revision.wrapping_add(1);
+            let request = crate::reader_worker::ReaderRequest {
+                generation: self.reader_generation,
+                id,
+                renderer: self.preferences.reader_renderer,
+                font: self.reader_font(),
+                reader_dir: self.reader_dir.as_ref().map(|dir| dir.path().to_owned()),
+                revision,
+                search_terms: self.search_terms(),
+            };
+            let dispatched = self
+                .reader_worker
+                .as_ref()
+                .is_some_and(|worker| worker.request(request));
+            if dispatched {
+                laps.lap("dispatch reader");
+                if anchor {
+                    if self.anchor != Some(id) {
+                        self.related_before = None;
+                    }
+                    self.anchor = Some(id);
+                }
+                return self.refresh();
+            }
+            tracing::warn!("reader worker stopped; loading inline");
+            self.reader_worker = None;
+        }
         let detail = self.archive()?.detail(id)?;
         laps.lap("detail");
         let shown = self.security.view(&detail);
@@ -491,6 +897,11 @@ impl Mail {
     }
 
     fn clear_reader(&mut self) {
+        self.reader_generation = self.reader_generation.wrapping_add(1);
+        self.reader_view_dirty = false;
+        if let Some(worker) = &self.reader_worker {
+            worker.cancel(self.reader_generation);
+        }
         self.selected = None;
         self.image_state.reset();
         self.reset_reader_view();
@@ -642,6 +1053,12 @@ impl Mail {
         snapshot["sync_active"] = json!(self.workers.active());
         snapshot["account_sync_status"] = json!(self.workers.details());
         snapshot["sync_schedule"] = json!(self.workers.label());
+        snapshot["write_generation"] = json!(
+            self.writer_handle
+                .as_ref()
+                .map_or(0, ArchiveWriterHandle::generation)
+        );
+        snapshot["snapshot_seq"] = json!(self.snapshot_seq);
         snapshot["saved_searches"] = json!(saved_searches);
         snapshot["people"] = json!(self.people);
         snapshot["active_saved_search"] = json!(self.active_saved_search);
@@ -731,6 +1148,8 @@ impl Mail {
 
     fn publish(&mut self, host: &Handle) -> Result<()> {
         let mut laps = crate::perf::Laps::new("publish");
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        self.push_sync_slice();
         let snapshot = self.snapshot()?;
         laps.lap("snapshot");
         host.publish_json(&snapshot);
@@ -830,31 +1249,38 @@ impl Mail {
             moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), raw)?
                 .message_id
         };
-        let archive = self.archive_mut()?;
-        let id = match source {
+        let draft_for_queue = draft.clone();
+        let account_owned = account.to_owned();
+        let recipients_owned = recipients.to_vec();
+        let id = self.write_high("queue_outbox", move |archive| match source {
             QueueSource::SavedDraft { approval } => archive.queue_saved_draft(
-                &draft,
-                account,
+                &draft_for_queue,
+                &account_owned,
                 &blob,
-                recipients,
+                &recipients_owned,
                 message_id.as_deref(),
                 approval,
-            )?,
+            ),
             QueueSource::CalendarReply => archive.queue_with_message_id(
-                &draft,
-                account,
+                &draft_for_queue,
+                &account_owned,
                 &blob,
-                recipients,
+                &recipients_owned,
                 message_id.as_deref(),
-            )?,
-        };
+            ),
+        })?;
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
             self.draft = None;
         }
         self.outbox_before = None;
         self.outbox_history.clear();
         if send {
-            self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
+            let writer = self.writer_handle()?;
+            self.launch(move |root, _| {
+                Ok(moonmail_network::send_queued_with_writer(
+                    &root, id, writer,
+                )?)
+            })?;
         } else {
             self.status = "Queued locally. Open Outbox to send, edit, or cancel.".into();
         }
@@ -944,25 +1370,28 @@ impl Mail {
                     self.job.is_none(),
                     "Wait for the current Sync before retrying"
                 );
-                self.archive()?.retry_draft_upload(&text("message_id"))?;
+                let message_id = text("message_id");
+                self.write_high("retry_draft_upload", move |archive| {
+                    archive.retry_draft_upload(&message_id)
+                })?;
             },
             "expunge_dismiss" => {
-                self.archive_mut()?.finish_expunge(
-                    message
-                        .get("id")
-                        .and_then(Data::as_i64)
-                        .context("Missing operation")?,
-                    "dismissed",
-                )?;
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Missing operation")?;
+                self.write_high("expunge_dismiss", move |archive| {
+                    archive.finish_expunge(id, "dismissed")
+                })?;
             },
             "expunge_retry" => {
-                self.archive_mut()?.finish_expunge(
-                    message
-                        .get("id")
-                        .and_then(Data::as_i64)
-                        .context("Missing operation")?,
-                    "queued",
-                )?;
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Missing operation")?;
+                self.write_high("expunge_retry", move |archive| {
+                    archive.finish_expunge(id, "queued")
+                })?;
             },
             "folder_create" | "folder_rename" | "folder_delete" | "folder_cancel"
             | "folder_dismiss" => self.handle_folder_edit(&action, &message)?,
@@ -979,19 +1408,21 @@ impl Mail {
                 if let Some(expected) = message.get("id").and_then(Data::as_i64) {
                     anyhow::ensure!(expected == id.0 as i64, "Thread selection changed");
                 }
-                let count = self
-                    .archive_mut()?
-                    .set_thread_seen(id, action == "thread_read")?;
+                let seen = action == "thread_read";
+                let count = self.write_high("set_thread_seen", move |archive| {
+                    archive.set_thread_seen(id, seen)
+                })?;
                 self.flush_messages(&[id])?;
-                self.selected = Some(self.archive()?.detail(id)?);
+                let updated = self.archive()?.live_summary(id)?;
+                if let (Some(detail), Some(summary)) = (&mut self.selected, updated)
+                    && detail.summary.id == id
+                {
+                    detail.summary = summary;
+                }
                 self.refresh()?;
                 self.status = format!(
                     "{count} thread messages marked {} across all folders",
-                    if action == "thread_read" {
-                        "read"
-                    } else {
-                        "unread"
-                    }
+                    if seen { "read" } else { "unread" }
                 );
             },
             "selection_flag" => {
@@ -1001,13 +1432,20 @@ impl Mail {
                     .get("value")
                     .and_then(Data::as_bool)
                     .context("Choose a flag value")?;
-                let count = self.archive_mut()?.set_flags(&ids, &text("kind"), value)?;
+                let kind = text("kind");
+                let ids_for_write = ids.clone();
+                let count = self.write_high("selection_flag", move |archive| {
+                    archive.set_flags(&ids_for_write, &kind, value)
+                })?;
                 self.flush_messages(&ids)?;
                 self.refresh()?;
                 // Refresh displayed flags without turning an explicit unread
                 // command back into a read through reader-selection side effects.
-                if let Some(detail) = &self.selected {
-                    self.selected = Some(self.archive()?.detail(detail.summary.id)?);
+                if let Some(selected_id) = self.selected.as_ref().map(|d| d.summary.id) {
+                    let updated = self.archive()?.live_summary(selected_id)?;
+                    if let (Some(detail), Some(summary)) = (&mut self.selected, updated) {
+                        detail.summary = summary;
+                    }
                 }
                 self.status = format!("Updated {count} selected message(s)");
             },
@@ -1053,14 +1491,17 @@ impl Mail {
                 };
                 let source = self.query.mailbox;
                 let copying = action == "choose_copy" || action == "copy_messages";
-                let count = if self.query.unified_inbox {
-                    self.archive_mut()?
-                        .queue_inbox_transfers(&ids, target, copying)?
-                } else if copying {
-                    self.archive_mut()?.queue_copies(&ids, source, target)?
-                } else {
-                    self.archive_mut()?.queue_moves(&ids, source, target)?
-                };
+                let unified_inbox = self.query.unified_inbox;
+                let ids_for_write = ids.clone();
+                let count = self.write_high("queue_transfers", move |archive| {
+                    if unified_inbox {
+                        archive.queue_inbox_transfers(&ids_for_write, target, copying)
+                    } else if copying {
+                        archive.queue_copies(&ids_for_write, source, target)
+                    } else {
+                        archive.queue_moves(&ids_for_write, source, target)
+                    }
+                })?;
                 self.flush_messages(&ids)?;
                 self.checked.clear();
                 self.refresh()?;
@@ -1089,7 +1530,9 @@ impl Mail {
                             .any(|folder| folder.id == id && folder.account == account),
                     "Choose a folder on a connected IMAP account"
                 );
-                self.archive()?.set_sync_enabled(id, enabled)?;
+                self.write_high("folder_sync", move |archive| {
+                    archive.set_sync_enabled(id, enabled)
+                })?;
                 self.workers.flush(&account);
                 self.refresh()?;
             },
@@ -1107,7 +1550,9 @@ impl Mail {
                     "default" => None,
                     _ => bail!("Choose Archive, Trash, Sent, Junk, or server default"),
                 };
-                self.archive_mut()?.set_mailbox_role(id, role)?;
+                self.write_high("folder_role", move |archive| {
+                    archive.set_mailbox_role(id, role)
+                })?;
                 self.status = "Folder role saved".into();
             },
             "cancel_move" | "dismiss_move" => {
@@ -1115,11 +1560,14 @@ impl Mail {
                     .get("id")
                     .and_then(Data::as_i64)
                     .context("Choose a mail operation")?;
-                if action == "cancel_move" {
-                    self.archive()?.cancel_move(id)?;
-                } else {
-                    self.archive()?.dismiss_unknown_move(id)?;
-                }
+                let cancel = action == "cancel_move";
+                self.write_high("move_operation_update", move |archive| {
+                    if cancel {
+                        archive.cancel_move(id)
+                    } else {
+                        archive.dismiss_unknown_move(id)
+                    }
+                })?;
                 self.status = "Mail operation updated".into();
             },
             "fonts_load" => {
@@ -1290,6 +1738,7 @@ impl Mail {
                         .any(|row| row.id == id && row.thread_count > 1)
                         && self.expanded.remove(&id).is_none()
                     {
+                        self.ensure_prepared_search()?;
                         self.expanded.insert(id, None);
                     }
                 }
@@ -1469,13 +1918,17 @@ impl Mail {
                     } else {
                         false
                     };
-                    self.archive_mut()?.set_flag(
-                        id,
-                        if action == "star" { "flagged" } else { "seen" },
-                        value,
-                    )?;
+                    let kind = if action == "star" { "flagged" } else { "seen" };
+                    self.write_high("toggle_flag", move |archive| {
+                        archive.set_flag(id, kind, value)
+                    })?;
                     self.flush_messages(&[id])?;
-                    self.selected = Some(self.archive()?.detail(id)?);
+                    let updated = self.archive()?.live_summary(id)?;
+                    if let (Some(detail), Some(summary)) = (&mut self.selected, updated)
+                        && detail.summary.id == id
+                    {
+                        detail.summary = summary;
+                    }
                     self.refresh()?;
                 }
             },
@@ -1532,7 +1985,12 @@ impl Mail {
                     .get("id")
                     .and_then(Data::as_i64)
                     .context("Missing outbox id")?;
-                self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    Ok(moonmail_network::send_queued_with_writer(
+                        &root, id, writer,
+                    )?)
+                })?;
             },
             "sync" => {
                 self.start_sync()?;
@@ -1575,23 +2033,32 @@ impl Mail {
                 };
                 anyhow::ensure!(paths.len() == 1, "Choose one Maildir root");
                 let path = PathBuf::from(paths[0].as_str().context("Invalid Maildir path")?);
-                self.launch(move |root, _| crate::live_maildir::attach(&root, &path))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    crate::live_maildir::attach_with_writer(&root, &path, &writer)
+                })?;
                 self.status = "Connecting live Maildir…".into();
             },
             "msgvault_remove" => {
                 let account = text("account");
-                self.launch(move |root, _| {
-                    Archive::open(&root)?.remove_msgvault(&account)?;
+                let writer = self.writer_handle()?;
+                self.launch(move |_, _| {
+                    writer.write_high_labeled("remove_msgvault", move |archive| {
+                        archive.remove_msgvault(&account)
+                    })?;
                     Ok(())
                 })?;
                 self.status = "Removing msgvault account…".into();
             },
             "msgvault_restore" => {
-                self.launch(move |root, _| {
-                    Archive::open(&root)?.forget_removed_msgvault()?;
+                let writer = self.writer_handle()?;
+                self.launch(move |_, _| {
+                    writer.write_high_labeled("forget_removed_msgvault", |archive| {
+                        archive.forget_removed_msgvault()
+                    })?;
                     let database = crate::msgvault::locate()
                         .context("No msgvault archive found in $MSGVAULT_HOME or ~/.msgvault")?;
-                    crate::msgvault::detect(&root, &database)?;
+                    crate::msgvault::detect_with_writer(&database, &writer)?;
                     Ok(())
                 })?;
                 self.status = "Looking for msgvault accounts…".into();
@@ -1602,14 +2069,16 @@ impl Mail {
                 };
                 anyhow::ensure!(paths.len() == 1, "Choose one mail source");
                 let path = PathBuf::from(paths[0].as_str().context("Invalid import path")?);
+                let writer = self.writer_handle()?;
                 self.launch(move |root, _| {
-                    crate::mail_import::from_path(&path, &root)?;
+                    crate::mail_import::from_path_with_writer(&path, &root, writer)?;
                     Ok(())
                 })?;
                 self.status = "Importing local mail…".into();
             },
             "reindex" => {
-                self.archive()?.reset_index()?;
+                self.write_high("reindex", |archive| archive.reset_index())?;
+                self.wake_background_workers();
                 self.status = "Rebuilding search in bounded batches…".into();
             },
             _ => {},
@@ -1622,22 +2091,35 @@ impl Mail {
 impl Mail {
     fn start_maildir(&mut self) -> Result<()> {
         if self.maildir.is_none() && !self.archive()?.maildir_accounts()?.is_empty() {
-            self.maildir = Some(crate::live_maildir::Worker::start(self.root.clone())?);
+            self.maildir = Some(crate::live_maildir::Worker::start(
+                self.root.clone(),
+                self.writer_handle()?,
+            )?);
         }
         if self.msgvault.is_none() && !self.archive()?.msgvault_accounts()?.is_empty() {
-            self.msgvault = Some(crate::msgvault::Worker::start(self.root.clone())?);
+            self.msgvault = Some(crate::msgvault::Worker::start(
+                self.root.clone(),
+                self.writer_handle()?,
+            )?);
         }
         Ok(())
     }
 
     fn initialize(&mut self) -> Result<()> {
-        let archive = Archive::open(&self.root)?;
+        // Start the single in-process prioritized ArchiveWriter thread first
+        // (runs schema migrations before returning), then open provider:mail's
+        // own Archive connection strictly read-only (with TEMP search tables).
+        let writer = ArchiveWriter::start(&self.root)?;
+        let handle = writer.handle();
+        let archive = Archive::open_read_only_searchable(&self.root)?;
         self.preferences = crate::fonts::Preferences::load(&self.root)?;
 
         self.query.threaded = self.preferences.threaded;
-        self.index = Some(crate::local::open_index(&self.root, &archive)?);
+        self.index = Some(crate::local::open_index_with_writer(&self.root, &handle)?);
         self.boxes.styles = crate::mailbox_styles::Styles::load(&self.root)?;
         self.draft = archive.latest_draft()?;
+        self.writer_handle = Some(handle);
+        self.writer = Some(writer);
         self.archive = Some(archive);
         #[cfg(not(test))]
         self.start_background();
@@ -1661,6 +2143,37 @@ impl Mail {
             self.error = format!("Could not restore calendar source: {error:#}");
         }
         Ok(())
+    }
+}
+
+impl Drop for Mail {
+    /// Ensure Cmd-Q / provider teardown finishes immediately:
+    /// 1. Signal and detach all network/sync/indexing/background workers first so
+    ///    nothing blocks on IMAP IDLE, HTTP sockets, or 256-blob FTS5 batches.
+    /// 2. Close `provider:mail`'s own read-only SQLite handles before checkpointing.
+    /// 3. Drain any queued interactive `write_high` mutations and run a zero-wait
+    ///    WAL checkpoint on `ArchiveWriter`, bounded to 50 ms total.
+    fn drop(&mut self) {
+        self.workers.stop_and_detach();
+        self.maildir = None;
+        self.msgvault = None;
+        self.job = None;
+        self.discovery_job = None;
+        if let Some(worker) = self.reader_worker.take() {
+            worker.cancel(u64::MAX);
+        }
+        if let Some(worker) = self.background.take() {
+            worker.cancel_search(u64::MAX);
+        }
+        if let Some(mut indexer) = self.search_indexer.take() {
+            indexer.stop_and_detach();
+        }
+        self.archive = None;
+        self.index = None;
+        self.writer_handle = None;
+        if let Some(mut writer) = self.writer.take() {
+            writer.shutdown_fast(std::time::Duration::from_millis(50));
+        }
     }
 }
 
@@ -1768,6 +2281,7 @@ impl Native for Mail {
             true
         });
         let mut done = false;
+        let mut sync_changed = false;
         if let Some(receiver) = &self.discovery_job {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1797,6 +2311,7 @@ impl Native for Mail {
                             self.error =
                                 "Network worker stopped unexpectedly; use Sync to retry".into();
                             other_changed = true;
+                            sync_changed = true;
                             done = true;
                         }
                         break;
@@ -1805,7 +2320,10 @@ impl Native for Mail {
                 match event {
                     Event::Progress(status) => {
                         self.status = status;
-                        other_changed = true;
+                        sync_changed = true;
+                        if self.sync_slice.is_none() {
+                            other_changed = true;
+                        }
                     },
                     Event::CertificateRefused => {
                         self.certificates.refused();
@@ -1816,6 +2334,7 @@ impl Native for Mail {
                         other_changed = true;
                     },
                     Event::Done(result) => {
+                        sync_changed = true;
                         done = true;
                         match result {
                             Ok(()) => self.status = "Operation completed".into(),
@@ -1833,6 +2352,7 @@ impl Native for Mail {
         }
         if done {
             self.job = None;
+            sync_changed = true;
             if let Err(error) = self.configure_workers().and_then(|()| self.start_maildir()) {
                 self.error = format!("{error:#}");
                 other_changed = true;
@@ -1843,6 +2363,7 @@ impl Native for Mail {
             for event in worker.events.try_iter() {
                 mail_changed = true;
                 maildir_changed = true;
+                sync_changed = true;
                 self.prepared_search = None;
                 match event {
                     Ok(()) => {
@@ -1860,18 +2381,29 @@ impl Native for Mail {
         }
         if let Some(worker) = &self.msgvault {
             for event in worker.events.try_iter() {
-                mail_changed = true;
-                maildir_changed = true;
-                self.prepared_search = None;
                 match event {
-                    crate::msgvault::Event::Progress(status) => self.status = status,
+                    crate::msgvault::Event::Progress(status) => {
+                        self.status = status;
+                        sync_changed = true;
+                        if self.sync_slice.is_none() {
+                            other_changed = true;
+                        }
+                    },
                     crate::msgvault::Event::Updated => {
+                        mail_changed = true;
+                        maildir_changed = true;
+                        sync_changed = true;
+                        self.prepared_search = None;
                         if self.status == "Retrying msgvault" {
                             self.error.clear();
                         }
                         self.status = "msgvault mirrored".into();
                     },
                     crate::msgvault::Event::Failed(error) => {
+                        mail_changed = true;
+                        maildir_changed = true;
+                        sync_changed = true;
+                        self.prepared_search = None;
                         self.status = "Retrying msgvault".into();
                         self.error = error;
                     },
@@ -1895,6 +2427,9 @@ impl Native for Mail {
             mail_changed |= outside;
             maildir_changed |= outside;
         }
+        if maildir_changed {
+            self.wake_background_workers();
+        }
         if maildir_changed
             && let Some(selected) = &mut self.selected
             && let Some(archive) = &self.archive
@@ -1913,25 +2448,36 @@ impl Native for Mail {
         }
         if run_slow {
             match self.poll_workers() {
-                Ok(started) => mail_changed |= started,
+                Ok(true) => {
+                    sync_changed = true;
+                    if self.sync_slice.is_none() {
+                        other_changed = true;
+                    }
+                },
+                Ok(false) => {},
                 Err(error) => {
                     self.error = format!("{error:#}");
                     other_changed = true;
                 },
             }
-            match self.index_pending() {
-                Ok(indexed) => {
-                    // Background FTS5 indexing only affects the UI when a search is active.
-                    if indexed
-                        && (!self.search.trim().is_empty() || self.active_saved_search.is_some())
-                    {
-                        mail_changed = true;
-                    }
-                },
-                Err(error) => {
-                    self.error = format!("{error:#}");
-                    other_changed = true;
-                },
+            if self.search_indexer.is_some() {
+                mail_changed |= self.poll_search_indexer();
+            } else {
+                match self.index_pending() {
+                    Ok(indexed) => {
+                        // Background FTS5 indexing only affects the UI when a search is active.
+                        if indexed
+                            && (!self.search.trim().is_empty()
+                                || self.active_saved_search.is_some())
+                        {
+                            mail_changed = true;
+                        }
+                    },
+                    Err(error) => {
+                        self.error = format!("{error:#}");
+                        other_changed = true;
+                    },
+                }
             }
             match self.mailbox_tick() {
                 Ok(counted) => mail_changed |= counted,
@@ -1943,6 +2489,10 @@ impl Native for Mail {
         }
         // Completed background reads update published state without scheduling the same reads again.
         other_changed |= self.poll_background().unwrap_or_else(|error| {
+            self.error = format!("{error:#}");
+            true
+        });
+        other_changed |= self.poll_reader().unwrap_or_else(|error| {
             self.error = format!("{error:#}");
             true
         });
@@ -1983,6 +2533,9 @@ impl Native for Mail {
             }
         } else if calendar_changed && let Err(error) = self.publish_calendar(host) {
             host.fail(format!("{error:#}"));
+        }
+        if sync_changed {
+            self.push_sync_slice();
         }
         if run_slow {
             if let Err(error) = self.publish_badges(host) {

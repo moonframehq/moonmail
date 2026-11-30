@@ -140,7 +140,9 @@ impl Mail {
                         .is_some_and(|identity| identity.is_default),
                 };
                 moonmail_network::validate_identity(&identity)?;
-                self.archive_mut()?.save_identity(&identity)?;
+                self.write_high("save_identity", move |archive| {
+                    archive.save_identity(&identity)
+                })?;
                 if id == self.identity_new_id {
                     self.identity_new_id = uuid::Uuid::new_v4().to_string();
                 }
@@ -150,9 +152,15 @@ impl Mail {
             "identity_default" => {
                 let mut identity = self.archive()?.identity(&account, &id)?;
                 identity.is_default = true;
-                self.archive_mut()?.save_identity(&identity)?;
+                self.write_high("save_identity", move |archive| {
+                    archive.save_identity(&identity)
+                })?;
             },
-            "identity_delete" => self.archive()?.delete_identity(&account, &id)?,
+            "identity_delete" => {
+                self.write_high("delete_identity", move |archive| {
+                    archive.delete_identity(&account, &id)
+                })?;
+            },
             _ => {},
         }
         Ok(())

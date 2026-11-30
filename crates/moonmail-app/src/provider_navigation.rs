@@ -5,6 +5,7 @@ impl Mail {
     /// scope. Unread filtering happens after grouping, so group cursors and
     /// representatives cannot change merely because an unread child is hidden.
     pub(super) fn seek_message(&mut self, up: bool, unread: bool) -> Result<()> {
+        self.ensure_prepared_search()?;
         let mut scope = self.query.clone();
         scope.before = None;
         scope.threaded |= !unread;
@@ -93,6 +94,7 @@ impl Mail {
         if self.query.before.is_none() {
             return Ok(false);
         }
+        self.ensure_prepared_search()?;
         let mut reverse = self.query.clone();
         reverse.ascending = !reverse.ascending;
         reverse.before = self.page.first.clone().or(self.query.before.clone());
@@ -129,7 +131,16 @@ impl Mail {
             Some(index) if up && index > 0 => visible.get(index - 1).copied(),
             Some(index) if !up && index + 1 < visible.len() => visible.get(index + 1).copied(),
             Some(_) if up && self.previous_page()? => self.page.rows.last().map(|row| row.id),
-            Some(_) if !up && self.next_page()? => self.page.rows.first().map(|row| row.id),
+            Some(_) if !up => {
+                if self.query.search_matches && self.background.is_some() {
+                    self.ensure_prepared_search()?;
+                }
+                if self.next_page()? {
+                    self.page.rows.first().map(|row| row.id)
+                } else {
+                    None
+                }
+            },
             None => if up { visible.last() } else { visible.first() }.copied(),
             _ => None,
         };

@@ -1,29 +1,42 @@
-//! Display-only queries on connection-owning workers. List counts, sidebar
-//! folder counts, the Correspondence page and the List-Id backfill can each
-//! take hundreds of milliseconds on a large archive; they run here so
-//! selecting a message never waits for them. Correspondence has a thread of
-//! its own so it never queues behind a count. Results reach the provider on
-//! its next tick.
+//! Display-only queries, interactive search reads, smart mailbox counts, and
+//! List-Id backfills on dedicated connection-owning workers.
+//!
+//! - `moonmail-queries` owns a pure read-only [`Archive`] for folder and scope counts.
+//! - `moonmail-related` owns a pure read-only [`Archive`] for Correspondence and Reply Thread pages.
+//! - `moonmail-search-reader` owns a searchable read-only [`Archive`] + read-only [`SqliteIndex`]
+//!   for interactive search queries with latest-query-wins cancellation.
+//! - `moonmail-smart-counts` owns a searchable read-only [`Archive`] + read-only [`SqliteIndex`]
+//!   for saved search counts, publishing updates only on change.
+//! - `moonmail-backfill` (`BackfillWorker`) owns its own thread for List-Id backfill so counts
+//!   and navigation never queue behind blob scans or backfill commits.
 use {
     moonmail_core::{
-        BlobStore, MailQuery, MailRepository, Mailbox, RelatedPage, RelatedQuery, ViewFilter,
+        BlobStore, MailPage, MailPredicate, MailQuery, MailRepository, Mailbox, RelatedPage,
+        RelatedQuery, ViewFilter,
     },
-    moonmail_store::{Archive, FileBlobs, ScopeCount},
+    moonmail_search::SqliteIndex,
+    moonmail_store::{Archive, ArchiveWriterHandle, FileBlobs, ScopeCount},
     std::{
-        path::PathBuf,
-        sync::mpsc::{self, RecvTimeoutError},
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+            mpsc::{self, RecvTimeoutError},
+        },
         time::{Duration, Instant},
     },
 };
 
-/// Pause between List-Id backfill batches. Each batch's commit looks like an
-/// outside change to the provider, which refreshes the window, so batches
-/// stay rare; a request still wakes the worker at once.
+/// Pause between List-Id backfill batches.
 const BACKFILL_PAUSE: Duration = Duration::from_secs(1);
-/// Time spent reading blobs per batch, so a waiting request is not delayed long.
+/// Idle poll when backfill has caught up; a wake signal interrupts immediately.
+const BACKFILL_IDLE_POLL: Duration = Duration::from_secs(15);
+/// Time spent reading blobs per batch, so a waiting stop is not delayed long.
 const BACKFILL_BUDGET: Duration = Duration::from_millis(250);
 /// Most messages considered per batch.
 const BACKFILL_BATCH: usize = 500;
+/// Smart mailbox counts re-run their searches at most this often unless woken.
+const SMART_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct CountRequest {
     pub generation: u64,
@@ -32,9 +45,17 @@ pub(super) struct CountRequest {
     pub flagged: bool,
 }
 
+pub(super) struct SearchRequest {
+    pub generation: u64,
+    pub predicate: MailPredicate,
+    pub query: MailQuery,
+    pub limit: usize,
+    pub retarget_reader: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
-    pub scope: ScopeCount,
+    pub scope: Option<ScopeCount>,
     pub all: ScopeCount,
     pub flagged: ScopeCount,
 }
@@ -57,12 +78,20 @@ pub(super) enum Reply {
         generation: u64,
         result: Result<RelatedPage, String>,
     },
+    /// Interactive search page and matching scope count from `moonmail-search-reader`.
+    Search {
+        generation: u64,
+        retarget_reader: bool,
+        result: Result<(MailPage, ScopeCount), String>,
+    },
     /// The sidebar's folders with their counts, sent before the slower
     /// list counts of the same request.
     Folders {
         generation: u64,
         result: Result<Vec<Mailbox>, String>,
     },
+    /// Saved search counts, sent only when the values changed.
+    SmartCounts(Vec<(i64, ScopeCount)>),
     /// Another List-Id backfill batch was recorded.
     ListsBackfilled,
 }
@@ -70,25 +99,66 @@ pub(super) enum Reply {
 pub(super) struct Worker {
     queries: mpsc::Sender<Request>,
     related: mpsc::Sender<(u64, RelatedQuery)>,
+    search: mpsc::Sender<SearchRequest>,
+    search_latest: Arc<AtomicU64>,
+    smart: mpsc::Sender<()>,
+    backfill: mpsc::Sender<()>,
     pub replies: mpsc::Receiver<Reply>,
 }
 
 impl Worker {
-    pub fn start(root: PathBuf) -> std::io::Result<Self> {
+    pub fn start(root: PathBuf, writer: ArchiveWriterHandle) -> std::io::Result<Self> {
         let (queries, query_inbox) = mpsc::channel();
         let (related, related_inbox) = mpsc::channel();
+        let (search, search_inbox) = mpsc::channel();
+        let (smart, smart_inbox) = mpsc::channel();
+        let (backfill, backfill_inbox) = mpsc::channel();
         let (outbox, replies) = mpsc::channel();
+        let search_latest = Arc::new(AtomicU64::new(0));
+
         let related_outbox = outbox.clone();
         let related_root = root.clone();
         std::thread::Builder::new()
             .name("moonmail-related".into())
             .spawn(move || run_related(&related_root, &related_inbox, &related_outbox))?;
+
+        let query_outbox = outbox.clone();
+        let query_root = root.clone();
         std::thread::Builder::new()
             .name("moonmail-queries".into())
-            .spawn(move || run(&root, &query_inbox, &outbox))?;
+            .spawn(move || run_queries(&query_root, &query_inbox, &query_outbox))?;
+
+        let search_outbox = outbox.clone();
+        let search_root = root.clone();
+        let search_latest_worker = Arc::clone(&search_latest);
+        std::thread::Builder::new()
+            .name("moonmail-search-reader".into())
+            .spawn(move || {
+                run_search_reader(
+                    &search_root,
+                    &search_inbox,
+                    &search_outbox,
+                    &search_latest_worker,
+                );
+            })?;
+
+        let smart_outbox = outbox.clone();
+        let smart_root = root.clone();
+        std::thread::Builder::new()
+            .name("moonmail-smart-counts".into())
+            .spawn(move || run_smart_counts(&smart_root, &smart_inbox, &smart_outbox))?;
+
+        std::thread::Builder::new()
+            .name("moonmail-backfill".into())
+            .spawn(move || run_backfill(&root, writer, &backfill_inbox, &outbox))?;
+
         Ok(Self {
             queries,
             related,
+            search,
+            search_latest,
+            smart,
+            backfill,
             replies,
         })
     }
@@ -102,13 +172,36 @@ impl Worker {
             request => self.queries.send(request).is_ok(),
         }
     }
+
+    /// Dispatch an interactive search query to `moonmail-search-reader` with
+    /// latest-query-wins cancellation.
+    pub fn search(&self, request: SearchRequest) -> bool {
+        self.search_latest
+            .store(request.generation, Ordering::Release);
+        self.search.send(request).is_ok()
+    }
+
+    /// Cancel any in-flight search request older than `generation`.
+    pub fn cancel_search(&self, generation: u64) {
+        self.search_latest.store(generation, Ordering::Release);
+    }
+
+    /// Ask the smart counts thread to recompute saved search counts soon.
+    pub fn wake_smart_counts(&self) {
+        let _ = self.smart.send(());
+    }
+
+    /// Ask the List-Id backfill thread to check for newly ingested messages.
+    pub fn wake_backfill(&self) {
+        let _ = self.backfill.send(());
+    }
 }
 
-fn open(root: &PathBuf, what: &str) -> Option<Archive> {
-    match Archive::open(root) {
+fn open_read_only(root: &Path, what: &str) -> Option<Archive> {
+    match Archive::open_read_only(root) {
         Ok(archive) => Some(archive),
         Err(error) => {
-            tracing::warn!(%error, worker = what, "query worker could not open the archive");
+            tracing::warn!(%error, worker = what, "query worker could not open read-only archive");
             None
         },
     }
@@ -116,11 +209,11 @@ fn open(root: &PathBuf, what: &str) -> Option<Archive> {
 
 /// Correspondence and Reply Thread pages, latest request only.
 fn run_related(
-    root: &PathBuf,
+    root: &Path,
     inbox: &mpsc::Receiver<(u64, RelatedQuery)>,
     outbox: &mpsc::Sender<Reply>,
 ) {
-    let Some(archive) = open(root, "related") else {
+    let Some(archive) = open_read_only(root, "related") else {
         return;
     };
     while let Ok(first) = inbox.recv() {
@@ -130,35 +223,100 @@ fn run_related(
         };
         let start = Instant::now();
         let result = archive.related_page(&query, 50).map_err(|e| e.to_string());
-        crate::perf::record("worker.related", start);
+        crate::perf::reader("worker.related", start);
         if outbox.send(Reply::Related { generation, result }).is_err() {
             return;
         }
     }
 }
 
-fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Reply>) {
-    let Some(mut archive) = open(root, "queries") else {
+/// Interactive search reader (`moonmail-search-reader`) owning a searchable
+/// read-only Archive (`temp.search_matches`) and a read-only `SqliteIndex`.
+/// Coalesces rapid typing via latest-query-wins and cancels stale work early.
+fn run_search_reader(
+    root: &Path,
+    inbox: &mpsc::Receiver<SearchRequest>,
+    outbox: &mpsc::Sender<Reply>,
+    latest: &AtomicU64,
+) {
+    let mut archive = match Archive::open_read_only_searchable(root) {
+        Ok(archive) => archive,
+        Err(error) => {
+            tracing::warn!(%error, "search reader could not open searchable archive");
+            return;
+        },
+    };
+    let search_path = root.join("search.sqlite3");
+    let mut index: Option<SqliteIndex> = SqliteIndex::open_read_only(&search_path).ok();
+
+    while let Ok(first) = inbox.recv() {
+        let Some(request) = std::iter::once(first).chain(inbox.try_iter()).last() else {
+            continue;
+        };
+        let generation = request.generation;
+        if latest.load(Ordering::Acquire) != generation {
+            continue;
+        }
+        if index.is_none() {
+            index = SqliteIndex::open_read_only(&search_path).ok();
+        }
+        let start = Instant::now();
+        let result = match &index {
+            Some(idx) => archive
+                .prepare_predicate(idx, &request.predicate)
+                .and_then(|()| {
+                    if latest.load(Ordering::Acquire) != generation {
+                        return Ok(None);
+                    }
+                    let page = archive.page(&request.query, request.limit)?;
+                    if latest.load(Ordering::Acquire) != generation {
+                        return Ok(None);
+                    }
+                    let scope = archive.count(&request.query, super::mailboxes::COUNT_CAP)?;
+                    Ok(Some((page, scope)))
+                })
+                .map_err(|error| format!("{error:#}")),
+            None => Err("Index is starting".into()),
+        };
+        crate::perf::reader("worker.search", start);
+        match result {
+            Ok(Some(found)) => {
+                if outbox
+                    .send(Reply::Search {
+                        generation,
+                        retarget_reader: request.retarget_reader,
+                        result: Ok(found),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            },
+            Ok(None) => {},
+            Err(error) => {
+                if outbox
+                    .send(Reply::Search {
+                        generation,
+                        retarget_reader: request.retarget_reader,
+                        result: Err(error),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// Sidebar folder counts and list scope counts, strictly read-only.
+fn run_queries(root: &Path, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Reply>) {
+    let Some(archive) = open_read_only(root, "queries") else {
         return;
     };
-    let blobs = FileBlobs::new(root);
-    let mut backfill = true;
-    loop {
-        let first = if backfill {
-            match inbox.recv_timeout(BACKFILL_PAUSE) {
-                Ok(request) => Some(request),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match inbox.recv() {
-                Ok(request) => Some(request),
-                Err(_) => return,
-            }
-        };
+    while let Ok(first) = inbox.recv() {
         // Only the latest request matters: rapid clicks coalesce.
-        let counts = first
-            .into_iter()
+        let counts = std::iter::once(first)
             .chain(inbox.try_iter())
             .filter_map(|request| match request {
                 Request::Counts(request) => Some(request),
@@ -166,11 +324,10 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
                 Request::Related { .. } => None,
             })
             .last();
-        let idle = counts.is_none();
         if let Some(request) = counts {
             let start = Instant::now();
             let result = archive.mailboxes().map_err(|e| e.to_string());
-            crate::perf::record("worker.folders", start);
+            crate::perf::reader("worker.folders", start);
             let generation = request.generation;
             if outbox.send(Reply::Folders { generation, result }).is_err() {
                 return;
@@ -178,7 +335,7 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
             let start = Instant::now();
             let result =
                 count(&archive, &request.query, request.flagged).map_err(|e| e.to_string());
-            crate::perf::record("worker.counts", start);
+            crate::perf::reader("worker.counts", start);
             let generation = request.generation;
             let scope = request.scope;
             if outbox
@@ -192,19 +349,115 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
                 return;
             }
         }
-        if backfill && idle {
-            match backfill_lists(&mut archive, &blobs) {
-                Ok(true) => {
-                    if outbox.send(Reply::ListsBackfilled).is_err() {
-                        return;
+    }
+}
+
+/// Saved search counts on a dedicated read-only searchable Archive + read-only SqliteIndex.
+fn run_smart_counts(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Sender<Reply>) {
+    let mut archive = match Archive::open_read_only_searchable(root) {
+        Ok(archive) => archive,
+        Err(error) => {
+            tracing::warn!(%error, "smart counts worker could not open searchable archive");
+            return;
+        },
+    };
+    let search_path = root.join("search.sqlite3");
+    let mut index: Option<SqliteIndex> = SqliteIndex::open_read_only(&search_path).ok();
+    let mut last_sent: Option<Vec<(i64, ScopeCount)>> = None;
+
+    loop {
+        if index.is_none() {
+            index = SqliteIndex::open_read_only(&search_path).ok();
+        }
+        if let Some(index) = &index {
+            let start = Instant::now();
+            match compute_smart_counts(&mut archive, index) {
+                Ok(counts) => {
+                    crate::perf::record("worker.smart_counts", start);
+                    if last_sent.as_ref() != Some(&counts) {
+                        last_sent = Some(counts.clone());
+                        if outbox.send(Reply::SmartCounts(counts)).is_err() {
+                            return;
+                        }
                     }
                 },
-                Ok(false) => backfill = false,
                 Err(error) => {
-                    tracing::warn!(%error, "List-Id backfill stopped");
-                    backfill = false;
+                    tracing::warn!(%error, "smart mailbox counts failed");
                 },
             }
+        }
+        match inbox.recv_timeout(SMART_INTERVAL) {
+            Ok(()) => {
+                // Drain coalesced wake signals.
+                for _ in inbox.try_iter() {}
+            },
+            Err(RecvTimeoutError::Timeout) => {},
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+pub(super) fn compute_smart_counts(
+    archive: &mut Archive,
+    index: &SqliteIndex,
+) -> moonmail_store::Result<Vec<(i64, ScopeCount)>> {
+    let mut counts = Vec::new();
+    for saved in archive.saved_searches()? {
+        let counted = archive
+            .resolve_search(saved.id)
+            .map_err(anyhow::Error::from)
+            .and_then(|(_, predicate)| {
+                Ok(archive.count_predicate(index, &predicate, super::mailboxes::COUNT_CAP)?)
+            });
+        match counted {
+            Ok(count) => counts.push((saved.id, count)),
+            Err(error) => tracing::warn!(search = saved.id, %error, "smart mailbox count"),
+        }
+    }
+    Ok(counts)
+}
+
+/// Dedicated `BackfillWorker` thread for List-Id backfill.
+fn run_backfill(
+    root: &Path,
+    writer: ArchiveWriterHandle,
+    inbox: &mpsc::Receiver<()>,
+    outbox: &mpsc::Sender<Reply>,
+) {
+    let Some(reader) = open_read_only(root, "backfill") else {
+        return;
+    };
+    let blobs = FileBlobs::new(root);
+    let mut active = true;
+
+    loop {
+        let timeout = if active {
+            BACKFILL_PAUSE
+        } else {
+            BACKFILL_IDLE_POLL
+        };
+        match inbox.recv_timeout(timeout) {
+            Ok(()) => {
+                for _ in inbox.try_iter() {}
+                active = true;
+            },
+            Err(RecvTimeoutError::Timeout) => {},
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if !active {
+            continue;
+        }
+        match backfill_lists_via_writer(&reader, &writer, &blobs) {
+            Ok(true) => {
+                if outbox.send(Reply::ListsBackfilled).is_err() {
+                    return;
+                }
+            },
+            Ok(false) => active = false,
+            Err(error) => {
+                tracing::warn!(%error, "List-Id backfill paused after error");
+                active = false;
+            },
         }
     }
 }
@@ -212,7 +465,12 @@ fn run(root: &PathBuf, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Sender<Re
 fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store::Result<Counts> {
     let cap = super::mailboxes::COUNT_CAP;
     Ok(Counts {
-        scope: archive.count(query, cap)?,
+        // Search scope counts require `temp.search_matches` and come from `moonmail-search-reader`.
+        scope: if query.search_matches {
+            None
+        } else {
+            Some(archive.count(query, cap)?)
+        },
         all: archive.count(&MailQuery::default(), cap)?,
         flagged: if flagged {
             archive.count(
@@ -228,14 +486,14 @@ fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store:
     })
 }
 
-/// Index List-Id for messages stored before it existed, one bounded batch.
-/// Returns false when nothing is left.
-pub(super) fn backfill_lists(
-    archive: &mut Archive,
+/// Read pending List-Id work via `reader`, inspect blobs off-DB, and commit via `writer` (`write_low`).
+pub(super) fn backfill_lists_via_writer(
+    reader: &Archive,
+    writer: &ArchiveWriterHandle,
     blobs: &FileBlobs,
 ) -> moonmail_store::Result<bool> {
     let start = Instant::now();
-    let work = archive.list_backfill_work(BACKFILL_BATCH)?;
+    let work = reader.list_backfill_work(BACKFILL_BATCH)?;
     if work.is_empty() {
         return Ok(false);
     }
@@ -256,7 +514,9 @@ pub(super) fn backfill_lists(
         };
         batch.push((id, list));
     }
-    archive.record_list_backfill(&batch)?;
+    writer.write_low_labeled("list_backfill", move |archive| {
+        archive.record_list_backfill(&batch)
+    })?;
     crate::perf::record("worker.list_backfill", start);
     Ok(true)
 }

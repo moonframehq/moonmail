@@ -11,6 +11,8 @@ use std::{
 
 /// UI-thread work longer than this is logged as a warning.
 pub const SLOW: Duration = Duration::from_millis(16);
+/// Interactive SQLite reader queries longer than this emit a warning.
+pub const SLOW_READER: Duration = Duration::from_millis(25);
 
 /// Log a UI-thread step that began at `start`.
 pub fn ui(step: &'static str, start: Instant) -> Duration {
@@ -20,6 +22,20 @@ pub fn ui(step: &'static str, start: Instant) -> Duration {
         tracing::warn!(target: "moonmail::perf", step, ms, "slow step on the UI thread");
     } else {
         tracing::debug!(target: "moonmail::perf", step, ms);
+    }
+    elapsed
+}
+
+/// Log an interactive reader query that began at `start`. Emits a warning if
+/// it exceeds [`SLOW_READER`] (25 ms) so SQLite contention or missing indexes
+/// show up immediately in logs.
+pub fn reader(step: &'static str, start: Instant) -> Duration {
+    let elapsed = start.elapsed();
+    let ms = millis(elapsed);
+    if elapsed >= SLOW_READER {
+        tracing::warn!(target: "moonmail::perf", step, ms, "slow interactive reader query");
+    } else {
+        tracing::debug!(target: "moonmail::perf", step, ms, "reader");
     }
     elapsed
 }

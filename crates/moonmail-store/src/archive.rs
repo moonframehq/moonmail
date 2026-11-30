@@ -3,9 +3,23 @@ use {
     moonmail_core::{
         BlobStore, MessageId, MimeParser, ParsedMessage, ReplyAddresses, SearchDocument,
     },
-    rusqlite::{Connection, OptionalExtension, params},
+    rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params},
     std::{path::Path, time::Duration},
 };
+
+/// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 35;
+
+/// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalCheckpoint {
+    /// Non-zero when a reader prevented all frames from being checkpointed.
+    pub busy: i64,
+    /// Total frames currently in the WAL file.
+    pub log_frames: i64,
+    /// Frames successfully moved from the WAL back into the database file.
+    pub checkpointed_frames: i64,
+}
 
 pub struct Archive {
     pub(crate) connection: Connection,
@@ -61,6 +75,7 @@ impl StoredMime {
 enum Source<'a> {
     Regular,
     Staged,
+    StagedGeneration(i64),
     Maildir(&'a crate::MaildirLocation),
 }
 
@@ -79,34 +94,33 @@ pub struct IndexWork {
 pub(crate) fn read_transaction(
     connection: &Connection,
 ) -> rusqlite::Result<rusqlite::Transaction<'_>> {
-    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Deferred)
+    rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
 }
 
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Enable WAL mode without failing on simultaneous first-open races, where
+/// SQLite returns `SQLITE_BUSY` immediately instead of waiting `busy_timeout`.
 fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
-    // Switching a brand-new SQLite file into WAL mode can return SQLITE_BUSY
-    // immediately (bypassing busy_timeout) when two connections open it at once.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let busy = |error: &rusqlite::Error| {
-        matches!(
-            error,
-            rusqlite::Error::SqliteFailure(failure, _)
-                if matches!(
-                    failure.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-        )
-    };
     loop {
-        let result = match connection
-            .pragma_query_value::<String, _>(None, "journal_mode", |row| row.get(0))
-        {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(()),
-            Ok(_) => connection.pragma_update(None, "journal_mode", "WAL"),
-            Err(error) => Err(error),
-        };
-        match result {
+        match connection.pragma_query_value::<String, _>(None, "journal_mode", |row| row.get(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {},
+            Err(error) if is_busy(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            },
+            Err(error) => return Err(error),
+        }
+        match connection.pragma_update(None, "journal_mode", "WAL") {
             Ok(()) => return Ok(()),
-            Err(error) if busy(&error) && std::time::Instant::now() < deadline => {
+            Err(error) if is_busy(&error) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             },
             Err(error) => return Err(error),
@@ -120,17 +134,17 @@ impl Archive {
         let mut connection = Connection::open(root.as_ref().join("archive.sqlite3"))?;
         // Concurrent account writers must acquire the write reservation before
         // reading preconditions, avoiding un-retryable WAL snapshot upgrades.
-        connection.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         connection.busy_timeout(Duration::from_secs(10))?;
         enable_wal(&connection)?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let transaction = connection.transaction()?;
         let version: i64 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=35 => {},
+            1..=SCHEMA_VERSION => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -336,6 +350,94 @@ impl Archive {
         })
     }
 
+    /// Open `archive.sqlite3` strictly read-only (`SQLITE_OPEN_READ_ONLY`,
+    /// `PRAGMA query_only = ON`, and `Deferred` transactions). Skips migrations
+    /// and never acquires a write lock; fails with [`Error::Schema`] if the
+    /// database is not yet at [`SCHEMA_VERSION`].
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        let connection = Self::open_read_only_connection(root, true)?;
+        Ok(Self {
+            connection,
+            search_prepared: false,
+            search_predicate: None,
+        })
+    }
+
+    /// Open `archive.sqlite3` read-only while allowing connection-local `TEMP`
+    /// table staging (`temp.search_matches`, `temp.search_terms`,
+    /// `temp.count_terms`) for `prepare_search`, `prepare_predicate`, and
+    /// `count_predicate`.
+    ///
+    /// Does not set `PRAGMA query_only = ON` (which blocks `TEMP` writes);
+    /// `SQLITE_OPEN_READ_ONLY` guarantees `archive.sqlite3` itself can never be
+    /// written or write-locked.
+    pub fn open_read_only_searchable(root: impl AsRef<Path>) -> Result<Self> {
+        let connection = Self::open_read_only_connection(root, false)?;
+        connection.execute_batch(
+            "PRAGMA temp_store=FILE;
+             PRAGMA temp.cache_size=-2048;
+             CREATE TEMP TABLE search_matches(id INTEGER PRIMARY KEY);",
+        )?;
+        Ok(Self {
+            connection,
+            search_prepared: false,
+            search_predicate: None,
+        })
+    }
+
+    fn open_read_only_connection(root: impl AsRef<Path>, query_only: bool) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection =
+            Connection::open_with_flags(root.as_ref().join("archive.sqlite3"), flags)?;
+        connection.set_transaction_behavior(TransactionBehavior::Deferred);
+        connection.busy_timeout(Duration::from_secs(10))?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(Error::Schema(version));
+        }
+        if query_only {
+            connection.pragma_update(None, "query_only", "ON")?;
+        }
+        Ok(connection)
+    }
+
+    /// Run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` on this connection.
+    pub fn wal_checkpoint_passive(&self) -> Result<WalCheckpoint> {
+        self.wal_checkpoint("PASSIVE")
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` on this connection (clean shutdown).
+    pub fn wal_checkpoint_truncate(&self) -> Result<WalCheckpoint> {
+        self.wal_checkpoint("TRUNCATE")
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` without waiting on `busy_timeout`.
+    ///
+    /// If another reader is mid-query during app quit, returns immediately and
+    /// falls back to a non-blocking `PASSIVE` checkpoint so shutdown never
+    /// stalls for `busy_timeout`.
+    pub fn wal_checkpoint_truncate_nowait(&self) -> Result<WalCheckpoint> {
+        let _ = self.connection.busy_timeout(Duration::ZERO);
+        let result = self.wal_checkpoint("TRUNCATE");
+        let _ = self.connection.busy_timeout(Duration::from_secs(10));
+        match result {
+            Ok(cp) if cp.busy == 0 => Ok(cp),
+            Ok(_) | Err(_) => self.wal_checkpoint_passive(),
+        }
+    }
+
+    fn wal_checkpoint(&self, mode: &str) -> Result<WalCheckpoint> {
+        let sql = format!("PRAGMA wal_checkpoint({mode})");
+        let checkpoint = self.connection.query_row(&sql, [], |row| {
+            Ok(WalCheckpoint {
+                busy: row.get(0)?,
+                log_frames: row.get(1)?,
+                checkpointed_frames: row.get(2)?,
+            })
+        })?;
+        Ok(checkpoint)
+    }
+
     pub fn mailbox(&self, account: &str, name: &str) -> Result<i64> {
         self.connection.execute(
             "INSERT INTO mailboxes(account,name) VALUES (?1,?2) ON CONFLICT(account,name) DO UPDATE SET active=1",
@@ -455,6 +557,50 @@ impl Archive {
         )
     }
 
+    /// Commit an already-prepared staged message without doing blob I/O or MIME
+    /// parsing on the SQLite writer thread.
+    pub fn ingest_stored_staged(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        keywords: &[String],
+        gmail: Option<&crate::GmailMetadata>,
+    ) -> Result<MessageId> {
+        self.insert_parsed(
+            incoming,
+            &crate::keywords::normalize(keywords)?,
+            gmail,
+            Source::Staged,
+        )
+    }
+
+    /// Commit an already-prepared staged message against an explicit
+    /// `inventory_generation` without requiring connection-local `TEMP`
+    /// inventory tables on the shared writer connection.
+    pub fn ingest_stored_for_generation(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        keywords: &[String],
+        gmail: Option<&crate::GmailMetadata>,
+        generation: i64,
+    ) -> Result<MessageId> {
+        self.insert_parsed(
+            incoming,
+            &crate::keywords::normalize(keywords)?,
+            gmail,
+            Source::StagedGeneration(generation),
+        )
+    }
+
+    /// Commit an already-prepared Maildir message without doing blob I/O or MIME
+    /// parsing on the SQLite writer thread.
+    pub fn ingest_stored_maildir(
+        &mut self,
+        incoming: IncomingMessage<'_, StoredMime>,
+        location: &crate::MaildirLocation,
+    ) -> Result<MessageId> {
+        self.insert_parsed(incoming, &[], None, Source::Maildir(location))
+    }
+
     fn insert_parsed(
         &mut self,
         incoming: IncomingMessage<'_, StoredMime>,
@@ -505,17 +651,30 @@ impl Archive {
             .map(String::as_str)
             .unwrap_or(incoming.origin);
         let transaction = self.connection.transaction()?;
-        if matches!(source, Source::Staged) {
-            let current: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_scope c JOIN mailboxes m ON m.id=c.mailbox
-                JOIN sync_inventory s ON s.uid=?3 WHERE c.mailbox=?1 AND c.epoch=?2 AND c.complete=1
-                AND s.size IS NOT NULL AND c.generation=m.inventory_generation)",
-                params![incoming.mailbox, incoming.epoch, incoming.uid],
-                |row| row.get(0),
-            )?;
-            if !current {
-                return Err(Error::Invalid("Download inventory was superseded"));
-            }
+        match source {
+            Source::Staged => {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_scope c JOIN mailboxes m ON m.id=c.mailbox
+                    JOIN sync_inventory s ON s.uid=?3 WHERE c.mailbox=?1 AND c.epoch=?2 AND c.complete=1
+                    AND s.size IS NOT NULL AND c.generation=m.inventory_generation)",
+                    params![incoming.mailbox, incoming.epoch, incoming.uid],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Err(Error::Invalid("Download inventory was superseded"));
+                }
+            },
+            Source::StagedGeneration(generation) => {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=?1 AND epoch=?2 AND inventory_generation=?3)",
+                    params![incoming.mailbox, incoming.epoch, generation],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    return Err(Error::Invalid("Download inventory was superseded"));
+                }
+            },
+            Source::Regular | Source::Maildir(_) => {},
         }
         let existing: Option<i64> = transaction
             .query_row(

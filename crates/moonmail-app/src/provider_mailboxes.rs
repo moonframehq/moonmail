@@ -107,9 +107,10 @@ impl Mail {
         self.boxes.counts_applied = generation;
         match result {
             Ok(counts) => {
-                let changed = (counts.scope, counts.all, counts.flagged)
+                let next_scope = counts.scope.unwrap_or(self.boxes.scope);
+                let changed = (next_scope, counts.all, counts.flagged)
                     != (self.boxes.scope, self.boxes.all, self.boxes.flagged);
-                self.boxes.scope = counts.scope;
+                self.boxes.scope = next_scope;
                 self.boxes.all = counts.all;
                 self.boxes.flagged = counts.flagged;
                 changed
@@ -119,6 +120,10 @@ impl Mail {
                 false
             },
         }
+    }
+
+    pub(super) fn apply_search_scope(&mut self, scope: ScopeCount) {
+        self.boxes.scope = scope;
     }
 
     /// Take newer sidebar folder counts from the worker; folder counts do not
@@ -196,6 +201,13 @@ impl Mail {
         }
     }
 
+    /// Apply saved search counts computed on the background smart-counts thread.
+    pub(super) fn apply_smart_counts(&mut self, counts: Vec<(i64, ScopeCount)>) -> bool {
+        let changed = counts != self.boxes.smart;
+        self.boxes.smart = counts;
+        changed
+    }
+
     /// Re-run saved searches for their sidebar counts when due or forced.
     /// Returns whether a count changed. One unusable search shows no count
     /// instead of failing the others.
@@ -212,39 +224,29 @@ impl Mail {
         let (Some(archive), Some(index)) = (&mut self.archive, &self.index) else {
             return Ok(false);
         };
-        let mut counts = Vec::new();
-        for saved in archive.saved_searches()? {
-            let counted = archive
-                .resolve_search(saved.id)
-                .map_err(anyhow::Error::from)
-                .and_then(|(_, predicate)| {
-                    Ok(archive.count_predicate(index, &predicate, COUNT_CAP)?)
-                });
-            match counted {
-                Ok(count) => counts.push((saved.id, count)),
-                Err(error) => tracing::warn!(search = saved.id, %error, "smart mailbox count"),
-            }
-        }
-        let changed = counts != self.boxes.smart;
-        self.boxes.smart = counts;
-        Ok(changed)
+        let counts = background::compute_smart_counts(archive, index)?;
+        Ok(self.apply_smart_counts(counts))
     }
 
     /// Index List-Id for older messages, one bounded batch per call, when
     /// no query worker does it.
     pub(super) fn backfill_lists(&mut self) -> Result<bool> {
         let blobs = FileBlobs::new(&self.root);
-        let Some(archive) = &mut self.archive else {
+        let (Some(archive), Some(writer)) = (&self.archive, &self.writer_handle) else {
             return Ok(false);
         };
-        Ok(background::backfill_lists(archive, &blobs)?)
+        Ok(background::backfill_lists_via_writer(
+            archive, writer, &blobs,
+        )?)
     }
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
-        // With the worker running, it backfills List-Id between queries.
-        let lists = self.background.is_none() && self.backfill_lists()?;
-        // A batch changes nothing visible unless the Lists view is open.
-        let lists = lists && self.lists_backfilled()?;
+        // With the background worker running, List-Id backfill and smart mailbox
+        // counts both run on their own dedicated threads.
+        if self.background.is_some() {
+            return Ok(false);
+        }
+        let lists = self.backfill_lists()? && self.lists_backfilled()?;
         let start = Instant::now();
         let smart = self.refresh_smart_counts(false)?;
         if smart {
@@ -302,7 +304,9 @@ impl Mail {
                 let mut total = moonmail_store::MarkedRead::default();
                 let mailboxes = self.archive()?.mailboxes()?;
                 for id in folders {
-                    let marked = self.archive_mut()?.mark_mailbox_read(id)?;
+                    let marked = self.write_high("mark_mailbox_read", move |archive| {
+                        archive.mark_mailbox_read(id)
+                    })?;
                     total.marked += marked.marked;
                     total.skipped += marked.skipped;
                     if let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
@@ -343,13 +347,13 @@ impl Mail {
                         .and_then(Data::as_i64)
                         .context("Missing confirmation scope")
                 };
-                let count = self.archive_mut()?.queue_empty_mailbox(
-                    &account,
-                    number("id")?,
-                    &name,
-                    number("epoch")?.try_into()?,
-                    number("upper")?.try_into()?,
-                )?;
+                let id = number("id")?;
+                let epoch: u32 = number("epoch")?.try_into()?;
+                let upper: u32 = number("upper")?.try_into()?;
+                let account_for_write = account.clone();
+                let count = self.write_high("queue_empty_mailbox", move |archive| {
+                    archive.queue_empty_mailbox(&account_for_write, id, &name, epoch, upper)
+                })?;
                 self.workers.flush(&account);
                 self.status = format!("{count} permanent deletions queued for Sync");
             },
@@ -738,12 +742,12 @@ mod tests {
             5,
             folder_scope,
             Ok(background::Counts {
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 42,
                     total_more: false,
                     unread: 3,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount {
                     total: 43,
                     total_more: false,
@@ -759,12 +763,12 @@ mod tests {
             4,
             folder_scope,
             Ok(background::Counts {
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 1,
                     total_more: false,
                     unread: 0,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
             }),
@@ -783,12 +787,12 @@ mod tests {
             11,
             folder_scope,
             Ok(background::Counts {
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 99,
                     total_more: false,
                     unread: 9,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
             }),
