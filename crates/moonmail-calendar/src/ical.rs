@@ -75,7 +75,7 @@ fn parse_event_field(
     value: &str,
     email: &str,
     duration: &mut Option<String>,
-) -> (bool, bool) {
+) -> Result<(bool, bool), Error> {
     let mut recurring = false;
     let mut cancelled = false;
     if key.eq_ignore_ascii_case("SUMMARY") {
@@ -96,6 +96,16 @@ fn parse_event_field(
             e.title = value.into();
         }
     } else if key.eq_ignore_ascii_case("DTSTART") || key.eq_ignore_ascii_case("DTEND") {
+        let tzid = head
+            .split(';')
+            .filter_map(|param| param.split_once('='))
+            .find(|(name, _)| name.eq_ignore_ascii_case("TZID"))
+            .map(|(_, value)| value.trim_matches('"'));
+        if tzid.is_some_and(|zone| zone.parse::<chrono_tz::Tz>().is_err()) {
+            return Err(Error::Invalid(
+                "Unsupported calendar time zone. Export as UTC or use an IANA time zone",
+            ));
+        }
         let date = chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
             .map(|d| {
                 d.format(if value.ends_with("00Z") {
@@ -114,10 +124,7 @@ fn parse_event_field(
                         } else {
                             "%Y-%m-%d %H:%M:%S"
                         }),
-                        head.split(';')
-                            .filter_map(|p| p.split_once('='))
-                            .find(|(k, _)| k.eq_ignore_ascii_case("TZID"))
-                            .map_or("(floating)", |(_, v)| v.trim_matches('"'))
+                        tzid.unwrap_or("(floating)")
                     )
                 })
             })
@@ -153,10 +160,10 @@ fn parse_event_field(
     } else if key.eq_ignore_ascii_case("STATUS") {
         cancelled = value.eq_ignore_ascii_case("CANCELLED");
     }
-    (recurring, cancelled)
+    Ok((recurring, cancelled))
 }
 
-pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event> {
+pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Result<Vec<Event>, Error> {
     let mut result = Vec::new();
     let mut event = None;
     let mut duration: Option<String> = None;
@@ -194,11 +201,8 @@ pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event>
                 if e.end.is_empty()
                     && let Some(d) = &duration
                 {
-                    if let Some(end) = crate::duration::end(&e.start, d) {
-                        e.end = end;
-                    } else {
-                        cancelled = true;
-                    }
+                    e.end = crate::duration::end(&e.start, d)
+                        .ok_or(Error::Invalid("Invalid event duration"))?;
                 }
                 e.pending &= !recurring && !cancelled && !etag.is_empty();
                 if !cancelled {
@@ -209,12 +213,12 @@ pub(super) fn events(raw: &str, id: &str, etag: &str, email: &str) -> Vec<Event>
         } else if depth == 2
             && let Some(e) = event.as_mut()
         {
-            let (r, c) = parse_event_field(e, head, key, value, email, &mut duration);
+            let (r, c) = parse_event_field(e, head, key, value, email, &mut duration)?;
             recurring |= r;
             cancelled |= c;
         }
     }
-    result
+    Ok(result)
 }
 
 /// Validate and extract all expanded VEVENTs from a read-only calendar folder
@@ -294,7 +298,7 @@ pub(super) fn parse_folder_events(raw: &str, file_name: &str) -> Result<Vec<Even
         if stack.len() == 2
             && let Some(e) = event.as_mut()
         {
-            let (_, c) = parse_event_field(e, head, key, value, "", &mut duration);
+            let (_, c) = parse_event_field(e, head, key, value, "", &mut duration)?;
             cancelled |= c;
         }
     }
@@ -385,4 +389,33 @@ pub(super) fn invitation(i: &Invitation, organizer: &str) -> String {
         "END:VEVENT".into(),
         "END:VCALENDAR".into(),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_and_caldav_reject_unknown_zones_and_project_known_zones() -> Result<(), Error> {
+        let raw = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Custom/Office\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nDTSTART;TZID=\"Custom/Office\":20260101T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(matches!(
+            events(raw, "/a", "etag", ""),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_folder_events(raw, "a.ics"),
+            Err(Error::Invalid(_))
+        ));
+        let known = raw.replace("Custom/Office", "America/New_York");
+        for result in [
+            events(&known, "/a", "etag", "")?,
+            parse_folder_events(&known, "a.ics")?,
+        ] {
+            let span = result[0]
+                .span_in(&Utc)
+                .ok_or(Error::Invalid("Missing event time"))?;
+            assert_eq!(span.0.to_string(), "2026-01-01 14:00:00");
+        }
+        Ok(())
+    }
 }

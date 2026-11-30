@@ -51,12 +51,10 @@ fn wall_time(value: &str, zone: &impl TimeZone) -> Option<NaiveDateTime> {
             .from_local_datetime(&time)
             .earliest()
             .map(|t| t.with_timezone(zone).naive_local())
-    } else if let Ok(tz) = label.parse::<chrono_tz::Tz>() {
-        tz.from_local_datetime(&time)
-            .earliest()
-            .map(|t| t.with_timezone(zone).naive_local())
     } else {
-        Local
+        label
+            .parse::<chrono_tz::Tz>()
+            .ok()?
             .from_local_datetime(&time)
             .earliest()
             .map(|t| t.with_timezone(zone).naive_local())

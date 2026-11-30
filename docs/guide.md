@@ -412,6 +412,9 @@ complete files under temporary names and rename them into place. Multiple
 VEVENTs and already-expanded occurrences are supported. Exporters must expand
 recurrence rules before writing. Limits are 10,000 files, 32 MiB per folder and
 10,000 displayed events per period. Folder calendars are read-only.
+For folder and CalDAV events, Moonmail accepts UTC, floating times, and IANA
+time zone names such as `America/New_York`. Export events with custom time
+zones in UTC. Moonmail reports an unsupported time zone during refresh.
 
 The optional Work IQ helper runs on the computer that has Microsoft 365 access.
 Give it a private folder accessible to Moonmail, either directly or through

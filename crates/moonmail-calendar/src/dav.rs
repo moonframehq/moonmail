@@ -220,7 +220,7 @@ impl CalendarApi for CalDav {
                 .ok_or(Error::Invalid("Missing calendar data"))?;
             let id = self.resolve(&base, href(r)?)?;
             let etag = prop(r, DAV, "getetag").and_then(|n| n.text()).unwrap_or("");
-            events.extend(ical::events(data, id.as_str(), etag, &self.email));
+            events.extend(ical::events(data, id.as_str(), etag, &self.email)?);
         }
         Ok(events)
     }

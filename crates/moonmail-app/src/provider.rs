@@ -523,7 +523,7 @@ impl Mail {
         if !self.calendar_slot.has_provider() {
             self.calendar_slot.with(|cal| {
                 snapshot["calendar"] = json!(cal.view);
-                snapshot["calendar_writing"] = json!(cal.remote.writing);
+                snapshot["calendar_writing"] = json!(cal.remote.writing());
                 snapshot["calendar_sync_status"] = json!(cal.remote.status(cal.view.as_ref()));
             });
         }
@@ -710,7 +710,7 @@ impl Mail {
             if !self.calendar_slot.has_provider() {
                 self.calendar_slot.with(|cal| {
                     snapshot["calendar"] = json!(cal.view);
-                    snapshot["calendar_writing"] = json!(cal.remote.writing);
+                    snapshot["calendar_writing"] = json!(cal.remote.writing());
                     snapshot["calendar_sync_status"] = json!(cal.remote.status(cal.view.as_ref()));
                 });
             }

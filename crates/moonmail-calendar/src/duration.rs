@@ -79,7 +79,7 @@ mod tests {
     fn folder_and_caldav_apply_duration_after_parsing_the_event() -> Result<(), crate::Error> {
         let raw = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDURATION:PT2H\r\nDTSTART:20261130T101512Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         for events in [
-            crate::ical::events(raw, "/a", "etag", ""),
+            crate::ical::events(raw, "/a", "etag", "")?,
             crate::ical::parse_folder_events(raw, "a.ics")?,
         ] {
             assert_eq!(events.len(), 1);

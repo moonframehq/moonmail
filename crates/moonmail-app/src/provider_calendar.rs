@@ -297,6 +297,12 @@ struct AccountCache {
     events: HashMap<String, CachedRange>,
 }
 
+struct RemoteJob {
+    account: String,
+    writing: bool,
+    receiver: mpsc::Receiver<RemoteJobResult>,
+}
+
 struct RemoteJobResult {
     generation: u64,
     result: Result<(View, RemoteCacheUpdate)>,
@@ -319,15 +325,17 @@ pub(super) struct RemoteSource {
     saved: Option<RemoteSelection>,
     checked: Option<Instant>,
     last_error: Option<String>,
-    pub(super) writing: bool,
-    job_account: Option<String>,
     #[cfg(test)]
     fixture: Option<url::Url>,
-    job: Option<mpsc::Receiver<RemoteJobResult>>,
+    job: Option<RemoteJob>,
     generation: u64,
 }
 
 impl RemoteSource {
+    pub(super) fn writing(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.writing)
+    }
+
     pub(super) fn status(&self, view: Option<&View>) -> Option<String> {
         if self.job.is_some() {
             return Some("Syncing calendar…".into());
@@ -340,7 +348,9 @@ impl RemoteSource {
 
     pub(super) fn evict(&mut self, account: &str) {
         self.accounts.remove(account);
-        self.generation = self.generation.wrapping_add(1);
+        if self.job.as_ref().is_some_and(|job| job.account == account) {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     // Store collection names and IDs so the source picker can switch accounts
@@ -467,7 +477,10 @@ impl CalendarSlot {
     pub(super) fn begin_disconnect(&self, email: &str) -> Result<CalendarDisconnect> {
         self.with(|cal| -> Result<()> {
             ensure!(
-                !(cal.remote.writing && cal.remote.job_account.as_deref() == Some(email)),
+                !cal.remote
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.writing && job.account == email),
                 "Wait for this account's calendar operation to finish before disconnecting"
             );
             ensure!(
@@ -571,7 +584,7 @@ impl CalendarState {
         serde_json::json!({
             "view": self.view,
             "sync_status": self.remote.status(self.view.as_ref()),
-            "writing": self.remote.writing,
+            "writing": self.remote.writing(),
             "catalog": self.remote.catalog,
             "error": self.error,
         })
@@ -730,7 +743,7 @@ impl CalendarState {
                 return self.handle("calendar_load", &data);
             }
         }
-        ensure!(!self.remote.writing, "Calendar operation in progress");
+        ensure!(!self.remote.writing(), "Calendar operation in progress");
         let anchor = if text("anchor").is_empty() {
             Local::now().date_naive()
         } else {
@@ -931,8 +944,7 @@ impl CalendarState {
         if self.demo {
             bail!("Demo mode is offline. Launch `just run` to connect an account.");
         }
-        self.remote.generation = self.remote.generation.wrapping_add(1);
-        let generation = self.remote.generation;
+        let generation = self.remote.generation.wrapping_add(1);
         let (tx, rx) = mpsc::channel();
         let writing = !matches!(op, Operation::Load);
         ensure!(
@@ -957,10 +969,13 @@ impl CalendarState {
                 );
                 let _ = tx.send(RemoteJobResult { generation, result });
             })?;
-        self.remote.job_account = Some(job_account);
-        self.remote.writing = writing;
+        self.remote.generation = generation;
         self.remote.checked = Some(Instant::now());
-        self.remote.job = Some(rx);
+        self.remote.job = Some(RemoteJob {
+            account: job_account,
+            writing,
+            receiver: rx,
+        });
         Ok(())
     }
 
@@ -996,17 +1011,16 @@ impl CalendarState {
             }
             return Ok(false);
         };
-        let received = match job.try_recv() {
+        let received = match job.receiver.try_recv() {
             Ok(v) => v,
             Err(mpsc::TryRecvError::Empty) => return Ok(false),
             Err(e) => {
                 self.remote.job = None;
-                self.remote.writing = false;
                 return Err(e.into());
             },
         };
+        let writing = job.writing;
         self.remote.job = None;
-        let writing = std::mem::take(&mut self.remote.writing);
         self.remote.checked = Some(Instant::now());
         if received.generation != self.remote.generation {
             return Ok(true);
@@ -1483,8 +1497,16 @@ mod tests {
         });
         drop(guard);
         slot.with(|cal| {
-            cal.remote.job_account = Some(account.email.clone());
-            cal.remote.writing = true;
+            cal.remote.job = Some(RemoteJob {
+                account: account.email.clone(),
+                writing: true,
+                receiver: mpsc::channel().1,
+            });
+            let generation = cal.remote.generation;
+            cal.remote.evict("bob@example.test");
+            assert_eq!(cal.remote.generation, generation);
+            cal.remote.evict(&account.email);
+            assert_ne!(cal.remote.generation, generation);
         });
         assert!(slot.begin_disconnect(&account.email).is_err());
         Ok(())
@@ -1589,6 +1611,8 @@ mod tests {
             "calendar_connect",
             &data(json!({"account":account.email, "anchor":"2026-12-02"})),
         )?;
+        // Taking Alice offline must preserve Bob's pending discovery result.
+        mail.evict_calendar_account("alice@example.test", false)?;
         finish_remote(&mut mail)?;
         let (calendar, initial_draft) = mail.calendar_slot.with(|cal| -> Result<_> {
             let view = cal.view.as_ref().context("connected calendar")?;
