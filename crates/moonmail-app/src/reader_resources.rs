@@ -107,24 +107,9 @@ pub fn links(text: &str, html: Option<&str>) -> Result<ReaderLinks> {
     Ok(links.clone())
 }
 
-fn registrable_host(host: &str) -> String {
+fn normalized_link_host(host: &str) -> String {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
-    }
-    let second_last = labels[labels.len() - 2];
-    let last = labels[labels.len() - 1];
-    if last.len() == 2
-        && matches!(
-            second_last,
-            "co" | "com" | "org" | "net" | "gov" | "edu" | "ac"
-        )
-        && labels.len() >= 3
-    {
-        return labels[labels.len() - 3..].join(".");
-    }
-    labels[labels.len() - 2..].join(".")
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
 }
 
 fn visible_url_host(text: &str) -> Option<String> {
@@ -157,7 +142,7 @@ fn visible_url_host(text: &str) -> Option<String> {
 }
 
 /// Detect HTML `<a>` elements whose visible text looks like a URL/domain on a
-/// different registrable domain than the actual `href` target.
+/// different host (modulo leading `www.`) than the actual `href` target.
 fn collect_deceptive_links(html: &str) -> Vec<DeceptiveLink> {
     const MAX_DECEPTIVE: usize = 16;
     let document = kuchikiki::parse_html().one(html).document_node;
@@ -188,7 +173,7 @@ fn collect_deceptive_links(html: &str) -> Vec<DeceptiveLink> {
         let Some(claimed_host) = visible_url_host(visible) else {
             continue;
         };
-        if registrable_host(&claimed_host) != registrable_host(target_host) {
+        if normalized_link_host(&claimed_host) != normalized_link_host(target_host) {
             let key = (claimed_host, target.clone());
             if seen.insert(key) {
                 found.push(DeceptiveLink {

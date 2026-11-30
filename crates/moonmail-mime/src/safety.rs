@@ -14,10 +14,92 @@ use {
 const MAX_RAW_HEADERS: usize = 24;
 const MAX_HOPS: usize = 32;
 
+/// Multi-tenant hosting and private public-suffix domains where separate
+/// subdomains are independently controlled by unrelated parties.
+const PRIVATE_MULTI_TENANT_SUFFIXES: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "r2.dev",
+    "vercel.app",
+    "netlify.app",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "herokuapp.com",
+    "fly.dev",
+    "onrender.com",
+    "railway.app",
+    "azurewebsites.net",
+    "cloudapp.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "googleapis.com",
+    "blogspot.com",
+    "wordpress.com",
+    "substack.com",
+    "notion.site",
+    "myshopify.com",
+    "squarespace.com",
+    "wixsite.com",
+    "webflow.io",
+    "surge.sh",
+    "ngrok.io",
+    "ngrok-free.app",
+    "trycloudflare.com",
+    "deno.dev",
+    "glitch.me",
+    "replit.dev",
+    "repl.co",
+    "pythonanywhere.com",
+    "fastly.net",
+    "akamaized.net",
+    "edgekey.net",
+    "eu.org",
+    "uk.com",
+    "us.com",
+    "de.com",
+    "co.com",
+    "ru.com",
+    "za.com",
+    "ddns.net",
+    "duckdns.org",
+    "hopto.org",
+    "zapto.org",
+    "no-ip.org",
+    "sytes.net",
+    "b-cdn.net",
+    "zendesk.com",
+    "force.com",
+    "mailgun.org",
+    "sendgrid.net",
+    "amazonses.com",
+    "postmarkapp.com",
+    "sparkpostmail.com",
+    "mandrillapp.com",
+];
+
+const THREE_LABEL_SUFFIXES: &[&str] = &["s3.amazonaws.com", "storage.googleapis.com"];
+
+/// Inspect a message's root headers with no trusted receiving server domains.
+/// Any `Authentication-Results` header is treated as unverified so sender-
+/// supplied headers on imported mail never appear verified.
+pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
+    inspect_safety_with_trust(raw, &[])
+}
+
 /// Inspect a message's root headers for DMARC, DKIM, SPF, ARC, BIMI,
 /// hop-by-hop routing & TLS encryption, receiving gate boundary, and header
 /// identity consistency.
-pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
+///
+/// Only `Authentication-Results` (and `Received-SPF`) headers placed above the
+/// first untrusted external `Received` hop by a server matching
+/// `trusted_auth_domains` are treated as authoritative.
+pub fn inspect_safety_with_trust(
+    raw: &[u8],
+    trusted_auth_domains: &[String],
+) -> Result<MessageSafety, AttachmentError> {
     let (headers, _) = mailparse::parse_headers(raw)?;
 
     let from_addrs = last_addresses(&headers, "From");
@@ -32,48 +114,126 @@ pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
         .and_then(|addr| email_domain(&addr.address))
         .map(str::to_ascii_lowercase);
 
-    // 1. Parse Authentication-Results headers (top-to-bottom).
-    let auth_headers = collect_header_values(&headers, "Authentication-Results");
-    let parsed_auth: Vec<AuthResultsHeader> = auth_headers
-        .iter()
-        .map(|val| parse_auth_results(val))
-        .collect();
-    let primary_auth = parsed_auth.first();
+    // 1. Walk headers top-to-bottom to separate trusted receiving-boundary
+    //    auth headers from anything added below an untrusted hop or by a server
+    //    not in `trusted_auth_domains`.
+    let mut trusted_auth: Option<(usize, AuthResultsHeader)> = None;
+    let mut untrusted_auth_indices = Vec::new();
+    let mut untrusted_auth_claim: Option<String> = None;
+    let mut trusted_received_spf: Option<SpfFallback> = None;
+    let mut seen_untrusted_hop = false;
+    let mut auth_idx = 0usize;
+
+    for header in &headers {
+        let key = header.get_key_ref();
+        if key.eq_ignore_ascii_case("Received") {
+            let val = header.get_value();
+            let parsed_hop = parse_single_received(&val);
+            let by_trusted = parsed_hop
+                .by_host
+                .as_deref()
+                .is_some_and(|by| host_matches_trusted(by, trusted_auth_domains));
+            if !by_trusted && !parsed_hop.is_local {
+                seen_untrusted_hop = true;
+            }
+        } else if key.eq_ignore_ascii_case("Authentication-Results") {
+            let idx = auth_idx;
+            auth_idx += 1;
+            let val = header.get_value();
+            let parsed = parse_auth_results(&val);
+            let is_trusted_server = !seen_untrusted_hop
+                && parsed
+                    .authserv_id
+                    .as_deref()
+                    .is_some_and(|aid| host_matches_trusted(aid, trusted_auth_domains));
+            if is_trusted_server && trusted_auth.is_none() {
+                trusted_auth = Some((idx, parsed));
+            } else {
+                if untrusted_auth_claim.is_none() {
+                    untrusted_auth_claim = parsed.authserv_id.clone();
+                }
+                untrusted_auth_indices.push(idx);
+            }
+        } else if key.eq_ignore_ascii_case("Received-SPF")
+            && !seen_untrusted_hop
+            && !trusted_auth_domains.is_empty()
+            && trusted_received_spf.is_none()
+        {
+            let val = header.get_value();
+            let verifier_matches = first_paren_content(&val)
+                .and_then(|c| c.split(':').next())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.contains('.'))
+                .is_none_or(|v| host_matches_trusted(v, trusted_auth_domains));
+            if verifier_matches {
+                trusted_received_spf = parse_received_spf(&val);
+            }
+        }
+    }
+
+    let primary_auth = trusted_auth.as_ref().map(|(_, auth)| auth);
     let authserv_id = primary_auth.and_then(|a| a.authserv_id.clone());
 
-    // 2. Parse Received-SPF, DKIM-Signature, ARC-Seal, BIMI headers.
-    let received_spf = first_header_value(&headers, "Received-SPF");
+    // 2. Parse DKIM-Signature, ARC-Seal, BIMI headers.
     let dkim_sigs = collect_header_values(&headers, "DKIM-Signature");
     let arc_seals = collect_header_values(&headers, "ARC-Seal");
     let bimi_location = first_header_value(&headers, "BIMI-Location");
 
     // 3. Parse Received hop chain (bottom-to-top = delivery order).
     let received_headers = collect_header_values(&headers, "Received");
-    let hops = parse_route_hops(&received_headers, authserv_id.as_deref());
+    let hops = parse_route_hops(
+        &received_headers,
+        authserv_id.as_deref(),
+        trusted_auth_domains,
+    );
 
-    // 4. Determine DMARC / DKIM / SPF / ARC / BIMI checks.
+    // 4. Determine DMARC / DKIM / SPF / ARC / BIMI checks strictly from the
+    //    authoritative trusted Authentication-Results header.
     let mut checks = Vec::new();
     let dmarc_entry = primary_auth.and_then(|a| a.find_method("dmarc"));
-    let dkim_entry = primary_auth.and_then(|a| a.find_method("dkim"));
+    let dkim_entries: Vec<&AuthMethod> = primary_auth
+        .map(|a| a.find_methods("dkim"))
+        .unwrap_or_default();
     let spf_entry = primary_auth.and_then(|a| a.find_method("spf"));
     let arc_entry = primary_auth.and_then(|a| a.find_method("arc"));
     let bimi_entry = primary_auth.and_then(|a| a.find_method("bimi"));
-
-    let spf_fallback = received_spf.as_deref().and_then(parse_received_spf);
-    let spf_result = spf_entry
-        .map(|e| e.result.as_str())
-        .or_else(|| spf_fallback.as_ref().map(|f| f.result.as_str()));
 
     let arc_seal_top = arc_seals
         .iter()
         .filter_map(|v| parse_arc_seal(v))
         .max_by_key(|seal| seal.instance);
 
-    let arc_passed = arc_entry.is_some_and(|e| e.result == "pass")
-        || arc_seal_top
-            .as_ref()
-            .is_some_and(|s| s.cv.eq_ignore_ascii_case("pass"));
-    let dkim_passed = dkim_entry.is_some_and(|e| e.result == "pass");
+    // Only a trusted receiving server's `arc=pass` counts as a verified ARC pass.
+    // Raw `ARC-Seal` headers from senders/relays are never trusted on their own.
+    let arc_verified_pass = arc_entry.is_some_and(|e| e.result == "pass");
+
+    let dkim_aligned_pass = dkim_entries.iter().any(|m| {
+        m.result == "pass"
+            && m.prop("header.d").is_some_and(|d| {
+                from_domain
+                    .as_deref()
+                    .is_some_and(|f| domains_aligned(f, d))
+            })
+    });
+
+    let spf_result = spf_entry
+        .map(|e| e.result.as_str())
+        .or_else(|| trusted_received_spf.as_ref().map(|f| f.result.as_str()));
+    let spf_mailfrom = spf_entry
+        .and_then(|e| e.prop("smtp.mailfrom"))
+        .or_else(|| {
+            trusted_received_spf
+                .as_ref()
+                .and_then(|f| f.mailfrom.as_deref())
+        })
+        .or(return_path.as_deref());
+    let spf_aligned_pass = spf_result == Some("pass")
+        && spf_mailfrom.and_then(email_domain).is_some_and(|m| {
+            from_domain
+                .as_deref()
+                .is_some_and(|f| domains_aligned(f, m))
+        });
+
     let dmarc_passed =
         dmarc_entry.is_some_and(|e| matches!(e.result.as_str(), "pass" | "bestguesspass"));
     let dmarc_failed = dmarc_entry.is_some_and(|e| e.result == "fail");
@@ -82,77 +242,39 @@ pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
     checks.push(build_dmarc_check(
         dmarc_entry,
         from_domain.as_deref(),
-        dkim_passed,
-        spf_result,
+        dkim_aligned_pass,
+        spf_aligned_pass,
+        untrusted_auth_claim.as_deref(),
         !received_headers.is_empty(),
     ));
 
-    // DKIM check
+    // DKIM check (evaluates all DKIM results, preferring aligned passing sigs)
     checks.push(build_dkim_check(
-        dkim_entry,
+        &dkim_entries,
         &dkim_sigs,
         from_domain.as_deref(),
     ));
 
-    // SPF check
+    // SPF check: only a trusted receiving-server ARC pass or aligned DMARC+DKIM
+    // pass may downgrade a forwarding SPF failure; List-Id or raw ARC-Seal alone
+    // never weakens a failed check.
+    let trusted_forward_salvage = arc_verified_pass || (dmarc_passed && dkim_aligned_pass);
     checks.push(build_spf_check(
         spf_entry,
-        spf_fallback.as_ref(),
+        trusted_received_spf.as_ref(),
         return_path.as_deref(),
         from_domain.as_deref(),
-        arc_passed || (dmarc_passed && dkim_passed) || list_id.is_some(),
+        trusted_forward_salvage,
     ));
 
-    // ARC check (always included when ARC headers or forwarding context exist,
-    // or as a direct-delivery note when authenticated)
+    // ARC check
     if arc_entry.is_some() || arc_seal_top.is_some() || primary_auth.is_some() {
         checks.push(build_arc_check(arc_entry, arc_seal_top.as_ref()));
     }
 
-    // BIMI check (shown when present)
+    // BIMI check (only trusted receiving server result can pass)
     if bimi_entry.is_some() || bimi_location.is_some() {
         checks.push(build_bimi_check(bimi_entry, bimi_location.as_deref()));
-    }
-
-    // Forged upstream Authentication-Results check
-    let mut forged_indices = Vec::new();
-    if let Some(primary) = primary_auth {
-        let primary_reg = primary
-            .authserv_id
-            .as_deref()
-            .map(registrable_domain)
-            .unwrap_or_default();
-        for (idx, other) in parsed_auth.iter().enumerate().skip(1) {
-            let other_reg = other
-                .authserv_id
-                .as_deref()
-                .map(registrable_domain)
-                .unwrap_or_default();
-            let foreign = !primary_reg.is_empty() && other_reg != primary_reg;
-            let claims_pass = other
-                .find_method("dmarc")
-                .is_some_and(|m| m.result == "pass")
-                || other.find_method("spf").is_some_and(|m| m.result == "pass");
-            let primary_fails = dmarc_failed
-                || spf_result.is_some_and(|r| r == "fail")
-                || dkim_entry.is_some_and(|e| e.result == "fail");
-            if foreign && claims_pass && primary_fails {
-                forged_indices.push(idx);
-            }
-        }
-    }
-    if let Some(&first_forged) = forged_indices.first()
-        && let Some(raw_val) = auth_headers.get(first_forged)
-    {
-        checks.push(SafetyCheck {
-            id: "forged-auth".into(),
-            group: SafetyGroup::AuthAndPolicy,
-            name: "Upstream Header Forgery Check".into(),
-            status: SafetyVerdict::Fail,
-            tag: "forged header detected".into(),
-            detail: "An earlier Authentication-Results header claimed pass before reaching your receiving gate, contradicting your provider's verdict. Ignored by Moonmail.".into(),
-            evidence: format!("Untrusted upstream header: {raw_val}"),
-        });
     }
 
     // 5. Identity & spoofing checks.
@@ -170,10 +292,11 @@ pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
     }
 
     // 6. Build Raw Headers list highlighted by trust status.
-    let raw_headers = build_raw_headers(&headers, &forged_indices, &hops);
+    let raw_headers = build_raw_headers(&headers, &untrusted_auth_indices, &hops);
 
     // 7. Synthesize route summary, pills, and overall verdict.
-    let (route_verdict, route_summary) = summarize_route(&hops, authserv_id.as_deref(), arc_passed);
+    let (route_verdict, route_summary) =
+        summarize_route(&hops, authserv_id.as_deref(), arc_verified_pass);
     let mut safety = MessageSafety {
         verdict: SafetyVerdict::Neutral,
         badge: String::new(),
@@ -186,14 +309,21 @@ pub fn inspect_safety(raw: &[u8]) -> Result<MessageSafety, AttachmentError> {
         hops,
         raw_headers,
     };
-    recompute_summary(&mut safety, authserv_id.as_deref());
+    recompute_summary(&mut safety, authserv_id.as_deref(), false);
     Ok(safety)
 }
 
 /// Recompute the top-level verdict, badge, title, summary, and pill strip
 /// after optional app-level enrichments (S/MIME / OpenPGP, deceptive links,
 /// blocked remote images) have been appended to `safety.checks`.
-pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str>) {
+///
+/// When `pending_crypto` is `true`, a completed `Pass` verdict is withheld
+/// until end-to-end signature verification finishes.
+pub fn recompute_summary(
+    safety: &mut MessageSafety,
+    receiving_gate: Option<&str>,
+    pending_crypto: bool,
+) {
     let mut pills = Vec::new();
     for id in ["dmarc", "dkim", "spf", "arc"] {
         if let Some(check) = safety.checks.iter().find(|c| c.id == id) {
@@ -270,7 +400,7 @@ pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str
     }
 
     if let Some(crypto) = safety.checks.iter().find(|c| c.id == "crypto")
-        && crypto.status != SafetyVerdict::Neutral
+        && (crypto.status != SafetyVerdict::Neutral || pending_crypto)
     {
         pills.push(SafetyPill {
             label: crypto.tag.clone(),
@@ -360,9 +490,6 @@ pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str
         if plaintext {
             reasons.push("message crossed an unencrypted SMTP hop");
         }
-        if safety.checks.iter().any(|c| c.id == "forged-auth") {
-            reasons.push("forged upstream auth header was detected");
-        }
         if spoof_link {
             reasons.push("deceptive mismatched links were found");
         }
@@ -376,6 +503,11 @@ pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str
             "High risk: {}. Inspect checks and routing gates before trusting or replying.",
             reasons.join(", ")
         );
+    } else if pending_crypto {
+        safety.verdict = SafetyVerdict::Neutral;
+        safety.badge = "Checking signature…".into();
+        safety.title = "Verifying Message Safety…".into();
+        safety.summary = "Waiting for end-to-end S/MIME or OpenPGP signature verification to complete before finalizing the verdict.".into();
     } else if any_warn {
         safety.verdict = SafetyVerdict::Warn;
         if arc_pass && dmarc_pass {
@@ -388,7 +520,7 @@ pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str
             safety.badge = "Caution · Review Checks".into();
             safety.title = "Authenticated with Cautions".into();
             safety.summary = format!(
-                "DMARC passed at {gate}, but one or more identity, relay, or transport checks need review."
+                "DMARC passed at {gate}, but one or more identity, relay, scan, or transport checks need review."
             );
         } else {
             safety.badge = "Caution · Partial Auth".into();
@@ -408,13 +540,13 @@ pub fn recompute_summary(safety: &mut MessageSafety, receiving_gate: Option<&str
             "Authenticated Sender".into()
         };
         safety.summary = format!(
-            "Verified by {gate}. Sender authentication aligned cleanly with no spoofing, header forgery, or transport risks detected."
+            "Verified by {gate}. Sender authentication aligned cleanly with no spoofing or transport risks detected."
         );
     } else {
         safety.verdict = SafetyVerdict::Neutral;
         safety.badge = "Unverified".into();
-        safety.title = "No Authentication Headers".into();
-        safety.summary = "This message has no DMARC, DKIM, or SPF verification headers (typical for local copies, drafts, or imported mail).".into();
+        safety.title = "No Verified Authentication Headers".into();
+        safety.summary = "No trusted receiving server verified DMARC, DKIM, or SPF for this message (typical for local copies, drafts, or imported mail).".into();
     }
 }
 
@@ -422,6 +554,9 @@ fn short_status(status: SafetyVerdict, tag: &str) -> &'static str {
     let lower = tag.to_ascii_lowercase();
     if lower.contains("softfail") {
         return "Softfail";
+    }
+    if lower.contains("unverified") {
+        return "Unverified";
     }
     match status {
         SafetyVerdict::Pass => "Pass",
@@ -476,6 +611,13 @@ impl AuthResultsHeader {
         self.methods
             .iter()
             .find(|m| m.method.eq_ignore_ascii_case(name))
+    }
+
+    fn find_methods(&self, name: &str) -> Vec<&AuthMethod> {
+        self.methods
+            .iter()
+            .filter(|m| m.method.eq_ignore_ascii_case(name))
+            .collect()
     }
 }
 
@@ -633,8 +775,9 @@ fn parse_dkim_tag(sig: &str, key: &str) -> Option<String> {
 fn build_dmarc_check(
     entry: Option<&AuthMethod>,
     from_domain: Option<&str>,
-    dkim_passed: bool,
-    spf_result: Option<&str>,
+    dkim_aligned_pass: bool,
+    spf_aligned_pass: bool,
+    untrusted_authserv: Option<&str>,
     has_received: bool,
 ) -> SafetyCheck {
     let domain = from_domain.unwrap_or("sender domain");
@@ -651,16 +794,16 @@ fn build_dmarc_check(
                         Some("reject") => "Domain enforces strict p=reject against spoofing.",
                         Some("quarantine") => "Domain enforces p=quarantine for unaligned mail.",
                         Some("none") => "Domain publishes a monitoring-only policy (p=none).",
-                        _ => "Header From aligned with authenticated sender domain.",
+                        _ => "Receiving gate recorded a passing DMARC result.",
                     };
-                    let via = if dkim_passed && spf_result == Some("pass") {
+                    let via = if dkim_aligned_pass && spf_aligned_pass {
                         "aligned with both SPF and DKIM"
-                    } else if dkim_passed {
+                    } else if dkim_aligned_pass {
                         "aligned via DKIM"
-                    } else if spf_result == Some("pass") {
+                    } else if spf_aligned_pass {
                         "aligned via SPF"
                     } else {
-                        "passed receiving gate DMARC verification"
+                        "passed receiving-gate DMARC verification"
                     };
                     (
                         SafetyVerdict::Pass,
@@ -694,133 +837,185 @@ fn build_dmarc_check(
                 evidence: m.raw.clone(),
             }
         },
-        None => SafetyCheck {
-            id: "dmarc".into(),
-            group: SafetyGroup::AuthAndPolicy,
-            name: "DMARC Alignment & Policy".into(),
-            status: if has_received {
-                SafetyVerdict::Warn
-            } else {
-                SafetyVerdict::Neutral
-            },
-            tag: "not recorded".into(),
-            detail: if has_received {
-                "No Authentication-Results DMARC verdict was stamped by the receiving mail server."
-                    .into()
-            } else {
-                "No DMARC header present on this local message.".into()
-            },
-            evidence: "No dmarc= clause in Authentication-Results".into(),
+        None => {
+            if let Some(untrusted) = untrusted_authserv {
+                return SafetyCheck {
+                    id: "dmarc".into(),
+                    group: SafetyGroup::AuthAndPolicy,
+                    name: "DMARC Alignment & Policy".into(),
+                    status: SafetyVerdict::Neutral,
+                    tag: "unverified".into(),
+                    detail: format!(
+                        "Authentication-Results header came from an unverified server ({untrusted}) and was not trusted as your receiving gate."
+                    ),
+                    evidence: format!("Untrusted authserv-id: {untrusted}"),
+                };
+            }
+            SafetyCheck {
+                id: "dmarc".into(),
+                group: SafetyGroup::AuthAndPolicy,
+                name: "DMARC Alignment & Policy".into(),
+                status: if has_received {
+                    SafetyVerdict::Warn
+                } else {
+                    SafetyVerdict::Neutral
+                },
+                tag: "not recorded".into(),
+                detail: if has_received {
+                    "No Authentication-Results DMARC verdict was stamped by a trusted receiving mail server.".into()
+                } else {
+                    "No DMARC header present on this local message.".into()
+                },
+                evidence: "No trusted dmarc= clause in Authentication-Results".into(),
+            }
         },
     }
 }
 
 fn build_dkim_check(
-    entry: Option<&AuthMethod>,
+    entries: &[&AuthMethod],
     sigs: &[String],
     from_domain: Option<&str>,
 ) -> SafetyCheck {
     let sig_d = sigs.first().and_then(|s| parse_dkim_tag(s, "d"));
     let sig_s = sigs.first().and_then(|s| parse_dkim_tag(s, "s"));
-    match entry {
-        Some(m) => {
-            let signing_domain = m
-                .prop("header.d")
-                .map(str::to_string)
-                .or(sig_d)
-                .unwrap_or_default();
-            let selector = m.prop("header.s").map(str::to_string).or(sig_s);
-            let aligned = from_domain.is_some_and(|from| {
-                !signing_domain.is_empty() && domains_aligned(from, &signing_domain)
-            });
-            let tag = if !signing_domain.is_empty() {
-                format!("{} · d={signing_domain}", m.result)
-            } else {
-                m.result.clone()
-            };
-            let (status, detail) = match m.result.as_str() {
-                "pass" => {
-                    let sel = selector
-                        .map(|s| format!(" (selector {s})"))
-                        .unwrap_or_default();
-                    let align_note = if aligned {
-                        "Aligned with header From."
-                    } else if !signing_domain.is_empty() {
-                        "Signed by a third-party domain (unaligned with header From)."
-                    } else {
-                        "Body and signed headers verified unchanged."
-                    };
-                    (
-                        if aligned || signing_domain.is_empty() {
-                            SafetyVerdict::Pass
-                        } else {
-                            SafetyVerdict::Warn
-                        },
-                        format!(
-                            "Valid DKIM signature by {}{sel}. {align_note}",
-                            if signing_domain.is_empty() {
-                                "sender"
-                            } else {
-                                &signing_domain
-                            }
-                        ),
-                    )
-                },
-                "fail" => (
-                    SafetyVerdict::Fail,
-                    format!(
-                        "DKIM signature failed verification{}. Message headers or body may have been altered in transit.",
-                        m.comment
-                            .as_deref()
-                            .map(|c| format!(" ({c})"))
-                            .unwrap_or_default()
-                    ),
-                ),
-                "none" => (
-                    SafetyVerdict::Warn,
-                    "Message was not DKIM-signed by the sending server.".into(),
-                ),
-                other => (
-                    SafetyVerdict::Warn,
-                    format!("DKIM verification returned '{other}'."),
-                ),
-            };
+
+    if entries.is_empty() {
+        return if let Some(first_sig) = sigs.first() {
+            let d = sig_d.unwrap_or_else(|| "unknown".into());
             SafetyCheck {
                 id: "dkim".into(),
                 group: SafetyGroup::AuthAndPolicy,
                 name: "DKIM Cryptographic Signature".into(),
-                status,
-                tag,
-                detail,
-                evidence: m.raw.clone(),
+                status: SafetyVerdict::Neutral,
+                tag: format!("present · d={d}"),
+                detail: format!(
+                    "DKIM-Signature header present for {d}, but no trusted receiving server verified it."
+                ),
+                evidence: truncate(first_sig, 240),
             }
-        },
-        None => {
-            if let Some(first_sig) = sigs.first() {
-                let d = sig_d.unwrap_or_else(|| "unknown".into());
-                SafetyCheck {
-                    id: "dkim".into(),
-                    group: SafetyGroup::AuthAndPolicy,
-                    name: "DKIM Cryptographic Signature".into(),
-                    status: SafetyVerdict::Neutral,
-                    tag: format!("present · d={d}"),
-                    detail: format!(
-                        "DKIM-Signature header present for {d}, but no receiving-gate verification result was recorded."
-                    ),
-                    evidence: truncate(first_sig, 240),
-                }
+        } else {
+            SafetyCheck {
+                id: "dkim".into(),
+                group: SafetyGroup::AuthAndPolicy,
+                name: "DKIM Cryptographic Signature".into(),
+                status: SafetyVerdict::Neutral,
+                tag: "none".into(),
+                detail: "No DKIM-Signature header found on this message.".into(),
+                evidence: "No trusted dkim= result or DKIM-Signature present".into(),
+            }
+        };
+    }
+
+    let is_aligned = |m: &AuthMethod| -> bool {
+        m.prop("header.d")
+            .is_some_and(|d| from_domain.is_some_and(|f| domains_aligned(f, d)))
+    };
+
+    // Prefer an aligned passing DKIM signature, then any passing DKIM
+    // signature, before falling back to a failed/other result.
+    let chosen = entries
+        .iter()
+        .copied()
+        .find(|m| m.result == "pass" && is_aligned(m))
+        .or_else(|| entries.iter().copied().find(|m| m.result == "pass"))
+        .unwrap_or(entries[0]);
+
+    let other_failed_count = entries
+        .iter()
+        .copied()
+        .filter(|m| m.result == "fail" && !std::ptr::eq(*m, chosen))
+        .count();
+
+    let signing_domain = chosen
+        .prop("header.d")
+        .map(str::to_string)
+        .or(sig_d)
+        .unwrap_or_default();
+    let selector = chosen.prop("header.s").map(str::to_string).or(sig_s);
+    let aligned = from_domain
+        .is_some_and(|from| !signing_domain.is_empty() && domains_aligned(from, &signing_domain));
+    let tag = if !signing_domain.is_empty() {
+        format!("{} · d={signing_domain}", chosen.result)
+    } else {
+        chosen.result.clone()
+    };
+
+    let (status, detail) = match chosen.result.as_str() {
+        "pass" => {
+            let sel = selector
+                .map(|s| format!(" (selector {s})"))
+                .unwrap_or_default();
+            let align_note = if aligned {
+                "Aligned with header From."
+            } else if !signing_domain.is_empty() {
+                "Signed by a third-party domain (unaligned with header From)."
             } else {
-                SafetyCheck {
-                    id: "dkim".into(),
-                    group: SafetyGroup::AuthAndPolicy,
-                    name: "DKIM Cryptographic Signature".into(),
-                    status: SafetyVerdict::Neutral,
-                    tag: "none".into(),
-                    detail: "No DKIM-Signature header found on this message.".into(),
-                    evidence: "No DKIM-Signature or dkim= result present".into(),
-                }
-            }
+                "Body and signed headers verified unchanged."
+            };
+            let extra_fail = if other_failed_count > 0 {
+                format!(
+                    " ({other_failed_count} additional DKIM {} failed.)",
+                    if other_failed_count == 1 {
+                        "signature"
+                    } else {
+                        "signatures"
+                    }
+                )
+            } else {
+                String::new()
+            };
+            (
+                if aligned || signing_domain.is_empty() {
+                    SafetyVerdict::Pass
+                } else {
+                    SafetyVerdict::Warn
+                },
+                format!(
+                    "Valid DKIM signature by {}{sel}. {align_note}{extra_fail}",
+                    if signing_domain.is_empty() {
+                        "sender"
+                    } else {
+                        &signing_domain
+                    }
+                ),
+            )
         },
+        "fail" => (
+            SafetyVerdict::Fail,
+            format!(
+                "DKIM signature failed verification{}. Message headers or body may have been altered in transit.",
+                chosen
+                    .comment
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default()
+            ),
+        ),
+        "none" => (
+            SafetyVerdict::Warn,
+            "Message was not DKIM-signed by the sending server.".into(),
+        ),
+        other => (
+            SafetyVerdict::Warn,
+            format!("DKIM verification returned '{other}'."),
+        ),
+    };
+
+    let evidence = entries
+        .iter()
+        .map(|m| m.raw.as_str())
+        .collect::<Vec<_>>()
+        .join(" ; ");
+
+    SafetyCheck {
+        id: "dkim".into(),
+        group: SafetyGroup::AuthAndPolicy,
+        name: "DKIM Cryptographic Signature".into(),
+        status,
+        tag,
+        detail,
+        evidence,
     }
 }
 
@@ -829,7 +1024,7 @@ fn build_spf_check(
     fallback: Option<&SpfFallback>,
     return_path: Option<&str>,
     from_domain: Option<&str>,
-    relayed_or_salvaged: bool,
+    trusted_forward_salvage: bool,
 ) -> SafetyCheck {
     let result = entry
         .map(|m| m.result.as_str())
@@ -844,7 +1039,7 @@ fn build_spf_check(
     let evidence = entry
         .map(|m| m.raw.clone())
         .or_else(|| fallback.map(|f| f.raw.clone()))
-        .unwrap_or_else(|| "No spf= or Received-SPF header present".into());
+        .unwrap_or_else(|| "No trusted spf= or Received-SPF header present".into());
 
     match result {
         Some(res) => {
@@ -871,17 +1066,17 @@ fn build_spf_check(
                 },
                 "softfail" => (
                     SafetyVerdict::Warn,
-                    if relayed_or_salvaged {
-                        "SPF softfailed because an intermediate forwarding or mailing-list relay sent the message. Expected when mail is forwarded without SRS.".into()
+                    if trusted_forward_salvage {
+                        "SPF softfailed because a forwarding relay sent the message, while trusted DKIM or ARC verification passed.".into()
                     } else {
                         "Sending host is not listed in the sender domain's SPF policy (~all softfail).".into()
                     },
                 ),
                 "fail" => {
-                    if relayed_or_salvaged {
+                    if trusted_forward_salvage {
                         (
                             SafetyVerdict::Warn,
-                            "SPF failed at the forwarding relay IP, but DKIM or ARC preserved sender authenticity.".into(),
+                            "SPF failed at the forwarding relay IP, but your receiving gate verified DKIM or ARC authenticity.".into(),
                         )
                     } else {
                         (
@@ -920,93 +1115,126 @@ fn build_spf_check(
             name: "SPF Authorized Sending Host".into(),
             status: SafetyVerdict::Neutral,
             tag: "not recorded".into(),
-            detail: "No SPF verification result was recorded in the message headers.".into(),
+            detail: "No trusted SPF verification result was recorded in the message headers."
+                .into(),
             evidence,
         },
     }
 }
 
 fn build_arc_check(entry: Option<&AuthMethod>, seal: Option<&ArcSealInfo>) -> SafetyCheck {
-    let result = entry
-        .map(|m| m.result.as_str())
-        .or_else(|| seal.map(|s| s.cv.as_str()))
-        .unwrap_or("none");
     let inst = seal.map(|s| s.instance);
     let domain = seal.and_then(|s| s.domain.as_deref());
-    let evidence = entry
-        .map(|m| m.raw.clone())
-        .or_else(|| seal.map(|s| truncate(&s.raw, 240)))
-        .unwrap_or_else(|| "No ARC-Seal headers present (direct delivery)".into());
 
-    match result {
-        "pass" => {
-            let tag = match inst {
-                Some(i) => format!("pass · i={i}"),
-                None => "pass".into(),
-            };
-            let relay = domain
-                .map(|d| format!("{d} "))
-                .unwrap_or_else(|| "An intermediate relay ".into());
-            SafetyCheck {
+    match entry {
+        Some(m) => match m.result.as_str() {
+            "pass" => {
+                let tag = match inst {
+                    Some(i) => format!("pass · i={i}"),
+                    None => "pass".into(),
+                };
+                let relay = domain
+                    .map(|d| format!("{d} "))
+                    .unwrap_or_else(|| "An intermediate relay ".into());
+                SafetyCheck {
+                    id: "arc".into(),
+                    group: SafetyGroup::AuthAndPolicy,
+                    name: "ARC Forwarding Chain".into(),
+                    status: SafetyVerdict::Pass,
+                    tag,
+                    detail: format!(
+                        "{relay}sealed the pre-forward authentication chain and your receiving gate verified arc=pass."
+                    ),
+                    evidence: m.raw.clone(),
+                }
+            },
+            "fail" => SafetyCheck {
                 id: "arc".into(),
                 group: SafetyGroup::AuthAndPolicy,
                 name: "ARC Forwarding Chain".into(),
-                status: SafetyVerdict::Pass,
-                tag,
-                detail: format!(
-                    "{relay}cryptographically sealed the pre-forward authentication results (cv=pass)."
-                ),
-                evidence,
+                status: SafetyVerdict::Fail,
+                tag: "fail · broken chain".into(),
+                detail: "ARC seal chain failed cryptographic validation at your receiving gate."
+                    .into(),
+                evidence: m.raw.clone(),
+            },
+            _ => SafetyCheck {
+                id: "arc".into(),
+                group: SafetyGroup::AuthAndPolicy,
+                name: "ARC Forwarding Chain".into(),
+                status: SafetyVerdict::Neutral,
+                tag: "none · direct".into(),
+                detail: "Delivered directly without intermediate ARC-sealing relays.".into(),
+                evidence: m.raw.clone(),
+            },
+        },
+        None => {
+            if let Some(s) = seal {
+                SafetyCheck {
+                    id: "arc".into(),
+                    group: SafetyGroup::AuthAndPolicy,
+                    name: "ARC Forwarding Chain".into(),
+                    status: SafetyVerdict::Neutral,
+                    tag: format!("unverified · i={}", s.instance),
+                    detail: format!(
+                        "ARC-Seal header (cv={}) is present, but no trusted receiving server validated the chain.",
+                        s.cv
+                    ),
+                    evidence: truncate(&s.raw, 240),
+                }
+            } else {
+                SafetyCheck {
+                    id: "arc".into(),
+                    group: SafetyGroup::AuthAndPolicy,
+                    name: "ARC Forwarding Chain".into(),
+                    status: SafetyVerdict::Neutral,
+                    tag: "none · direct".into(),
+                    detail: "Delivered directly without intermediate ARC-sealing relays.".into(),
+                    evidence: "No ARC-Seal headers present (direct delivery)".into(),
+                }
             }
-        },
-        "fail" => SafetyCheck {
-            id: "arc".into(),
-            group: SafetyGroup::AuthAndPolicy,
-            name: "ARC Forwarding Chain".into(),
-            status: SafetyVerdict::Fail,
-            tag: "fail · broken chain".into(),
-            detail: "ARC seal chain failed cryptographic validation; forwarding history cannot be trusted.".into(),
-            evidence,
-        },
-        _ => SafetyCheck {
-            id: "arc".into(),
-            group: SafetyGroup::AuthAndPolicy,
-            name: "ARC Forwarding Chain".into(),
-            status: SafetyVerdict::Neutral,
-            tag: "none · direct".into(),
-            detail: "Delivered directly without intermediate ARC-sealing relays.".into(),
-            evidence,
         },
     }
 }
 
 fn build_bimi_check(entry: Option<&AuthMethod>, location: Option<&str>) -> SafetyCheck {
-    let res = entry.map(|m| m.result.as_str()).unwrap_or("present");
-    let status = match res {
-        "pass" => SafetyVerdict::Pass,
-        "fail" => SafetyVerdict::Fail,
-        _ => SafetyVerdict::Neutral,
-    };
-    let detail = match res {
-        "pass" => {
-            "Verified Brand Indicator / Mark Certificate (BIMI) passed at the receiving gate."
-                .into()
+    match entry {
+        Some(m) => {
+            let status = match m.result.as_str() {
+                "pass" => SafetyVerdict::Pass,
+                "fail" => SafetyVerdict::Fail,
+                _ => SafetyVerdict::Neutral,
+            };
+            let detail = match m.result.as_str() {
+                "pass" => {
+                    "Verified Brand Indicator / Mark Certificate (BIMI) passed at your receiving gate."
+                        .into()
+                },
+                "fail" => "BIMI brand indicator verification failed.".into(),
+                other => format!("BIMI check returned '{other}'."),
+            };
+            SafetyCheck {
+                id: "bimi".into(),
+                group: SafetyGroup::AuthAndPolicy,
+                name: "BIMI Verified Brand Certificate".into(),
+                status,
+                tag: m.result.clone(),
+                detail,
+                evidence: m.raw.clone(),
+            }
         },
-        "fail" => "BIMI brand indicator verification failed.".into(),
-        _ => "BIMI-Location header present on message.".into(),
-    };
-    let evidence = entry
-        .map(|m| m.raw.clone())
-        .or_else(|| location.map(|l| format!("BIMI-Location: {l}")))
-        .unwrap_or_default();
-    SafetyCheck {
-        id: "bimi".into(),
-        group: SafetyGroup::AuthAndPolicy,
-        name: "BIMI Verified Brand Certificate".into(),
-        status,
-        tag: res.into(),
-        detail,
-        evidence,
+        None => SafetyCheck {
+            id: "bimi".into(),
+            group: SafetyGroup::AuthAndPolicy,
+            name: "BIMI Verified Brand Certificate".into(),
+            status: SafetyVerdict::Neutral,
+            tag: "unverified".into(),
+            detail: "BIMI-Location header present, but not verified by a trusted receiving server."
+                .into(),
+            evidence: location
+                .map(|l| format!("BIMI-Location: {l}"))
+                .unwrap_or_default(),
+        },
     }
 }
 
@@ -1131,7 +1359,6 @@ fn build_lookalike_check(
     let from = from?;
     let from_dom = email_domain(&from.address).unwrap_or_default();
 
-    // Check punycode / IDN homograph risk in From or Reply-To domains.
     let punycode = from_dom.to_ascii_lowercase().contains("xn--")
         || reply_to.iter().any(|a| {
             email_domain(&a.address).is_some_and(|d| d.to_ascii_lowercase().contains("xn--"))
@@ -1148,7 +1375,6 @@ fn build_lookalike_check(
         });
     }
 
-    // Check display-name email spoofing: e.g. "ceo@bank.com" <attacker@evil.example>
     if let Some(display) = from.name.as_deref()
         && let Some(embedded) = find_embedded_email(display)
         && let Some(embedded_dom) = email_domain(embedded)
@@ -1189,7 +1415,11 @@ struct RawHop {
     is_local: bool,
 }
 
-fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> Vec<RouteHop> {
+fn parse_route_hops(
+    received_top_down: &[String],
+    authserv_id: Option<&str>,
+    trusted_auth_domains: &[String],
+) -> Vec<RouteHop> {
     let raw_hops: Vec<RawHop> = received_top_down
         .iter()
         .take(MAX_HOPS)
@@ -1201,8 +1431,6 @@ fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> 
         return Vec::new();
     }
 
-    // Identify the receiving gate / auth boundary hop (closest to the end that
-    // matches authserv_id, or the last non-local hop).
     let boundary_idx = authserv_id
         .and_then(|aid| {
             let aid_reg = registrable_domain(aid);
@@ -1213,8 +1441,17 @@ fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> 
                 })
             })
         })
-        .or_else(|| raw_hops.iter().rposition(|h| !h.is_local))
-        .unwrap_or(raw_hops.len() - 1);
+        .or_else(|| {
+            if trusted_auth_domains.is_empty() {
+                None
+            } else {
+                raw_hops.iter().rposition(|h| {
+                    h.by_host
+                        .as_deref()
+                        .is_some_and(|by| host_matches_trusted(by, trusted_auth_domains))
+                })
+            }
+        });
 
     let total = raw_hops.len();
     let mut hops = Vec::with_capacity(total);
@@ -1222,7 +1459,7 @@ fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> 
 
     for (idx, hop) in raw_hops.into_iter().enumerate() {
         let step = idx + 1;
-        let boundary = idx == boundary_idx;
+        let boundary = boundary_idx == Some(idx);
 
         let delta = match (prev_ts, hop.timestamp_unix) {
             (None, Some(_)) => Some("origin".into()),
@@ -1340,18 +1577,15 @@ fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> 
             "Transit Relay".into()
         };
 
+        // Keep receiver (`host`) and sender (`from_host` + `ip`) strictly
+        // separate so a card never pairs one server's name with another's IP.
         let host = hop
             .by_host
             .clone()
-            .or_else(|| hop.from_rdns.clone())
-            .or_else(|| hop.from_helo.clone())
-            .unwrap_or_else(|| "Unknown host".into());
+            .unwrap_or_else(|| "Unknown receiving server".into());
+        let from_host = hop.from_rdns.clone().or_else(|| hop.from_helo.clone());
 
-        let from_desc = hop
-            .from_rdns
-            .as_deref()
-            .or(hop.from_helo.as_deref())
-            .unwrap_or("upstream host");
+        let from_desc = from_host.as_deref().unwrap_or("upstream host");
 
         let note = match hop.transport {
             HopTransport::Plaintext => format!(
@@ -1385,6 +1619,7 @@ fn parse_route_hops(received_top_down: &[String], authserv_id: Option<&str>) -> 
             boundary,
             status,
             host,
+            from_host,
             ip: hop.from_ip,
             claimed_helo: hop.from_helo,
             rdns_match,
@@ -1412,6 +1647,7 @@ fn parse_single_received(raw: &str) -> RawHop {
     let (from_helo, from_rdns, from_ip) = parse_received_from(body);
     let by_host = parse_received_by(body);
     let protocol = parse_received_with(body);
+    let receiver_transport_section = extract_receiver_transport_section(body);
 
     let is_local = is_internal_hop(
         from_ip.as_deref(),
@@ -1421,7 +1657,8 @@ fn parse_single_received(raw: &str) -> RawHop {
         protocol.as_deref(),
     );
 
-    let (transport, tls_label) = detect_hop_transport(body, protocol.as_deref(), is_local);
+    let (transport, tls_label) =
+        detect_hop_transport(&receiver_transport_section, protocol.as_deref(), is_local);
 
     RawHop {
         from_helo,
@@ -1435,6 +1672,25 @@ fn parse_single_received(raw: &str) -> RawHop {
         timestamp_unix,
         is_local,
     }
+}
+
+/// Extract ONLY the receiver-generated transport metadata after `with` (or
+/// after `by <host>` when `with` is absent), stopping before any `for <...>`
+/// clause. This excludes sender-controlled `from` HELO/rDNS names so a sender
+/// cannot spoof TLS by naming itself `tlsv1.3.attacker.example`.
+fn extract_receiver_transport_section(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let start = if let Some(with_pos) = find_keyword(&lower, "with") {
+        with_pos
+    } else if let Some(by_pos) = find_keyword(&lower, "by") {
+        by_pos
+    } else {
+        return String::new();
+    };
+    let tail = &body[start..];
+    let tail_lower = tail.to_ascii_lowercase();
+    let end = find_keyword(&tail_lower, "for").unwrap_or(tail.len());
+    tail[..end].trim().to_string()
 }
 
 fn parse_received_from(body: &str) -> (Option<String>, Option<String>, Option<String>) {
@@ -1507,37 +1763,23 @@ fn parse_received_with(body: &str) -> Option<String> {
 }
 
 fn detect_hop_transport(
-    body: &str,
+    receiver_section: &str,
     protocol: Option<&str>,
     is_local: bool,
 ) -> (HopTransport, Option<String>) {
-    let lower = body.to_ascii_lowercase();
+    let lower = receiver_section.to_ascii_lowercase();
     let proto_upper = protocol.unwrap_or_default().to_ascii_uppercase();
 
-    if lower.contains("tlsv1.3") || lower.contains("tls1_3") || lower.contains("tls 1.3") {
-        let prefix = if proto_upper.is_empty() {
-            "TLSv1.3".into()
-        } else {
-            format!("{proto_upper} · TLSv1.3")
-        };
-        return (HopTransport::Tls13, Some(prefix));
-    }
-    if lower.contains("tlsv1.2") || lower.contains("tls1_2") || lower.contains("tls 1.2") {
-        let prefix = if proto_upper.is_empty() {
-            "TLSv1.2".into()
-        } else {
-            format!("{proto_upper} · TLSv1.2")
-        };
-        return (HopTransport::Tls12, Some(prefix));
-    }
-    if lower.contains("tlsv1.1")
-        || lower.contains("tlsv1.0")
-        || lower.contains("tls1_0")
-        || lower.contains("tls1_1")
-        || lower.contains("sslv3")
-        || lower.contains("sslv2")
-    {
-        return (HopTransport::TlsLegacy, Some("Legacy TLS/SSL".into()));
+    // Check explicit plaintext protocols FIRST before scanning for TLS strings.
+    let explicit_plaintext = matches!(
+        proto_upper.as_str(),
+        "SMTP" | "ESMTP" | "ESMTPA" | "UTF8SMTP" | "UTF8SMTPA" | "HTTP"
+    );
+    if explicit_plaintext {
+        if is_local {
+            return (HopTransport::Local, Some(proto_upper));
+        }
+        return (HopTransport::Plaintext, Some("Plain SMTP (NO TLS)".into()));
     }
 
     let encrypted_proto = matches!(
@@ -1550,11 +1792,34 @@ fn detect_hop_transport(
             | "HTTPS"
             | "LMTP+TLS"
             | "LMTPS"
-    ) || lower.contains("using tls")
-        || lower.contains("cipher=")
-        || lower.contains("version=tls");
+    );
 
-    if encrypted_proto {
+    if encrypted_proto || (proto_upper.is_empty() && has_receiver_tls_marker(&lower)) {
+        if lower.contains("tlsv1.3") || lower.contains("tls1_3") || lower.contains("tls 1.3") {
+            let prefix = if proto_upper.is_empty() {
+                "TLSv1.3".into()
+            } else {
+                format!("{proto_upper} · TLSv1.3")
+            };
+            return (HopTransport::Tls13, Some(prefix));
+        }
+        if lower.contains("tlsv1.2") || lower.contains("tls1_2") || lower.contains("tls 1.2") {
+            let prefix = if proto_upper.is_empty() {
+                "TLSv1.2".into()
+            } else {
+                format!("{proto_upper} · TLSv1.2")
+            };
+            return (HopTransport::Tls12, Some(prefix));
+        }
+        if lower.contains("tlsv1.1")
+            || lower.contains("tlsv1.0")
+            || lower.contains("tls1_0")
+            || lower.contains("tls1_1")
+            || lower.contains("sslv3")
+            || lower.contains("sslv2")
+        {
+            return (HopTransport::TlsLegacy, Some("Legacy TLS/SSL".into()));
+        }
         let label = if proto_upper.is_empty() {
             "TLS Encrypted".into()
         } else {
@@ -1574,15 +1839,17 @@ fn detect_hop_transport(
         );
     }
 
-    if matches!(
-        proto_upper.as_str(),
-        "SMTP" | "ESMTP" | "ESMTPA" | "UTF8SMTP" | "UTF8SMTPA" | "HTTP"
-    ) || lower.contains("no tls")
-    {
+    if lower.contains("no tls") {
         return (HopTransport::Plaintext, Some("Plain SMTP (NO TLS)".into()));
     }
 
     (HopTransport::Local, protocol.map(str::to_string))
+}
+
+fn has_receiver_tls_marker(lower_receiver_section: &str) -> bool {
+    lower_receiver_section.contains("using tls")
+        || lower_receiver_section.contains("version=tls")
+        || lower_receiver_section.contains("cipher=")
 }
 
 fn is_internal_hop(
@@ -1723,7 +1990,7 @@ fn summarize_route(
 
 fn build_raw_headers(
     headers: &[MailHeader<'_>],
-    forged_auth_indices: &[usize],
+    untrusted_auth_indices: &[usize],
     hops: &[RouteHop],
 ) -> Vec<RawSafetyHeader> {
     let interesting = [
@@ -1755,8 +2022,8 @@ fn build_raw_headers(
         let (status, untrusted) = if lower == "authentication-results" {
             let idx = auth_idx;
             auth_idx += 1;
-            if forged_auth_indices.contains(&idx) {
-                (SafetyVerdict::Fail, true)
+            if untrusted_auth_indices.contains(&idx) {
+                (SafetyVerdict::Neutral, true)
             } else if val.to_ascii_lowercase().contains("dmarc=fail")
                 || val.to_ascii_lowercase().contains("dkim=fail")
                 || val.to_ascii_lowercase().contains("spf=fail")
@@ -1770,7 +2037,6 @@ fn build_raw_headers(
                 (SafetyVerdict::Neutral, false)
             }
         } else if lower == "received" {
-            // `hops` is reversed relative to top-down `Received` headers.
             let status = hops
                 .len()
                 .checked_sub(recv_idx + 1)
@@ -1778,16 +2044,6 @@ fn build_raw_headers(
                 .map_or(SafetyVerdict::Neutral, |h| h.status);
             recv_idx += 1;
             (status, false)
-        } else if lower == "arc-seal" {
-            let low = val.to_ascii_lowercase();
-            let s = if low.contains("cv=pass") {
-                SafetyVerdict::Pass
-            } else if low.contains("cv=fail") {
-                SafetyVerdict::Fail
-            } else {
-                SafetyVerdict::Neutral
-            };
-            (s, false)
         } else {
             (SafetyVerdict::Neutral, false)
         };
@@ -1804,8 +2060,25 @@ fn build_raw_headers(
 }
 
 // ---------------------------------------------------------------------------
-// Low-level string and RFC helper utilities
+// Low-level string, host-trust, and public-suffix helpers
 // ---------------------------------------------------------------------------
+
+fn host_matches_trusted(host: &str, trusted_domains: &[String]) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    trusted_domains.iter().any(|trusted| {
+        let trusted = trusted.trim().trim_end_matches('.').to_ascii_lowercase();
+        if trusted.is_empty() {
+            return false;
+        }
+        host == trusted
+            || host
+                .strip_suffix(&trusted)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
 
 fn first_header_value(headers: &[MailHeader<'_>], name: &str) -> Option<String> {
     headers
@@ -1889,25 +2162,62 @@ fn find_embedded_email(text: &str) -> Option<&str> {
     None
 }
 
-fn registrable_domain(host: &str) -> String {
+/// Public-suffix-aware registrable domain helper. Preserves tenant labels under
+/// multi-tenant hosting suffixes (such as `github.io`, `pages.dev`,
+/// `vercel.app`, `s3.amazonaws.com`) and common multi-label ccTLD suffixes so
+/// independently controlled subdomains are never collapsed into one owner.
+pub fn registrable_domain(host: &str) -> String {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
     if labels.len() <= 2 {
         return labels.join(".");
     }
-    // Handle common two-level public suffixes (co.uk, com.au, org.uk, etc.).
+
+    // 3-label private suffixes (e.g. `s3.amazonaws.com`, `storage.googleapis.com`).
+    if labels.len() >= 4 {
+        let last_three = labels[labels.len() - 3..].join(".");
+        if THREE_LABEL_SUFFIXES.contains(&last_three.as_str()) {
+            return labels[labels.len() - 4..].join(".");
+        }
+        // Regional S3 endpoints like `<bucket>.s3.us-east-1.amazonaws.com`.
+        if labels[labels.len() - 2] == "amazonaws"
+            && labels[labels.len() - 1] == "com"
+            && labels.len() >= 5
+            && labels[labels.len() - 4] == "s3"
+        {
+            return labels[labels.len() - 5..].join(".");
+        }
+    }
+
+    // 2-label private / multi-tenant hosting suffixes (e.g. `github.io`).
+    let last_two = labels[labels.len() - 2..].join(".");
+    if PRIVATE_MULTI_TENANT_SUFFIXES.contains(&last_two.as_str()) {
+        return labels[labels.len() - 3..].join(".");
+    }
+
+    // Standard 2-label ccTLD public suffixes (e.g. `co.uk`, `com.au`, `co.jp`).
     let second_last = labels[labels.len() - 2];
     let last = labels[labels.len() - 1];
     if last.len() == 2
         && matches!(
             second_last,
-            "co" | "com" | "org" | "net" | "gov" | "edu" | "ac"
+            "co" | "com"
+                | "org"
+                | "net"
+                | "gov"
+                | "govt"
+                | "edu"
+                | "ac"
+                | "or"
+                | "ne"
+                | "go"
+                | "me"
         )
-        && labels.len() >= 3
     {
         return labels[labels.len() - 3..].join(".");
     }
-    labels[labels.len() - 2..].join(".")
+
+    last_two
 }
 
 fn domains_aligned(left: &str, right: &str) -> bool {
@@ -1999,7 +2309,7 @@ fn find_keyword(lower: &str, kw: &str) -> Option<usize> {
 
 fn format_delta(secs: i64) -> String {
     if secs < 0 {
-        return format!("{}s skew", secs);
+        return format!("{secs}s skew");
     }
     if secs < 60 {
         return format!("+{secs}s");
@@ -2026,8 +2336,12 @@ fn truncate(s: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
 
+    fn fastmail_trust() -> Vec<String> {
+        vec!["messagingengine.com".into(), "fastmail.com".into()]
+    }
+
     #[test]
-    fn verified_dmarc_and_tls13_route_passes() -> Result<(), AttachmentError> {
+    fn verified_dmarc_and_tls13_route_passes_with_trusted_gate() -> Result<(), AttachmentError> {
         let raw = concat!(
             "Return-Path: <bounce@stripe.com>\r\n",
             "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
@@ -2045,11 +2359,17 @@ mod tests {
         )
         .as_bytes();
 
-        let safety = inspect_safety(raw)?;
+        let safety = inspect_safety_with_trust(raw, &fastmail_trust())?;
         assert_eq!(safety.verdict, SafetyVerdict::Pass);
         assert_eq!(safety.badge, "Verified · DMARC");
         assert_eq!(safety.route_verdict, SafetyVerdict::Pass);
         assert_eq!(safety.hops.len(), 1);
+        assert_eq!(safety.hops[0].host, "in2-smtp.messagingengine.com");
+        assert_eq!(
+            safety.hops[0].from_host.as_deref(),
+            Some("a14-92.smtp-out.stripe.com")
+        );
+        assert_eq!(safety.hops[0].ip.as_deref(), Some("54.240.14.92"));
         assert_eq!(safety.hops[0].transport, HopTransport::Tls13);
         assert!(safety.hops[0].boundary);
         assert_eq!(safety.hops[0].rdns_match, Some(true));
@@ -2063,89 +2383,154 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_list_mail_with_arc_warns_without_failing() -> Result<(), AttachmentError> {
+    fn untrusted_sender_injected_auth_results_never_appear_verified() -> Result<(), AttachmentError>
+    {
+        let raw = concat!(
+            "Authentication-Results: fake.example; dmarc=pass (p=reject); spf=pass; dkim=pass header.d=bank.example\r\n",
+            "From: Bank <security@bank.example>\r\n",
+            "To: alex@example.com\r\n",
+            "Subject: Reset\r\n\r\nHi.\r\n",
+        )
+        .as_bytes();
+
+        let no_trust = inspect_safety(raw)?;
+        assert_eq!(no_trust.verdict, SafetyVerdict::Neutral);
+        assert_eq!(no_trust.badge, "Unverified");
+        assert!(no_trust.raw_headers.iter().all(|h| h.untrusted));
+
+        let with_fastmail = inspect_safety_with_trust(raw, &fastmail_trust())?;
+        assert_eq!(with_fastmail.verdict, SafetyVerdict::Neutral);
+        assert_eq!(with_fastmail.badge, "Unverified");
+        Ok(())
+    }
+
+    #[test]
+    fn plaintext_helo_spoofing_tlsv13_still_reports_plaintext() -> Result<(), AttachmentError> {
+        let raw = concat!(
+            "Received: from tlsv1.3.attacker.example (vps.attacker.example [198.51.100.44])\r\n",
+            "    by in2-smtp.messagingengine.com with ESMTP for <tlsv1.3@example.com>;\r\n",
+            "    Mon, 30 Nov 2026 09:14:02 +0000\r\n",
+            "From: Test <a@attacker.example>\r\n",
+            "To: alex@example.com\r\n",
+            "Subject: Hi\r\n\r\nBody.\r\n",
+        )
+        .as_bytes();
+
+        let safety = inspect_safety_with_trust(raw, &fastmail_trust())?;
+        assert_eq!(safety.hops[0].transport, HopTransport::Plaintext);
+        assert_eq!(safety.route_verdict, SafetyVerdict::Fail);
+        assert_eq!(safety.verdict, SafetyVerdict::Fail);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_tenant_public_suffix_subdomains_never_align() {
+        assert_ne!(
+            registrable_domain("trusted-project.github.io"),
+            registrable_domain("attacker-project.github.io")
+        );
+        assert!(!domains_aligned(
+            "trusted-project.github.io",
+            "attacker-project.github.io"
+        ));
+        assert!(!domains_aligned(
+            "good.s3.amazonaws.com",
+            "evil.s3.amazonaws.com"
+        ));
+        assert!(domains_aligned("mail.stripe.com", "stripe.com"));
+    }
+
+    #[test]
+    fn fake_arc_seal_and_list_id_cannot_weaken_spf_fail() -> Result<(), AttachmentError> {
+        let raw = concat!(
+            "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
+            "    spf=fail client-ip=198.51.100.99\r\n",
+            "ARC-Seal: i=2; a=rsa-sha256; d=attacker.example; cv=pass; b=forged\r\n",
+            "List-Id: Fake List <fake.attacker.example>\r\n",
+            "From: Victim <ceo@company.example>\r\n",
+            "To: alex@example.com\r\n",
+            "Subject: Wire\r\n\r\nNow.\r\n",
+        )
+        .as_bytes();
+
+        let safety = inspect_safety_with_trust(raw, &fastmail_trust())?;
+        assert!(
+            safety
+                .checks
+                .iter()
+                .any(|c| c.id == "spf" && c.status == SafetyVerdict::Fail)
+        );
+        assert!(
+            safety
+                .checks
+                .iter()
+                .any(|c| c.id == "arc" && c.status == SafetyVerdict::Neutral)
+        );
+        assert_eq!(safety.verdict, SafetyVerdict::Fail);
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_mail_with_prior_provider_auth_header_is_not_labeled_forged()
+    -> Result<(), AttachmentError> {
         let raw = concat!(
             "Return-Path: <design-guild-bounces@lists.example.org>\r\n",
             "Authentication-Results: in1-smtp.messagingengine.com;\r\n",
             "    dmarc=pass header.from=studio.example;\r\n",
             "    dkim=pass header.d=studio.example;\r\n",
-            "    spf=softfail smtp.mailfrom=design-guild-bounces@lists.example.org;\r\n",
+            "    spf=fail smtp.mailfrom=design-guild-bounces@lists.example.org;\r\n",
             "    arc=pass (i=1)\r\n",
-            "ARC-Seal: i=1; a=rsa-sha256; d=lists.example.org; s=arc2025; cv=pass; b=xyz\r\n",
             "Received: from mx.lists.example.org (mx.lists.example.org [198.51.100.24])\r\n",
-            "    by in1-smtp.messagingengine.com with ESMTPS (TLSv1.2 ECDHE-RSA-AES128-GCM);\r\n",
+            "    by in1-smtp.messagingengine.com with ESMTPS (TLSv1.2);\r\n",
             "    Mon, 30 Nov 2026 08:42:02 +0000\r\n",
-            "Received: from out3.studio.example (out3.studio.example [203.0.113.18])\r\n",
-            "    by mx.lists.example.org with ESMTPS (TLSv1.3);\r\n",
-            "    Mon, 30 Nov 2026 08:41:20 +0000\r\n",
+            "Authentication-Results: mx.lists.example.org; dmarc=pass; spf=pass\r\n",
             "List-Id: Design Guild <design-guild.lists.example.org>\r\n",
             "From: Nora Reed <nora@studio.example>\r\n",
             "To: design-guild@lists.example.org\r\n",
-            "Subject: Critique notes\r\n\r\nNotes.\r\n",
+            "Subject: Notes\r\n\r\nHi.\r\n",
         )
         .as_bytes();
 
-        let safety = inspect_safety(raw)?;
+        let safety = inspect_safety_with_trust(raw, &fastmail_trust())?;
         assert_eq!(safety.verdict, SafetyVerdict::Warn);
         assert_eq!(safety.badge, "Caution · Forwarded");
-        assert_eq!(safety.hops.len(), 2);
-        assert_eq!(safety.hops[0].delta.as_deref(), Some("origin"));
-        assert_eq!(safety.hops[1].delta.as_deref(), Some("+42s"));
-        assert_eq!(safety.hops[1].transport, HopTransport::Tls12);
         assert!(
             safety
-                .checks
+                .raw_headers
                 .iter()
-                .any(|c| c.id == "arc" && c.status == SafetyVerdict::Pass)
-        );
-        assert!(
-            safety
-                .checks
-                .iter()
-                .any(|c| c.id == "spf" && c.status == SafetyVerdict::Warn)
+                .any(|h| h.untrusted && h.value.contains("mx.lists.example.org"))
         );
         Ok(())
     }
 
     #[test]
-    fn spoofed_mail_detects_dmarc_fail_plaintext_hop_forged_auth_and_reply_trap()
+    fn aligned_passing_dkim_signature_is_preferred_over_earlier_failed_dkim()
     -> Result<(), AttachmentError> {
         let raw = concat!(
-            "Return-Path: <x88@vps-9914.unknown-host.example>\r\n",
-            "Authentication-Results: in3-smtp.messagingengine.com;\r\n",
-            "    dmarc=fail (p=reject) header.from=paypal.com;\r\n",
-            "    dkim=fail (body hash did not verify) header.d=bulk-send.example;\r\n",
-            "    spf=fail client-ip=185.220.101.44\r\n",
-            "Received: from mail.paypal.com (vps-9914.unknown-host.example [185.220.101.44])\r\n",
-            "    by in3-smtp.messagingengine.com with SMTP;\r\n",
-            "    Mon, 30 Nov 2026 07:19:09 +0000\r\n",
-            "Authentication-Results: mail.paypal.com; dmarc=pass; spf=pass\r\n",
-            "From: \"security@paypal.com\" <service@paypal.com>\r\n",
-            "Reply-To: collect@drop-box.example\r\n",
+            "Return-Path: <bounce@esp.example>\r\n",
+            "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
+            "    dmarc=pass (p=reject) header.from=brand.example;\r\n",
+            "    dkim=fail header.d=esp.example;\r\n",
+            "    dkim=pass header.d=brand.example header.s=s1;\r\n",
+            "    spf=pass smtp.mailfrom=bounce@esp.example\r\n",
+            "From: Brand <hello@brand.example>\r\n",
             "To: alex@example.com\r\n",
-            "Subject: Urgent\r\n\r\nVerify.\r\n",
+            "Subject: Update\r\n\r\nNews.\r\n",
         )
         .as_bytes();
 
-        let safety = inspect_safety(raw)?;
-        assert_eq!(safety.verdict, SafetyVerdict::Fail);
-        assert_eq!(safety.badge, "Unsafe · DMARC Failed");
-        assert_eq!(safety.route_verdict, SafetyVerdict::Fail);
-        assert_eq!(safety.hops[0].transport, HopTransport::Plaintext);
-        assert_eq!(safety.hops[0].rdns_match, Some(false));
-        assert!(
-            safety
-                .checks
-                .iter()
-                .any(|c| c.id == "forged-auth" && c.status == SafetyVerdict::Fail)
-        );
-        assert!(
-            safety
-                .checks
-                .iter()
-                .any(|c| c.id == "identity" && c.status == SafetyVerdict::Fail)
-        );
-        assert!(safety.raw_headers.iter().any(|h| h.untrusted));
+        let safety = inspect_safety_with_trust(raw, &fastmail_trust())?;
+        assert!(safety.checks.iter().any(|c| {
+            c.id == "dkim" && c.status == SafetyVerdict::Pass && c.tag.contains("d=brand.example")
+        }));
+
+        // SPF passed for unrelated `esp.example`, so DMARC must report DKIM
+        // alignment only, not "both SPF and DKIM".
+        assert!(safety.checks.iter().any(|c| {
+            c.id == "dmarc"
+                && c.detail.contains("aligned via DKIM")
+                && !c.detail.contains("both SPF and DKIM")
+        }));
         Ok(())
     }
 

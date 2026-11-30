@@ -1,5 +1,5 @@
 //! Enriched message safety inspection snapshot and clipboard export.
-//! Combines RFC 5322 header/route analysis (`moonmail_mime::inspect_safety`),
+//! Combines RFC 5322 header/route analysis (`moonmail_mime::inspect_safety_with_trust`),
 //! end-to-end S/MIME & OpenPGP verification (`moonmail_crypto`), deceptive
 //! HTML link detection, and local remote-image blocking into one report for
 //! the Message Safety Inspector Sheet.
@@ -20,18 +20,42 @@ impl Mail {
         let id = selected.summary.id;
         let mut safety = self.view.message().safety.clone();
 
-        // Append end-to-end cryptographic protection check (S/MIME / OpenPGP).
-        safety.checks.push(self.crypto_safety_check(id));
-
-        // Append link & remote-tracker safety check.
+        let (crypto_check, pending_crypto) = self.crypto_safety_check(id);
+        safety.checks.push(crypto_check);
         safety.checks.push(self.content_safety_check());
 
-        moonmail_mime::recompute_summary(&mut safety, None);
+        moonmail_mime::recompute_summary(&mut safety, None, pending_crypto);
         Some(safety)
     }
 
-    fn crypto_safety_check(&self, id: MessageId) -> SafetyCheck {
+    fn crypto_safety_check(&self, id: MessageId) -> (SafetyCheck, bool) {
         let same_msg = self.security.message() == Some(id);
+        let checking = same_msg && self.security.checking();
+        let decrypting = same_msg && self.security.decrypting();
+
+        if checking || decrypting {
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
+                    status: SafetyVerdict::Neutral,
+                    tag: if decrypting {
+                        "decrypting…".into()
+                    } else {
+                        "checking…".into()
+                    },
+                    detail: if decrypting {
+                        "Decrypting message in memory and checking signature…".into()
+                    } else {
+                        "Verifying S/MIME or OpenPGP signature in the background…".into()
+                    },
+                    evidence: "Cryptographic verification in progress".into(),
+                },
+                true,
+            );
+        }
+
         let report = if same_msg {
             Some(self.security.report())
         } else {
@@ -40,39 +64,50 @@ impl Mail {
         let error = if same_msg { self.security.error() } else { "" };
 
         if !error.is_empty() {
-            return SafetyCheck {
-                id: "crypto".into(),
-                group: SafetyGroup::IdentityAndContent,
-                name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
-                status: SafetyVerdict::Fail,
-                tag: "check error".into(),
-                detail: format!("Could not verify cryptographic protection: {error}"),
-                evidence: error.to_string(),
-            };
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
+                    status: SafetyVerdict::Fail,
+                    tag: "check error".into(),
+                    detail: format!("Could not verify cryptographic protection: {error}"),
+                    evidence: error.to_string(),
+                },
+                false,
+            );
         }
 
         let Some(report) = report else {
-            return SafetyCheck {
-                id: "crypto".into(),
-                group: SafetyGroup::IdentityAndContent,
-                name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
-                status: SafetyVerdict::Neutral,
-                tag: "unsigned".into(),
-                detail: "Message is not S/MIME or OpenPGP signed. Authenticity relies on DMARC, DKIM, and SPF.".into(),
-                evidence: "No CMS or OpenPGP protection detected".into(),
-            };
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
+                    status: SafetyVerdict::Neutral,
+                    tag: "unsigned".into(),
+                    detail: "Message is not S/MIME or OpenPGP signed. Authenticity relies on DMARC, DKIM, and SPF.".into(),
+                    evidence: "No CMS or OpenPGP protection detected".into(),
+                },
+                false,
+            );
         };
 
         if let Some(unsupported) = &report.unsupported {
-            return SafetyCheck {
-                id: "crypto".into(),
-                group: SafetyGroup::IdentityAndContent,
-                name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
-                status: SafetyVerdict::Warn,
-                tag: "unsupported".into(),
-                detail: format!("Unsupported cryptographic wrapper ({unsupported}); not verified."),
-                evidence: format!("Unsupported protection: {unsupported}"),
-            };
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
+                    status: SafetyVerdict::Warn,
+                    tag: "unsupported".into(),
+                    detail: format!(
+                        "Unsupported cryptographic wrapper ({unsupported}); not verified."
+                    ),
+                    evidence: format!("Unsupported protection: {unsupported}"),
+                },
+                false,
+            );
         }
 
         if let Some(sig) = &report.signature {
@@ -124,61 +159,69 @@ impl Mail {
             } else {
                 sig.addresses.join(", ")
             };
-            return SafetyCheck {
-                id: "crypto".into(),
-                group: SafetyGroup::IdentityAndContent,
-                name: format!("End-to-End Signature ({proto})"),
-                status,
-                tag,
-                detail,
-                evidence: format!(
-                    "Protocol: {proto} | Signer: {} | Bound addresses: {addrs}",
-                    sig.signer
-                ),
-            };
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: format!("End-to-End Signature ({proto})"),
+                    status,
+                    tag,
+                    detail,
+                    evidence: format!(
+                        "Protocol: {proto} | Signer: {} | Bound addresses: {addrs}",
+                        sig.signer
+                    ),
+                },
+                false,
+            );
         }
 
         if report.encrypted {
             let proto = report
                 .protocol
                 .map_or("Encrypted", moonmail_crypto::Protocol::label);
-            return SafetyCheck {
-                id: "crypto".into(),
-                group: SafetyGroup::IdentityAndContent,
-                name: format!("End-to-End Encryption ({proto})"),
-                status: SafetyVerdict::Pass,
-                tag: if report.decrypted {
-                    format!("{proto} Decrypted")
-                } else {
-                    format!("{proto} Encrypted")
+            return (
+                SafetyCheck {
+                    id: "crypto".into(),
+                    group: SafetyGroup::IdentityAndContent,
+                    name: format!("End-to-End Encryption ({proto})"),
+                    status: SafetyVerdict::Pass,
+                    tag: if report.decrypted {
+                        format!("{proto} Decrypted")
+                    } else {
+                        format!("{proto} Encrypted")
+                    },
+                    detail: if report.decrypted {
+                        format!(
+                            "{proto} encrypted message decrypted in memory only; nothing written to disk."
+                        )
+                    } else {
+                        format!("{proto} encrypted message; decrypt in memory to read.")
+                    },
+                    evidence: format!("Protocol: {proto} | Encrypted: true"),
                 },
-                detail: if report.decrypted {
-                    format!(
-                        "{proto} encrypted message decrypted in memory only; nothing written to disk."
-                    )
-                } else {
-                    format!("{proto} encrypted message; decrypt in memory to read.")
-                },
-                evidence: format!("Protocol: {proto} | Encrypted: true"),
-            };
+                false,
+            );
         }
 
-        SafetyCheck {
-            id: "crypto".into(),
-            group: SafetyGroup::IdentityAndContent,
-            name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
-            status: SafetyVerdict::Neutral,
-            tag: "unsigned".into(),
-            detail:
-                "Message is not S/MIME or OpenPGP signed. Integrity relies on DMARC, DKIM, and SPF."
-                    .into(),
-            evidence: "No CMS or OpenPGP signature part present".into(),
-        }
+        (
+            SafetyCheck {
+                id: "crypto".into(),
+                group: SafetyGroup::IdentityAndContent,
+                name: "End-to-End Signature (S/MIME / OpenPGP)".into(),
+                status: SafetyVerdict::Neutral,
+                tag: "unsigned".into(),
+                detail: "Message is not S/MIME or OpenPGP signed. Integrity relies on DMARC, DKIM, and SPF.".into(),
+                evidence: "No CMS or OpenPGP signature part present".into(),
+            },
+            false,
+        )
     }
 
     fn content_safety_check(&self) -> SafetyCheck {
         let deceptive = &self.reader_links.deceptive;
         let link_count = self.reader_links.items.len();
+        let truncated = self.reader_links.truncated;
         let remote_images = self.reader_links.image_urls.len();
         let images_loaded = self
             .image_state
@@ -243,6 +286,27 @@ impl Mail {
             )
         };
 
+        if truncated {
+            let tag = if remote_images > 0 && !images_loaded {
+                format!("partial scan · {remote_images} blocked")
+            } else {
+                "partial scan".into()
+            };
+            return SafetyCheck {
+                id: "content".into(),
+                group: SafetyGroup::IdentityAndContent,
+                name: "Links & Remote Trackers".into(),
+                status: SafetyVerdict::Warn,
+                tag,
+                detail: format!(
+                    "No deceptive links were found in the scanned prefix (first 512 KiB / 100 links), but the message was too large for a complete scan. {tracker_note}"
+                ),
+                evidence: format!(
+                    "Links inspected: {link_count} (scan truncated) · Remote images: {remote_images}"
+                ),
+            };
+        }
+
         let tag = if remote_images > 0 && !images_loaded {
             format!("0 risks · {remote_images} blocked")
         } else {
@@ -261,7 +325,7 @@ impl Mail {
                     "No external links found.".into()
                 } else {
                     format!(
-                        "All {link_count} external {} match their visible domain.",
+                        "All {link_count} external {} match their visible host.",
                         if link_count == 1 { "link" } else { "links" }
                     )
                 }
@@ -307,6 +371,8 @@ impl Mail {
             "checks": safety.checks,
             "hops": safety.hops,
             "raw_headers": safety.raw_headers,
+            "copied": self.view.safety_copied(),
+            "copy_error": self.view.safety_copy_error(),
         })
     }
 
@@ -315,9 +381,17 @@ impl Mail {
         let safety = self.current_safety().context("Safety report unavailable")?;
         let from = format!("{} <{}>", selected.summary.sender, selected.summary.address);
         let report = safety.plain_report(&from, &selected.summary.subject);
-        copy_to_clipboard(&report)?;
-        self.status = "Safety report copied".into();
-        Ok(())
+        match copy_to_clipboard(&report) {
+            Ok(()) => {
+                self.view.set_safety_copy_result(Ok(()));
+                self.status = "Safety report copied".into();
+                Ok(())
+            },
+            Err(error) => {
+                self.view.set_safety_copy_result(Err(error.to_string()));
+                Err(error)
+            },
+        }
     }
 }
 
@@ -347,8 +421,14 @@ mod tests {
         *,
     };
 
-    fn ingest_and_select(raw: &[u8]) -> Result<(tempfile::TempDir, Mail, MessageId)> {
+    fn ingest_and_select(
+        raw: &[u8],
+        connect_fastmail: bool,
+    ) -> Result<(tempfile::TempDir, Mail, MessageId)> {
         let dir = tempfile::tempdir()?;
+        if connect_fastmail {
+            Account::fastmail("alex@example.com")?.save(dir.path())?;
+        }
         let mut mail = Mail::new(dir.path().to_owned(), true);
         let mut archive = Archive::open(dir.path())?;
         let inbox = archive.mailbox("alex@example.com", "INBOX")?;
@@ -376,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_message_snapshot_reports_green_dmarc_tls13_and_blocked_trackers() -> Result<()> {
+    fn verified_message_requires_trusted_account_and_reports_green_dmarc_tls13() -> Result<()> {
         let raw = concat!(
             "Return-Path: <bounce@stripe.com>\r\n",
             "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
@@ -395,28 +475,39 @@ mod tests {
         )
         .as_bytes();
 
-        let (_dir, mail, id) = ingest_and_select(raw)?;
+        // Without a connected provider account, auth headers stay unverified.
+        let (_dir_untrusted, mail_untrusted, _id_u) = ingest_and_select(raw, false)?;
+        assert_eq!(
+            mail_untrusted.snapshot()?["safety"]["verdict"],
+            json!("neutral")
+        );
+
+        // With Fastmail connected, `messagingengine.com` is trusted.
+        let (_dir, mail, id) = ingest_and_select(raw, true)?;
         let snapshot = mail.snapshot()?;
         let safety = &snapshot["safety"];
         assert_eq!(safety["message"], json!(id));
         assert_eq!(safety["verdict"], json!("pass"));
         assert_eq!(safety["badge"], json!("Verified · DMARC"));
         assert_eq!(safety["route_verdict"], json!("pass"));
+        assert_eq!(safety["copied"], json!(false));
         let checks = safety["checks"].as_array().context("checks array")?;
-        assert!(checks.iter().any(|c| c["id"] == "content"
-            && c["status"] == "pass"
-            && c["tag"] == "0 risks · 1 blocked"));
+        assert!(checks.iter().any(|c| {
+            c["id"] == "content" && c["status"] == "pass" && c["tag"] == "0 risks · 1 blocked"
+        }));
         let report = mail
             .current_safety()
             .context("current_safety")?
             .plain_report("Stripe Billing <billing@stripe.com>", "Invoice receipt");
         assert!(report.contains("Verdict: PASS"));
-        assert!(report.contains("Route & Gates:"));
+        assert!(report.contains(
+            "in2-smtp.messagingengine.com (from a14-92.smtp-out.stripe.com [54.240.14.92])"
+        ));
         Ok(())
     }
 
     #[test]
-    fn deceptive_html_link_escalates_message_to_fail_even_when_headers_pass() -> Result<()> {
+    fn multi_tenant_deceptive_link_escalates_to_fail_and_renders_all_tabs() -> Result<()> {
         let raw = concat!(
             "Return-Path: <bounce@paypal.com>\r\n",
             "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
@@ -430,11 +521,11 @@ mod tests {
             "To: alex@example.com\r\n",
             "Subject: Verify\r\n",
             "Content-Type: text/html\r\n\r\n",
-            "<p><a href=\"https://paypa1-verify.example/login\">https://www.paypal.com/security/verify</a></p>\r\n",
+            "<p><a href=\"https://attacker-project.github.io/login\">https://trusted-project.github.io/login</a></p>\r\n",
         )
         .as_bytes();
 
-        let (_dir, mail, _id) = ingest_and_select(raw)?;
+        let (_dir, mail, _id) = ingest_and_select(raw, true)?;
         let snapshot = mail.snapshot()?;
         let safety = &snapshot["safety"];
         assert_eq!(safety["verdict"], json!("fail"));
@@ -446,8 +537,6 @@ mod tests {
                 .any(|c| c["id"] == "content" && c["status"] == "fail")
         );
 
-        // Verify the message-safety Luau mod renders all three tabs without
-        // Moonframe runtime problems.
         let mut workspace = bundled_workspace()?;
         workspace.set_host("mail", data(snapshot));
         for tab in ["overview", "route", "headers"] {
@@ -462,6 +551,59 @@ mod tests {
                 workspace.problems()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_scan_warns_instead_of_unqualified_pass() -> Result<()> {
+        let padding = "a".repeat(520 * 1024);
+        let raw = format!(
+            "Return-Path: <bounce@stripe.com>\r\n\
+Authentication-Results: in2-smtp.messagingengine.com; dmarc=pass (p=reject) header.from=stripe.com; dkim=pass header.d=stripe.com; spf=pass\r\n\
+Received: from a14.smtp-out.stripe.com (a14.smtp-out.stripe.com [54.240.14.92]) by in2-smtp.messagingengine.com with ESMTPS (TLSv1.3); Mon, 30 Nov 2026 09:14:02 +0000\r\n\
+From: Stripe <billing@stripe.com>\r\n\
+To: alex@example.com\r\n\
+Subject: Large body\r\n\
+Content-Type: text/html\r\n\r\n\
+<p>{padding}</p>\r\n"
+        );
+        let (_dir, mail, _id) = ingest_and_select(raw.as_bytes(), true)?;
+        let snapshot = mail.snapshot()?;
+        let safety = &snapshot["safety"];
+        assert_eq!(safety["verdict"], json!("warn"));
+        let checks = safety["checks"].as_array().context("checks array")?;
+        assert!(
+            checks.iter().any(|c| c["id"] == "content"
+                && c["status"] == "warn"
+                && c["tag"] == "partial scan")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_signature_verification_withholds_verified_pass_verdict() -> Result<()> {
+        let raw = concat!(
+            "Return-Path: <bounce@stripe.com>\r\n",
+            "Authentication-Results: in2-smtp.messagingengine.com;\r\n",
+            "    dmarc=pass (p=reject) header.from=stripe.com;\r\n",
+            "    dkim=pass header.d=stripe.com;\r\n",
+            "    spf=pass smtp.mailfrom=bounce@stripe.com\r\n",
+            "Received: from a14.smtp-out.stripe.com (a14.smtp-out.stripe.com [54.240.14.92])\r\n",
+            "    by in2-smtp.messagingengine.com with ESMTPS (TLSv1.3);\r\n",
+            "    Mon, 30 Nov 2026 09:14:02 +0000\r\n",
+            "From: Stripe <billing@stripe.com>\r\n",
+            "To: alex@example.com\r\n",
+            "Subject: Signed receipt\r\n\r\nBody.\r\n",
+        )
+        .as_bytes();
+
+        let (_dir, mut mail, id) = ingest_and_select(raw, true)?;
+        assert_eq!(mail.snapshot()?["safety"]["verdict"], json!("pass"));
+
+        mail.security.set_checking_for_test(id);
+        let pending = mail.snapshot()?;
+        assert_eq!(pending["safety"]["verdict"], json!("neutral"));
+        assert_eq!(pending["safety"]["badge"], json!("Checking signature…"));
         Ok(())
     }
 }

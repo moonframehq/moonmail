@@ -81,7 +81,11 @@ pub struct RouteHop {
     pub role: String,
     pub boundary: bool,
     pub status: SafetyVerdict,
+    /// Receiving server hostname (`by` clause of the `Received` header).
     pub host: String,
+    /// Sending server hostname (`from` rDNS or HELO) paired with [`Self::ip`].
+    pub from_host: Option<String>,
+    /// Sending server IP address (`from` clause) paired with [`Self::from_host`].
     pub ip: Option<String>,
     pub claimed_helo: Option<String>,
     pub rdns_match: Option<bool>,
@@ -155,11 +159,12 @@ impl MessageSafety {
         if !self.hops.is_empty() {
             out.push_str("\nRoute & Gates:\n");
             for hop in &self.hops {
-                let ip = hop
-                    .ip
-                    .as_deref()
-                    .map(|ip| format!(" [{ip}]"))
-                    .unwrap_or_default();
+                let sender = match (hop.from_host.as_deref(), hop.ip.as_deref()) {
+                    (Some(from), Some(ip)) => format!(" (from {from} [{ip}])"),
+                    (Some(from), None) => format!(" (from {from})"),
+                    (None, Some(ip)) => format!(" (from [{ip}])"),
+                    (None, None) => String::new(),
+                };
                 let delta = hop
                     .delta
                     .as_deref()
@@ -171,7 +176,7 @@ impl MessageSafety {
                     hop.status.as_str().to_uppercase(),
                     hop.role,
                     hop.host,
-                    ip,
+                    sender,
                     delta,
                     hop.note
                 ));

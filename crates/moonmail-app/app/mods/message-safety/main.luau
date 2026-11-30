@@ -137,8 +137,15 @@ local function hop_card(hop, is_last)
 			else "foreground/10",
 	}
 
-	local host_text = hop.host or "Unknown host"
-	if hop.ip and hop.ip ~= "" then host_text ..= "  [" .. hop.ip .. "]" end
+	local host_text = hop.host or "Unknown receiving server"
+	local sender_line = nil
+	if hop.from_host and hop.from_host ~= "" and hop.ip and hop.ip ~= "" then
+		sender_line = "From: " .. hop.from_host .. "  [" .. hop.ip .. "]"
+	elseif hop.from_host and hop.from_host ~= "" then
+		sender_line = "From: " .. hop.from_host
+	elseif hop.ip and hop.ip ~= "" then
+		sender_line = "From: [" .. hop.ip .. "]"
+	end
 
 	return ui.row { align = "stretch", gap = "normal", shrink = false,
 		ui.column { width = 24, shrink = false, align = "center", gap = "none",
@@ -172,6 +179,7 @@ local function hop_card(hop, is_last)
 					if time_label ~= "" then ui.text { time_label, style = { font = "mono", font_size = 10, color = "muted-foreground" }, truncate = true } else nil,
 				},
 				ui.text { host_text, class = "ms-mono", weight = "semibold", wrap = true },
+				if sender_line then ui.text { sender_line, class = "ms-mono", size = "small", tone = "muted", wrap = true } else nil,
 				if #chips > 0 then ui.row { wrap = true, gap = "small", table.unpack(chips) } else nil,
 				if hop.note and hop.note ~= "" then
 					ui.text {
@@ -249,16 +257,14 @@ return mod {
 	window = { size = { width = 580, height = 650 }, min_size = { width = 480, height = 460 }, titlebar = "hidden", traffic_lights = { x = 16, y = 16 } },
 	subscribe = { "provider/mail" },
 	init = function()
-		return { tab = "overview", expanded = "dmarc", copied = false, last_message = nil }
+		return { tab = "overview", expanded = "dmarc", last_message = nil }
 	end,
 	update = function(state, msg)
 		if msg == "open" then
-			state.copied = false
 			return state, { { to = "app:window", msg = { open = "message-safety" } } }
 		elseif msg == "close" then
 			return state, { { to = "app:window", msg = { close = "message-safety" } } }
 		elseif msg == "copy-report" then
-			state.copied = true
 			return state, { { to = "provider:mail", msg = { action = "copy_safety_report" } } }
 		elseif type(msg) == "table" then
 			if msg.topic == "provider/mail" then
@@ -267,7 +273,6 @@ return mod {
 				if id ~= state.last_message then
 					state.last_message = id
 					state.expanded = "dmarc"
-					state.copied = false
 				end
 			elseif msg.tab then
 				state.tab = msg.tab
@@ -395,9 +400,12 @@ return mod {
 
 			-- Footer
 			ui.row { class = "ms-footer", shrink = false, align = "center", gap = "small",
-				ui.button { label = if state.copied then "Copied ✓" else "Copy safety report", small = true, variant = "outline", msg = "copy-report" },
+				ui.button { label = if safety.copied then "Copied ✓" else "Copy safety report", small = true, variant = "outline", msg = "copy-report" },
 				if tab ~= "headers" then
 					ui.button { label = "Inspect raw headers", small = true, variant = "ghost", msg = { tab = "headers" } }
+				else nil,
+				if safety.copy_error and safety.copy_error ~= "" then
+					ui.text { safety.copy_error, size = "small", tone = "danger", truncate = true }
 				else nil,
 				ui.spacer {},
 				ui.button { label = "Done", small = true, variant = "primary", msg = "close" },

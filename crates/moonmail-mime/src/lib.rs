@@ -15,6 +15,6 @@ pub use {
     list_post::list_post_address,
     mailparse_adapter::{MailparseError, MailparseParser},
     reader_headers::{ReaderHeaders, reader_headers},
-    safety::{inspect_safety, recompute_summary},
+    safety::{inspect_safety, inspect_safety_with_trust, recompute_summary, registrable_domain},
     stalwart::{StalwartError, StalwartParser},
 };
