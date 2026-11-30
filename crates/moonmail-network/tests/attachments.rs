@@ -22,6 +22,7 @@ fn restart_safe_attachments_freeze_exact_bytes_in_mime_and_outbox() -> Result {
     };
     for (number, bytes) in [&first, &second].into_iter().enumerate() {
         draft.attachments.push(DraftAttachment {
+            calendar_reply: false,
             id: number.to_string(),
             name: "café.bin".into(),
             blob: blobs.put(bytes)?,
@@ -74,6 +75,7 @@ fn corruption_size_mismatch_and_attachment_limits_fail_without_partial_mime() ->
     let mut draft = Draft {
         recipients: "peer@example.org".into(),
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "one".into(),
             name: "file.bin".into(),
             blob: blob.clone(),
@@ -96,5 +98,40 @@ fn corruption_size_mismatch_and_attachment_limits_fail_without_partial_mime() ->
     draft.attachments[0].bytes = 4;
     draft.attachments = vec![draft.attachments[0].clone(); 17];
     assert!(draft.validate_attachments().is_err());
+    Ok(())
+}
+
+#[test]
+fn calendar_acceptance_preserves_reply_method_in_the_frozen_message() -> Result {
+    let directory = tempfile::tempdir()?;
+    let blobs = FileBlobs::attachments(directory.path());
+    let ics=b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:fixture\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let account = Account::fastmail("bob@example.test")?;
+    let draft = Draft {
+        id: "reply".into(),
+        account: account.email.clone(),
+        recipients: "alice@example.test".into(),
+        attachments: vec![DraftAttachment {
+            id: "ical".into(),
+            name: "reply.ics".into(),
+            bytes: ics.len() as u64,
+            blob: blobs.put(ics)?,
+            calendar_reply: true,
+        }],
+        ..Default::default()
+    };
+    let (raw, envelope) = prepare_message_with_attachments(&account, &draft, &blobs)?;
+    assert_eq!(envelope, ["alice@example.test"]);
+    let parsed = mailparse::parse_mail(&raw)?;
+    let part = parsed
+        .subparts
+        .iter()
+        .find(|p| p.ctype.mimetype == "text/calendar")
+        .ok_or("missing scheduling part")?;
+    assert_eq!(
+        part.ctype.params.get("method").map(String::as_str),
+        Some("REPLY")
+    );
+    assert_eq!(part.get_body_raw()?, ics);
     Ok(())
 }

@@ -133,10 +133,11 @@ impl Mail {
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
         let lists = self.backfill_lists()?;
-        if lists && !self.boxes.lists.is_empty() {
+        let lists_visible = lists && !self.boxes.lists.is_empty();
+        if lists_visible {
             self.boxes.lists = self.archive()?.mailing_lists(200)?;
         }
-        Ok(self.refresh_smart_counts(false)? || lists)
+        Ok(self.refresh_smart_counts(false)? || lists_visible)
     }
 
     /// Tell the shell what the Dock badge and menu bar item show, on change.
@@ -274,10 +275,14 @@ impl Mail {
         Ok(())
     }
 
-    pub(super) fn mailbox_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+    pub(super) fn mailbox_snapshot(
+        &self,
+        snapshot: &mut serde_json::Value,
+        mailboxes: &[moonmail_core::Mailbox],
+        searches: &[moonmail_store::SavedSearch],
+    ) -> Result<()> {
         snapshot["scope_count"] = json!(self.boxes.scope);
         snapshot["all_count"] = json!(self.boxes.all);
-        let searches = self.archive()?.saved_searches()?;
         snapshot["smart_mailboxes"] = json!(
             searches
                 .iter()
@@ -306,11 +311,7 @@ impl Mail {
         let mut empty = serde_json::Value::Null;
         if let Some(id) = self.query.mailbox
             && !self.demo
-            && let Some(folder) = self
-                .archive()?
-                .mailboxes()?
-                .into_iter()
-                .find(|folder| folder.id == id)
+            && let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
             && folder.account != "local"
             && folder.epoch > 0
             && folder.selectable

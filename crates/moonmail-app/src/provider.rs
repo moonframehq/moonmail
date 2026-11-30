@@ -22,6 +22,9 @@ mod account_settings;
 mod accounts;
 #[path = "provider_attachments.rs"]
 mod attachments;
+#[path = "provider_calendar.rs"]
+mod calendar;
+pub use calendar::{CalendarProvider, CalendarSlot};
 #[cfg(feature = "capture")]
 #[path = "provider_capture.rs"]
 mod capture;
@@ -147,6 +150,11 @@ pub struct Mail {
     certificates: account_settings::Certificates,
     identity_account: Option<String>,
     job: Option<Receiver<Event>>,
+    calendar_slot: CalendarSlot,
+    cached_snapshot: Option<serde_json::Value>,
+    last_slow_tick: Option<std::time::Instant>,
+    last_calendar_mail_publish: Option<std::time::Instant>,
+    deferred_mail_refresh: bool,
     workers: sync::Workers,
     maildir: Option<crate::live_maildir::Worker>,
     msgvault: Option<crate::msgvault::Worker>,
@@ -177,6 +185,7 @@ pub struct Mail {
 
 impl Mail {
     pub fn new(root: PathBuf, demo: bool) -> Self {
+        let calendar_slot = CalendarSlot::new(root.clone(), demo);
         Self {
             root,
             demo,
@@ -225,6 +234,11 @@ impl Mail {
             certificates: Default::default(),
             identity_account: None,
             job: None,
+            calendar_slot,
+            cached_snapshot: None,
+            last_slow_tick: None,
+            last_calendar_mail_publish: None,
+            deferred_mail_refresh: false,
             workers: sync::Workers::default(),
             maildir: None,
             msgvault: None,
@@ -255,6 +269,11 @@ impl Mail {
     }
     pub fn with_composers(mut self, windows: crate::composer_windows::Windows) -> Self {
         self.composers = Some(windows);
+        self
+    }
+
+    pub fn with_calendar(mut self, slot: CalendarSlot) -> Self {
+        self.calendar_slot = slot;
         self
     }
 
@@ -418,6 +437,13 @@ impl Mail {
             "font_families":self.font_families,"font_preview_url":self.font_preview_url,
             "discovery":self.discovery,"discovering":self.discovery_job.is_some(),"discovery_error":self.discovery_error,
         });
+        if !self.calendar_slot.has_provider() {
+            self.calendar_slot.with(|cal| {
+                snapshot["calendar"] = json!(cal.view);
+                snapshot["calendar_writing"] = json!(cal.remote.writing);
+                snapshot["calendar_sync_status"] = json!(cal.remote.status(cal.view.as_ref()));
+            });
+        }
         snapshot["action_scope"] = json!(self.action_scope());
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
@@ -477,8 +503,9 @@ impl Mail {
         }
         snapshot["deletion_folders"] = json!(deletion_folders);
         snapshot["folder_operations"] = json!(archive.folder_operations()?);
+        let saved_searches = archive.saved_searches()?;
         self.keyword_snapshot(&mut snapshot)?;
-        self.mailbox_snapshot(&mut snapshot)?;
+        self.mailbox_snapshot(&mut snapshot, &mailboxes, &saved_searches)?;
         self.junk_snapshot(&mut snapshot)?;
         self.toolbar_snapshot(&mut snapshot)?;
         self.history_snapshot(&mut snapshot);
@@ -490,7 +517,7 @@ impl Mail {
         snapshot["syncing"] = json!(self.workers.running());
         snapshot["account_sync_status"] = json!(self.workers.details());
         snapshot["sync_schedule"] = json!(self.workers.label());
-        snapshot["saved_searches"] = json!(archive.saved_searches()?);
+        snapshot["saved_searches"] = json!(saved_searches);
         snapshot["people"] = json!(self.people);
         snapshot["active_saved_search"] = json!(self.active_saved_search);
         let move_selection = self.move_selection();
@@ -571,9 +598,29 @@ impl Mail {
         Ok(rows)
     }
 
-    fn publish(&self, host: &Handle) -> Result<()> {
-        host.publish_json(&self.snapshot()?);
+    fn publish(&mut self, host: &Handle) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        host.publish_json(&snapshot);
+        self.cached_snapshot = Some(snapshot);
         Ok(())
+    }
+
+    fn publish_calendar(&mut self, host: &Handle) -> Result<()> {
+        if let Some(snapshot) = &mut self.cached_snapshot {
+            if !self.calendar_slot.has_provider() {
+                self.calendar_slot.with(|cal| {
+                    snapshot["calendar"] = json!(cal.view);
+                    snapshot["calendar_writing"] = json!(cal.remote.writing);
+                    snapshot["calendar_sync_status"] = json!(cal.remote.status(cal.view.as_ref()));
+                });
+            }
+            snapshot["busy"] = json!(self.job.is_some());
+            snapshot["status"] = json!(self.status);
+            snapshot["error"] = json!(self.error);
+            host.publish_json(snapshot);
+            return Ok(());
+        }
+        self.publish(host)
     }
 
     fn launch(
@@ -705,8 +752,22 @@ impl Mail {
             self.checked.clear();
         }
         match action.as_str() {
+            "calendar_open" | "calendar_attach" | "calendar_folder" | "calendar_load"
+            | "calendar_connect" | "calendar_invite" | "calendar_accept" => {
+                self.handle_calendar(&action, &message)?;
+            },
+            "calendar_jump" => {
+                self.calendar_jump(&message)?;
+            },
+            "calendar_mail_accept" => self.accept_mail_invite(&message)?,
             "toggle_scramble" => self.scrambled = !self.scrambled,
-            "partition_close" => self.partition_panel = false,
+            "partition_close" => {
+                self.partition_panel = false;
+                self.calendar_slot.with(|cal| cal.active = false);
+                if std::mem::take(&mut self.deferred_mail_refresh) {
+                    self.refresh()?;
+                }
+            },
             "people" => self.people = self.archive()?.frequent_correspondents(30)?,
             "partition_open" | "partition_field" | "partition_first" | "partition_next"
             | "partition_choose" => self.handle_partition(&action, &message)?,
@@ -1333,7 +1394,9 @@ impl Mail {
                 let email = text("account");
                 let account =
                     Account::load_for(&self.root, &email)?.context("Choose a connected account")?;
+                self.evict_calendar_account(&account.email, true)?;
                 self.launch(move |root, _| {
+                    Auth::new(Keychain).forget_calendar(account.provider, &account.email)?;
                     Auth::new(Keychain).disconnect(&account.email)?;
                     Account::remove(&root, &account.email)?;
                     Ok(())
@@ -1425,6 +1488,9 @@ impl Mail {
             self.select(row.id, true)?;
         }
         self.record_history();
+        if let Err(error) = self.prewarm_calendar() {
+            self.error = format!("Could not restore calendar source: {error:#}");
+        }
         Ok(())
     }
 }
@@ -1446,8 +1512,46 @@ impl Native for Mail {
             );
             return;
         }
-        if message.get("action").and_then(Data::as_str) != Some("toggle_scramble") {
+        let action = message
+            .get("action")
+            .and_then(Data::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let had_error = !self.error.is_empty();
+        if action != "toggle_scramble" {
             self.error.clear();
+        }
+        // Calendar navigation and view switches do not touch the mail archive, so
+        // patch only the calendar slice of the cached snapshot to keep them instant.
+        if matches!(
+            action.as_str(),
+            "calendar_open"
+                | "calendar_jump"
+                | "calendar_attach"
+                | "calendar_folder"
+                | "calendar_load"
+                | "calendar_connect"
+                | "calendar_invite"
+                | "calendar_accept"
+        ) {
+            let result = if action == "calendar_jump" {
+                self.calendar_jump(&message)
+            } else {
+                self.handle_calendar(&action, &message)
+            };
+            let changed = match result {
+                Ok(changed) => changed,
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    true
+                },
+            };
+            if (changed || had_error)
+                && let Err(error) = self.publish_calendar(host)
+            {
+                host.fail(format!("{error:#}"));
+            }
+            return;
         }
         let window = self.composer_window_event(&message);
         let window_id = message.get("id").and_then(Data::as_str).map(str::to_owned);
@@ -1464,15 +1568,25 @@ impl Native for Mail {
         }
     }
     fn tick(&mut self, host: &Handle) {
-        let mut changed = match self.poll_images() {
+        let mut mail_changed = false;
+        let mut calendar_changed = false;
+        let mut other_changed = match self.poll_images() {
             Ok(changed) => changed,
             Err(error) => {
                 self.error = format!("{error:#}");
                 true
             },
         };
-        changed |= self.poll_unsubscribe();
-        changed |= self.poll_security().unwrap_or_else(|error| {
+        calendar_changed |= self.poll_calendar_folder().unwrap_or_else(|e| {
+            self.error = format!("{e:#}");
+            true
+        });
+        calendar_changed |= self.poll_calendar_remote().unwrap_or_else(|e| {
+            self.error = format!("{e:#}");
+            true
+        });
+        other_changed |= self.poll_unsubscribe();
+        other_changed |= self.poll_security().unwrap_or_else(|error| {
             self.error = format!("{error:#}");
             true
         });
@@ -1485,13 +1599,13 @@ impl Native for Mail {
                         Err(error) => self.discovery_error = error,
                     }
                     self.discovery_job = None;
-                    changed = true;
+                    other_changed = true;
                 },
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.discovery_error =
                         "Provider lookup stopped. Choose from the list or try again.".into();
                     self.discovery_job = None;
-                    changed = true;
+                    other_changed = true;
                 },
                 Err(mpsc::TryRecvError::Empty) => {},
             }
@@ -1505,17 +1619,25 @@ impl Native for Mail {
                         if !done {
                             self.error =
                                 "Network worker stopped unexpectedly; use Sync to retry".into();
-                            changed = true;
+                            other_changed = true;
                             done = true;
                         }
                         break;
                     },
                 };
-                changed = true;
                 match event {
-                    Event::Progress(status) => self.status = status,
-                    Event::CertificateRefused => self.certificates.refused(),
-                    Event::Certificates(email, found) => self.certificates.found(email, found),
+                    Event::Progress(status) => {
+                        self.status = status;
+                        other_changed = true;
+                    },
+                    Event::CertificateRefused => {
+                        self.certificates.refused();
+                        other_changed = true;
+                    },
+                    Event::Certificates(email, found) => {
+                        self.certificates.found(email, found);
+                        other_changed = true;
+                    },
                     Event::Done(result) => {
                         done = true;
                         match result {
@@ -1527,6 +1649,7 @@ impl Native for Mail {
                                 self.error = error;
                             },
                         }
+                        mail_changed = true;
                     },
                 }
             }
@@ -1535,19 +1658,13 @@ impl Native for Mail {
             self.job = None;
             if let Err(error) = self.configure_workers().and_then(|()| self.start_maildir()) {
                 self.error = format!("{error:#}");
+                other_changed = true;
             }
         }
-        let mut maildir_changed = match self.outside_changes() {
-            Ok(outside) => outside,
-            Err(error) => {
-                self.error = format!("{error:#}");
-                true
-            },
-        };
-        changed |= maildir_changed;
+        let mut maildir_changed = false;
         if let Some(worker) = &self.maildir {
             for event in worker.events.try_iter() {
-                changed = true;
+                mail_changed = true;
                 maildir_changed = true;
                 self.prepared_search = None;
                 match event {
@@ -1566,7 +1683,7 @@ impl Native for Mail {
         }
         if let Some(worker) = &self.msgvault {
             for event in worker.events.try_iter() {
-                changed = true;
+                mail_changed = true;
                 maildir_changed = true;
                 self.prepared_search = None;
                 match event {
@@ -1584,6 +1701,23 @@ impl Native for Mail {
                 }
             }
         }
+        let run_slow = mail_changed
+            || self
+                .last_slow_tick
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250));
+        if run_slow {
+            self.last_slow_tick = Some(std::time::Instant::now());
+            let outside = match self.outside_changes() {
+                Ok(outside) => outside,
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    other_changed = true;
+                    false
+                },
+            };
+            mail_changed |= outside;
+            maildir_changed |= outside;
+        }
         if maildir_changed
             && let Some(selected) = &mut self.selected
             && let Some(archive) = &self.archive
@@ -1600,41 +1734,75 @@ impl Native for Mail {
                 Err(error) => self.error = format!("{error:#}"),
             }
         }
-        match self.poll_workers() {
-            Ok(started) => changed |= started,
-            Err(error) => {
-                self.error = format!("{error:#}");
-                changed = true;
-            },
-        }
-        match self.index_pending() {
-            Ok(indexed) => changed |= indexed,
-            Err(error) => {
-                self.error = format!("{error:#}");
-                changed = true;
-            },
-        }
-        match self.mailbox_tick() {
-            Ok(counted) => changed |= counted,
-            Err(error) => {
-                self.error = format!("{error:#}");
-                changed = true;
-            },
-        }
-        if changed && let Err(error) = self.refresh().and_then(|()| self.publish(host)) {
-            host.fail(format!("{error:#}"));
-        }
-        if let Err(error) = self.publish_badges(host) {
-            host.fail(format!("{error:#}"));
-        }
-        if let Some(event) = self.outside.composer.take() {
-            let id = self.outside.composer_id.take();
-            if let Err(error) = self.composer_event(host, event, id.as_deref()) {
-                host.fail(error.to_string());
+        if run_slow {
+            match self.poll_workers() {
+                Ok(started) => mail_changed |= started,
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    other_changed = true;
+                },
+            }
+            match self.index_pending() {
+                Ok(indexed) => {
+                    // Background FTS5 indexing only affects the UI when a search is active.
+                    if indexed
+                        && (!self.search.trim().is_empty() || self.active_saved_search.is_some())
+                    {
+                        mail_changed = true;
+                    }
+                },
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    other_changed = true;
+                },
+            }
+            match self.mailbox_tick() {
+                Ok(counted) => mail_changed |= counted,
+                Err(error) => {
+                    self.error = format!("{error:#}");
+                    other_changed = true;
+                },
             }
         }
-        if let Err(error) = self.refresh_composers(host, maildir_changed) {
-            host.fail(error.to_string());
+        if mail_changed {
+            // While the user is viewing the Calendar, throttle background mail
+            // sync redraws so GPUI stays responsive for calendar interactions.
+            let throttled = self.calendar_slot.is_active()
+                && !other_changed
+                && self
+                    .last_calendar_mail_publish
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500));
+            if throttled {
+                self.deferred_mail_refresh = true;
+            } else {
+                self.deferred_mail_refresh = false;
+                if self.calendar_slot.is_active() {
+                    self.last_calendar_mail_publish = Some(std::time::Instant::now());
+                }
+                if let Err(error) = self.refresh().and_then(|()| self.publish(host)) {
+                    host.fail(format!("{error:#}"));
+                }
+            }
+        } else if other_changed {
+            if let Err(error) = self.publish(host) {
+                host.fail(format!("{error:#}"));
+            }
+        } else if calendar_changed && let Err(error) = self.publish_calendar(host) {
+            host.fail(format!("{error:#}"));
+        }
+        if run_slow {
+            if let Err(error) = self.publish_badges(host) {
+                host.fail(format!("{error:#}"));
+            }
+            if let Some(event) = self.outside.composer.take() {
+                let id = self.outside.composer_id.take();
+                if let Err(error) = self.composer_event(host, event, id.as_deref()) {
+                    host.fail(error.to_string());
+                }
+            }
+            if let Err(error) = self.refresh_composers(host, maildir_changed) {
+                host.fail(error.to_string());
+            }
         }
     }
 }

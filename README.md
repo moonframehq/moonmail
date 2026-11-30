@@ -132,3 +132,7 @@ development.
 ## License
 
 [MIT](LICENSE)
+
+### Calendars
+
+Moonmail shows Fastmail and iCloud calendars through CalDAV and Google calendars through Calendar API v3. Browse day, week, month and year views, or attach a read-only iCalendar folder fed by the optional Microsoft Work IQ helper. See the [calendar setup and invitation guide](docs/guide.md#calendars). Run the two-account scheduling fixture with `just test-caldav` and the protocol tests with `cargo test --locked -p moonmail-calendar`. Run `just test-workiq` for the offline Microsoft calendar export tests. The CalDAV fixture uses `alice@example.test` and `bob@example.test`, both with password `fixture`, and discards its data on exit.

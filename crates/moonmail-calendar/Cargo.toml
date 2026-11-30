@@ -1,0 +1,22 @@
+[package]
+edition.workspace      = true
+license.workspace      = true
+name                   = "moonmail-calendar"
+publish.workspace      = true
+rust-version.workspace = true
+version.workspace      = true
+
+[dependencies]
+chrono.workspace     = true
+chrono-tz.workspace  = true
+reqwest.workspace    = true
+roxmltree.workspace  = true
+secrecy.workspace    = true
+serde.workspace      = true
+serde_json.workspace = true
+thiserror.workspace  = true
+url.workspace        = true
+uuid.workspace       = true
+
+[lints]
+workspace = true

@@ -16,6 +16,7 @@ fn draft(id: &str) -> Draft {
         reply_id: "parent@example.org".into(),
         references: vec!["root@example.org".into()],
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "file-one".into(),
             name: "notes.txt".into(),
             blob: "a".repeat(64),

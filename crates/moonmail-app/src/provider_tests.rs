@@ -8,7 +8,10 @@ pub(super) fn data(value: Value) -> Data {
     match value {
         Value::Null => Data::Nil,
         Value::Bool(value) => Data::Bool(value),
-        Value::Number(value) => Data::Integer(value.as_i64().unwrap_or_default()),
+        Value::Number(value) => value.as_i64().map_or_else(
+            || Data::Number(value.as_f64().unwrap_or_default()),
+            Data::Integer,
+        ),
         Value::String(value) => Data::String(value),
         Value::Array(values) => Data::List(values.into_iter().map(data).collect()),
         Value::Object(values) => {
@@ -143,6 +146,171 @@ fn assistant_sends_only_changed_mail_context() -> Result<()> {
             .context("Missing new chat context")?
             .contains("Mail view: search unread")
     );
+    Ok(())
+}
+
+#[test]
+fn assistant_follows_calendar_view_suggestions_and_context() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("studio.ics"),
+        include_bytes!("../../../fixtures/caldav/studio.ics"),
+    )?;
+    let mut mail = Mail::new(root.path().to_owned(), true);
+    mail.initialize()?;
+    mail.handle(data(
+        json!({"action":"calendar_attach","paths":[folder.path()],"anchor":"2026-11-25"}),
+    ))?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mail.calendar_slot.with(|cal| cal.view.is_none()) {
+        mail.poll_calendar_folder()?;
+        anyhow::ensure!(std::time::Instant::now() < until, "Calendar load timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // `app_state` exposes calendar data (including cached events in Year mode),
+    // while mutations such as `calendar_invite` stay user-only.
+    mail.handle(data(json!({"action":"calendar_jump","mode":"year"})))?;
+    let state = mail.calendar_agent_state();
+    assert_eq!(state["mode"], "year");
+    assert_eq!(state["read_only_folder"], true);
+    assert!(
+        state["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|e| e["title"] == "Drawings review")),
+        "Year view app_state still exposes cached events for the assistant"
+    );
+    assert!(AGENT_ACTIONS.contains(&"calendar_jump"));
+    for user_only in [
+        "calendar_attach",
+        "calendar_connect",
+        "calendar_invite",
+        "calendar_accept",
+        "calendar_mail_accept",
+    ] {
+        assert!(
+            !AGENT_ACTIONS.contains(&user_only),
+            "{user_only} must stay user-only"
+        );
+    }
+
+    let mut workspace = ui_workspace()?;
+    workspace.set_host("mail", data(mail.snapshot()?));
+    let assistant_tree = |workspace: &Workspace| -> Result<String> {
+        let panel = workspace.slot("mail-agent").context("Missing Assistant")?;
+        let diag = panel.view_diagnostics("mail-agent");
+        anyhow::ensure!(diag.is_empty(), "mail-agent diagnostics: {diag:?}");
+        let chat = workspace
+            .slot("mail-agent/agent-chat#mail-assistant-1")
+            .context("Missing agent-chat instance")?;
+        Ok(format!(
+            "{:?}",
+            chat.view().context("Missing agent-chat view")?
+        ))
+    };
+    let submit = |workspace: &mut Workspace| -> Result<Option<String>> {
+        workspace.take_outbox();
+        workspace.send(
+            "mail-agent",
+            "agent-chat#mail-assistant-1",
+            data(json!({"msg":"send","value":"What is on my schedule?"})),
+        );
+        let (_, _, prompt) = workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(provider, _, msg)| provider == "chat" && msg.get("prompt").is_some())
+            .context("No outgoing Assistant prompt")?;
+        Ok(prompt
+            .get("context")
+            .and_then(Data::as_str)
+            .map(str::to_owned))
+    };
+
+    // On Mail, the assistant starts about mail.
+    assert!(assistant_tree(&workspace)?.contains("Ask about your mail"));
+
+    // Opening Calendar switches the assistant UI and prompt context to calendar.
+    workspace.send("shell", "shell", "calendars".into());
+    workspace.send("shell", "shell", "toggle-agent".into());
+    let cal_panel = assistant_tree(&workspace)?;
+    assert!(cal_panel.contains("Ask about your calendar"));
+    assert!(cal_panel.contains("What's on my schedule?"));
+    assert!(!cal_panel.contains("Summarize my unread mail"));
+
+    workspace.send(
+        "provider:chat",
+        "mail-agent",
+        data(json!({"msg":"chat-started","generation":1,"chat":"cal-chat"})),
+    );
+    let year_ctx = submit(&mut workspace)?.context("Missing Year calendar context")?;
+    assert!(year_ctx.contains("Active view: calendar"));
+    assert!(year_ctx.contains("Calendar view: year view for 2026"));
+    assert!(year_ctx.contains("Selected event: none"));
+    assert!(year_ctx.contains("Calendar events: November ("));
+    assert!(!year_ctx.contains("Open email:"));
+
+    let delivered_year = json!({"kind":{"type":"user","text":format!("<app-context>\n{year_ctx}\n</app-context>\n\nWhat is on my schedule?")}});
+    workspace.set_host(
+        "chat",
+        data(json!({"chats":[{"id":"cal-chat","status":"live","transcript":{"entries":[delivered_year.clone()]}}]})),
+    );
+    assert_eq!(submit(&mut workspace)?, None);
+
+    // Switching to Month view and selecting an event sends only the changed calendar fields.
+    mail.handle(data(json!({"action":"calendar_jump","mode":"month"})))?;
+    let month_snapshot = mail.snapshot()?;
+    let revision = month_snapshot["calendar"]["revision"]
+        .as_str()
+        .context("calendar revision")?
+        .to_owned();
+    let drawings_index = month_snapshot["calendar"]["events"]
+        .as_array()
+        .context("events")?
+        .iter()
+        .position(|e| e["title"] == "Drawings review")
+        .context("Drawings review")?
+        + 1;
+    workspace.set_host("mail", data(month_snapshot));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"calendar_event": format!("{revision}/{drawings_index}")})),
+    );
+    let month_ctx = submit(&mut workspace)?.context("Missing Month calendar context")?;
+    assert!(!month_ctx.contains("Active view:"));
+    assert!(month_ctx.contains("Calendar view: month view for November 2026"));
+    assert!(month_ctx.contains("Selected event: ") && month_ctx.contains("Drawings review"));
+    assert!(month_ctx.contains("Calendar events: ") && month_ctx.contains("Studio workshop"));
+
+    // Switching back to Mail restores the mail assistant UI and informs the active chat.
+    workspace.send("shell", "shell", "mail".into());
+    let chat_node = format!(
+        "{:?}",
+        workspace
+            .slot("mail-agent/agent-chat#mail-assistant-1")
+            .context("Missing agent-chat")?
+            .view()
+            .context("Missing agent-chat node")?
+    );
+    assert!(chat_node.contains("Ask about your mail…"));
+    let back_to_mail = submit(&mut workspace)?.context("Missing mail context after switch")?;
+    assert!(back_to_mail.contains("Active view: mail"));
+    assert!(back_to_mail.contains("Open email:"));
+    assert!(back_to_mail.contains("Mail view:"));
+    workspace.send("shell", "mail-agent", "new".into());
+    let fresh_mail = format!(
+        "{:?}",
+        workspace
+            .slot("mail-agent/agent-chat#mail-assistant-2")
+            .context("Missing fresh agent-chat")?
+            .view()
+            .context("Missing fresh agent-chat view")?
+            .snapshot()
+            .tree
+    );
+    assert!(fresh_mail.contains("Ask about your mail"));
+    assert!(fresh_mail.contains("Summarize my unread mail"));
     Ok(())
 }
 
@@ -1378,6 +1546,30 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
             "layout {name} problems: {:?}",
             workspace.problems()
         );
+        // Mail and Calendar share each layout's navigation, including live badges.
+        let markers = [
+            "activity-bar-item",
+            "activity-bar-count",
+            "rail-btn",
+            "sidebar-footer",
+        ];
+        let navigation = |workspace: &Workspace| -> Result<_> {
+            let shell = workspace.shell();
+            let tree = format!(
+                "{:?}",
+                shell.view().context("Missing shell")?.snapshot().tree
+            );
+            Ok(markers.map(|class| tree.matches(class).count()))
+        };
+        let mail_navigation = navigation(&workspace)?;
+        assert!(mail_navigation.iter().any(|n| *n > 0));
+        workspace.send("shell", "shell", "calendars".into());
+        assert_eq!(
+            navigation(&workspace)?,
+            mail_navigation,
+            "{name} calendar navigation"
+        );
+        workspace.send("shell", "shell", "mail".into());
     }
     mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12"})))?;
     assert_eq!(
