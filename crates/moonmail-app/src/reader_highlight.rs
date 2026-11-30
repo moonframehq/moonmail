@@ -40,21 +40,39 @@ pub fn terms(predicate: &MailPredicate) -> Vec<String> {
 
 /// Byte ranges of matches in `text`, non-overlapping, in order.
 fn matches(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
-    let lower = text.to_lowercase();
-    // Lowercasing can change byte lengths; fall back to no marks in that case.
-    if lower.len() != text.len() {
-        return Vec::new();
+    // Build a lowercase string alongside each lowered byte's original UTF-8
+    // character bounds in `text` so case-folding expansions/contractions (e.g.
+    // `İ` -> `i\u{307}`, `K` -> `k`) never produce invalid slice boundaries.
+    let mut lower = String::with_capacity(text.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        let before = lower.len();
+        for lowered in ch.to_lowercase() {
+            lower.push(lowered);
+        }
+        let added = lower.len() - before;
+        map.resize(map.len() + added, (byte_start, byte_end));
     }
     let mut found: Vec<(usize, usize)> = Vec::new();
     for term in terms {
+        if term.is_empty() {
+            continue;
+        }
         let mut from = 0;
         while let Some(offset) = lower[from..].find(term.as_str()) {
-            let start = from + offset;
-            let end = start + term.len();
-            if !found.iter().any(|(a, b)| start < *b && *a < end) {
-                found.push((start, end));
+            let l_start = from + offset;
+            let l_end = l_start + term.len();
+            if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
+                (map.get(l_start), map.get(l_end - 1))
+                && orig_start < orig_end
+                && text.is_char_boundary(orig_start)
+                && text.is_char_boundary(orig_end)
+                && !found.iter().any(|(a, b)| orig_start < *b && *a < orig_end)
+            {
+                found.push((orig_start, orig_end));
             }
-            from = end;
+            from = l_end;
         }
     }
     found.sort_unstable();
@@ -160,5 +178,13 @@ mod tests {
         assert!(!html.contains("<b>"));
         assert_eq!(highlight("<p>nothing</p>", &words), "<p>nothing</p>");
         Ok(())
+    }
+
+    #[test]
+    fn unicode_case_folding_length_shifts_never_panic() {
+        // `İ` expands 2->3 bytes and `K` shrinks 3->1 bytes: equal total length
+        // (10 bytes), shifted char boundaries. Must highlight without panicking.
+        let html = highlight("<p>İİfooK</p>", &["foo".to_owned()]);
+        assert_eq!(html, "<p>İİ<mark>foo</mark>K</p>");
     }
 }

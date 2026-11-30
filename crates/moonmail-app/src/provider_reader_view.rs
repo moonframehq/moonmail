@@ -47,6 +47,10 @@ impl Default for ReaderView {
 }
 
 impl ReaderView {
+    pub(super) fn invalidate_source(&mut self) {
+        self.source = None;
+    }
+
     /// Forget everything tied to the previous message; zoom is a view setting.
     pub(super) fn reset(&mut self) {
         let zoom = self.zoom;
@@ -298,7 +302,10 @@ impl Mail {
                     },
                     "html" => Some((
                         Source::Html,
-                        detail
+                        self.security
+                            .view(detail)
+                            .as_ref()
+                            .unwrap_or(detail)
                             .html
                             .clone()
                             .context("This message has no HTML alternative")?,

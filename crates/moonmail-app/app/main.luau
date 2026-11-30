@@ -537,7 +537,10 @@ return mod {
 		elseif msg == "rich" then state.rich = not state.rich
 		elseif msg == "focus-search" then state.focus = not state.focus
 		elseif msg == "mailbox-chooser" or msg == "move-chooser" or msg == "copy-chooser" then
-			state.chooser_return = state.pane; state.pane = msg; state.chooser_query = ""; state.chooser_index = 1; state.chooser_generation = (state.chooser_generation or 0) + 1
+			if state.pane ~= "mailbox-chooser" and state.pane ~= "move-chooser" and state.pane ~= "copy-chooser" then
+				state.chooser_return = state.pane
+			end
+			state.pane = msg; state.chooser_query = ""; state.chooser_index = 1; state.chooser_generation = (state.chooser_generation or 0) + 1
 		elseif msg == "chooser-cancel" then state.pane = state.chooser_return or "mail"
 		elseif msg == "connect-maildir" then
 			return state, { { to = "app:pick", msg = { kind = "folder", prompt = "Connect a shared Maildir", reply = { action = "maildir_attach" } } } }

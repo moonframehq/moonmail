@@ -67,7 +67,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
 }
 
 impl Client {
-    fn refresh_folders(&self, archive: &mut Archive, account: &str) -> Result<()> {
+    pub(crate) fn refresh_folders(&self, archive: &mut Archive, account: &str) -> Result<()> {
         let result = self.method(
             "Mailbox/get",
             json!({"properties":["id","parentId","name","role"]}),

@@ -53,10 +53,16 @@ fn protect_with_engines(
 
 struct ProtectJob {
     draft: Draft,
+    draft_digest: String,
     account: String,
     recipients: Vec<String>,
     send: bool,
+    agent_request: Option<i64>,
     result: Receiver<std::result::Result<Vec<u8>, String>>,
+}
+
+fn draft_fingerprint(draft: &Draft) -> String {
+    moonmail_store::content_digest(serde_json::to_vec(draft).unwrap_or_default().as_slice())
 }
 
 fn gpg() -> Gpg {
@@ -65,6 +71,10 @@ fn gpg() -> Gpg {
 }
 
 impl SecurityState {
+    pub(super) fn forget_draft(&mut self, id: &str) {
+        self.drafts.remove(id);
+    }
+
     pub(super) fn reset(&mut self) {
         let drafts = std::mem::take(&mut self.drafts);
         let protect = self.protect.take();
@@ -118,6 +128,37 @@ impl SecurityState {
             "encrypt": protection.encrypt,
             "busy": self.protect.is_some(),
         })
+    }
+
+    pub(super) fn drafts_snapshot(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(self.drafts.len());
+        let busy = self.protect.is_some();
+        for (id, protection) in &self.drafts {
+            map.insert(
+                id.clone(),
+                json!({
+                    "protocol": protection.protocol,
+                    "sign": protection.sign,
+                    "encrypt": protection.encrypt,
+                    "busy": busy,
+                }),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+
+    pub(super) fn protecting(&self) -> bool {
+        self.protect.is_some()
+    }
+
+    pub(super) fn attach_agent_request(&mut self, draft_id: &str, request_id: i64) -> bool {
+        if let Some(job) = self.protect.as_mut()
+            && job.draft.id == draft_id
+        {
+            job.agent_request = Some(request_id);
+            return true;
+        }
+        false
     }
 }
 
@@ -222,6 +263,7 @@ impl Mail {
                     self.reader_links =
                         crate::reader_resources::links(&opened.text, opened.html.as_deref())?;
                     self.security.opened = Some(opened.clone());
+                    self.view.invalidate_source();
                     self.prepare_reader(&opened)?;
                 }
             },
@@ -317,11 +359,14 @@ impl Mail {
             _ => "Encrypting…",
         }
         .into();
+        let draft_digest = draft_fingerprint(&draft);
         self.security.protect = Some(ProtectJob {
             draft,
+            draft_digest,
             account: account.to_owned(),
             recipients,
             send,
+            agent_request: None,
             result,
         });
         Ok(())
@@ -339,14 +384,45 @@ impl Mail {
         let Some(job) = self.security.protect.take() else {
             return Ok(false);
         };
-        match protected {
+        let outcome: Result<()> = match protected {
             Ok(raw) => {
-                self.security.drafts.remove(&job.draft.id);
-                self.finish_queue(job.draft, &job.account, &raw, &job.recipients, job.send)?;
+                let current = self.archive()?.draft(&job.draft.id)?;
+                let unchanged = current
+                    .as_ref()
+                    .is_some_and(|draft| draft_fingerprint(draft) == job.draft_digest);
+                if !unchanged {
+                    Err(anyhow::anyhow!(
+                        "Draft changed or was discarded while signing or encrypting"
+                    ))
+                } else {
+                    let draft_id = job.draft.id.clone();
+                    self.security.drafts.remove(&draft_id);
+                    let queued =
+                        self.finish_queue(job.draft, &job.account, &raw, &job.recipients, job.send);
+                    if queued.is_ok() {
+                        self.outside.composer = Some("close");
+                        self.outside.composer_id = Some(draft_id);
+                    }
+                    queued
+                }
+            },
+            Err(error) => Err(anyhow::anyhow!("Could not protect the message: {error}")),
+        };
+        match outcome {
+            Ok(()) => {
+                if let Some(request_id) = job.agent_request {
+                    self.archive()?
+                        .settle_request(request_id, "done", &self.status)?;
+                }
             },
             Err(error) => {
+                let detail = format!("{error:#}");
                 self.status = "Not queued".into();
-                self.error = format!("Could not protect the message: {error}");
+                self.error = detail.clone();
+                if let Some(request_id) = job.agent_request {
+                    self.archive()?
+                        .settle_request(request_id, "failed", &detail)?;
+                }
             },
         }
         Ok(true)

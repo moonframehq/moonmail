@@ -60,8 +60,9 @@ impl Mail {
             return Ok(());
         };
         let choices = self.sender_choices(&self.sending_accounts()?, Some(&draft))?;
+        let protection = self.security.draft_snapshot(Some(&draft));
         let data = outside::data_from_json(
-            json!({"window_name":name,"bound_draft":draft,"choices":choices,"raise":open,"can_send":!self.demo && self.job.is_none()}),
+            json!({"window_name":name,"bound_draft":draft,"choices":choices,"protection":protection,"raise":open,"can_send":!self.demo && self.job.is_none()}),
         );
         host.send(name, data);
         Ok(())
@@ -250,6 +251,9 @@ impl Mail {
             "draft_discard" => {
                 let id = text("id");
                 self.archive()?.discard_draft(&id)?;
+                self.archive()?
+                    .expire_requests("send", &id, "The draft was discarded")?;
+                self.security.forget_draft(&id);
                 if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
                     self.draft = None;
                 }

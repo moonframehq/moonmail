@@ -124,7 +124,13 @@ impl LiveAccount {
         }
     }
     fn signal(&self, command: u8) {
-        self.control.command.store(command, Ordering::Release);
+        // STOP is terminal: never let a concurrent sync/pause overwrite it.
+        let _ = self
+            .control
+            .command
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current != STOP).then_some(command)
+            });
         self.wake();
     }
 }
@@ -394,6 +400,7 @@ fn mailbox_changed(response: UnsolicitedResponse) -> bool {
         response,
         UnsolicitedResponse::Exists(_)
             | UnsolicitedResponse::Expunge(_)
+            | UnsolicitedResponse::Vanished { .. }
             | UnsolicitedResponse::Fetch { .. }
             | UnsolicitedResponse::Bye { .. }
     )
@@ -412,5 +419,25 @@ mod tests {
             [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|n| reconnect_delay(n).as_secs()),
             [30, 60, 120, 240, 480, 900, 900, 900]
         );
+    }
+
+    #[test]
+    fn stop_command_is_monotonic() {
+        let (tx, _rx) = mpsc::channel();
+        let live = LiveAccount {
+            control: Arc::new(Control {
+                command: Arc::new(AtomicU8::new(NONE)),
+                requested: AtomicBool::new(false),
+                minutes: AtomicU16::new(5),
+                events: tx,
+            }),
+            events: mpsc::channel().1,
+            worker: None,
+        };
+        live.stop();
+        live.sync();
+        live.pause();
+        live.flush();
+        assert_eq!(live.control.command(), STOP);
     }
 }

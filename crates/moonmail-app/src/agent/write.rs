@@ -145,6 +145,10 @@ pub fn call(root: &Path, source: &str, name: &str, args: &Args<'_>) -> Result<(V
         "update_draft" => {
             let id = args.required("id")?;
             let mut draft = archive.draft(id)?.context("No draft with that ID")?;
+            anyhow::ensure!(
+                draft.redirect.is_none(),
+                "Redirected messages cannot be edited"
+            );
             for (key, field) in [
                 ("to", &mut draft.recipients),
                 ("cc", &mut draft.cc),

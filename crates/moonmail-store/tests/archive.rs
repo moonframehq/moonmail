@@ -143,7 +143,12 @@ fn journal_replay_and_outbox_crash_recovery() -> Result {
     );
     archive.acknowledge_index(seq)?;
     assert!(archive.index_work(100)?.is_empty());
+    let before_reset = archive.index_generation()?;
     archive.reset_index()?;
+    assert!(
+        !archive.acknowledge_index_for(before_reset, seq)?,
+        "stale generation ack must not skip reindexing after reset_index"
+    );
     assert_eq!(archive.index_work(100)?.len(), 1);
     let draft = Draft {
         id: "draft-one".into(),

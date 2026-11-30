@@ -93,6 +93,7 @@ impl IdleStream {
                 },
                 Response::MailboxData(MailboxDatum::Exists(_))
                 | Response::Expunge(_)
+                | Response::Vanished { .. }
                 | Response::Fetch(..) => changed = true,
                 Response::Data {
                     status: Status::Bye,

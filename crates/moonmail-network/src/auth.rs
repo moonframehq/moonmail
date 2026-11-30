@@ -434,16 +434,27 @@ impl<C: CredentialStore> Auth<C> {
         // an old rotating token is never silently retried.
         record.refreshing = true;
         self.save(email, &record)?;
-        let tokens: Tokens = client
+        let response = match client
             .post(&metadata.token_endpoint)
             .form(&[
                 ("client_id", record.client_id.as_str()),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", record.refresh_token.expose_secret()),
             ])
-            .send()?
-            .error_for_status()?
-            .json()?;
+            .send()
+        {
+            Ok(response) => response,
+            Err(error) => {
+                // If we never connected (offline/DNS failure), no refresh token
+                // left this host; clear `refreshing` so the account isn't bricked.
+                if error.is_connect() {
+                    record.refreshing = false;
+                    let _ = self.save(email, &record);
+                }
+                return Err(error.into());
+            },
+        };
+        let tokens: Tokens = response.error_for_status()?.json()?;
         self.persist_tokens(email, record.client_id.clone(), &tokens)?;
         Ok(LoginSecret {
             bearer: true,
