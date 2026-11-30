@@ -335,12 +335,30 @@ impl<C: CredentialStore> Auth<C> {
         if !record.client_secret.expose_secret().is_empty() {
             form.push(("client_secret", record.client_secret.expose_secret()));
         }
-        let tokens: Tokens = client
-            .post(config.token)
-            .form(&form)
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let response = match client.post(config.token).form(&form).send() {
+            Ok(response) => response,
+            Err(error) => {
+                // Clear `refreshing` if no request reached the server (or for
+                // Google, whose refresh tokens do not rotate on refresh).
+                if error.is_connect() || provider == Provider::Google {
+                    record.refreshing = false;
+                    self.save(email, record)?;
+                }
+                return Err(error.into());
+            },
+        };
+        let status = response.status();
+        let tokens: Tokens = match response.error_for_status().and_then(|ok| ok.json()) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if provider == Provider::Google && (status.is_success() || status.is_server_error())
+                {
+                    record.refreshing = false;
+                    self.save(email, record)?;
+                }
+                return Err(error.into());
+            },
+        };
         apply_tokens(record, &tokens, false)?;
         self.save(email, record)?;
         Ok(LoginSecret {

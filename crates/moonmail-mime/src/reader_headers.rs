@@ -22,10 +22,20 @@ fn addresses(
     headers: &[MailHeader<'_>],
     name: &str,
 ) -> Result<Vec<MailboxAddress>, AttachmentError> {
-    let Some(header) = headers.get_first_header(name) else {
+    // Match `StalwartParser` (`mail-parser`'s `last_known()`): use the last
+    // header when duplicates appear so the reader never hides a Reply-To or
+    // recipient header that Reply / Reply-All will actually target.
+    let Some(header) = headers
+        .iter()
+        .rev()
+        .find(|header| header.get_key_ref().eq_ignore_ascii_case(name))
+    else {
         return Ok(Vec::new());
     };
-    Ok(mailparse::addrparse_header(header)?
+    let Ok(parsed) = mailparse::addrparse_header(header) else {
+        return Ok(Vec::new());
+    };
+    Ok(parsed
         .iter()
         .flat_map(|address| match address {
             MailAddr::Single(single) => vec![single.clone()],
@@ -50,4 +60,25 @@ pub fn reader_headers(raw: &[u8]) -> Result<ReaderHeaders, AttachmentError> {
         list_unsubscribe: headers.get_first_value("List-Unsubscribe"),
         list_unsubscribe_post: headers.get_first_value("List-Unsubscribe-Post"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, moonmail_core::MimeParser};
+
+    #[test]
+    fn duplicate_reply_to_matches_stalwart_parser_last_header()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = b"From: Trusted <trusted@example.com>\r\n\
+Reply-To: Trusted <trusted@example.com>\r\n\
+Reply-To: Attacker <attacker@evil.example>\r\n\
+To: user@example.com\r\n\
+Subject: Hi\r\n\r\nBody\r\n";
+        let headers = reader_headers(raw)?;
+        let parsed = crate::StalwartParser::default().parse(raw)?;
+        assert_eq!(headers.reply_to.len(), 1);
+        assert_eq!(headers.reply_to[0].address, "attacker@evil.example");
+        assert_eq!(parsed.reply_to[0].address, headers.reply_to[0].address);
+        Ok(())
+    }
 }

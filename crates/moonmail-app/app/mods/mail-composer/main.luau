@@ -26,6 +26,7 @@ return mod {
 			bound_draft = msg.bound_draft
 			state.draft_id = msg.bound_draft.id
 			state.from_choices = msg.choices or {}
+			state.draft_protection = msg.protection
 			if msg.raise then
 				return state, { { to = "app:window", msg = { open = state.window_name } } }
 			end
@@ -35,7 +36,7 @@ return mod {
 		elseif msg == "open" then
 			state.from_open = false; state.send_options = false
 			return state, { { to = "app:window", msg = { open = "mail-composer" } } }
-		elseif msg == "close" then return state, { { to = "app:window", msg = { close = "mail-composer" } } }
+		elseif msg == "close" then return state, { { to = "app:window", msg = { close = state.window_name or "mail-composer" } } }
 		elseif msg == "toggle-cc" then state.cc = not state.cc
 		elseif msg == "toggle-from" then
 			state.from_open = not state.from_open; state.from_index = 1
@@ -96,6 +97,17 @@ return mod {
 			mail = table.clone(mail)
 			mail.draft = bound_draft
 			mail.from_accounts = state.from_choices
+			local per_draft = mail.draft_protections and state.draft_id and mail.draft_protections[state.draft_id]
+			local busy = (mail.draft_protection and mail.draft_protection.busy) or false
+			if per_draft then
+				mail.draft_protection = per_draft
+			elseif state.draft_protection then
+				local copy = table.clone(state.draft_protection)
+				copy.busy = busy
+				mail.draft_protection = copy
+			else
+				mail.draft_protection = { sign = false, encrypt = false, busy = busy }
+			end
 		end
 		local window = composer { state = state, mail = mail }
 		local content = scramble_view { tree = window, enabled = mail.scrambled }

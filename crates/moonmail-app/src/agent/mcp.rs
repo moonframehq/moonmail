@@ -67,7 +67,14 @@ fn respond(root: &Path, line: &str) -> Option<Value> {
             "name": tool.name,
             "description": tool.about,
             "inputSchema": tool.schema(),
-            "annotations": { "readOnlyHint": !tool.writes(), "destructiveHint": false, "openWorldHint": tool.name == "add_account" },
+            "annotations": {
+                "readOnlyHint": !tool.writes(),
+                "destructiveHint": matches!(
+                    tool.name,
+                    "delete_folder" | "delete_draft" | "rule_delete" | "delete_search" | "app_action"
+                ),
+                "openWorldHint": matches!(tool.name, "add_account" | "send_draft" | "sync"),
+            },
         })).collect::<Vec<_>>() }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {

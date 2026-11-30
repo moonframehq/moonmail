@@ -86,6 +86,11 @@ impl Certificates {
         Ok(())
     }
 
+    pub(super) fn forget(&mut self, email: &str, host: &str) {
+        self.approved
+            .retain(|(owner, pin)| !(owner == email && pin.host.eq_ignore_ascii_case(host)));
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
@@ -175,6 +180,7 @@ impl Mail {
                 account
                     .certificate_pins
                     .retain(|pin| !pin.host.eq_ignore_ascii_case(&host));
+                self.certificates.forget(&account.email, &host);
                 self.status =
                     "Certificate exception removed; the server now needs system trust".into();
             },

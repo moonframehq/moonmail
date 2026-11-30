@@ -16,7 +16,8 @@ impl Archive {
         index: &I,
         phrases: &[&str],
     ) -> Result<(), SearchError<I::Error>> {
-        let transaction = self.connection.transaction().map_err(Error::from)?;
+        let transaction =
+            crate::archive::read_transaction(&self.connection).map_err(Error::from)?;
         transaction
             .execute("DELETE FROM search_matches", [])
             .map_err(Error::from)?;

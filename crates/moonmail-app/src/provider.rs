@@ -109,6 +109,12 @@ enum Event {
     Certificates(String, Vec<moonmail_network::CertificateDetails>),
 }
 
+#[derive(Clone, Copy)]
+enum QueueSource {
+    SavedDraft { approval: Option<i64> },
+    CalendarReply,
+}
+
 pub struct Mail {
     root: PathBuf,
     demo: bool,
@@ -300,23 +306,39 @@ impl Mail {
 
     fn refresh(&mut self) -> Result<()> {
         if let Some(id) = self.active_saved_search {
-            let (saved, mut predicate) = self.archive()?.resolve_search(id)?;
-            let field = self.archive()?.search_partition(id)?;
-            let partition = self
-                .partition_selection
-                .clone()
-                .filter(|(selected, _)| field == Some(*selected));
-            if let Some((field, value)) = &partition {
-                predicate =
-                    moonmail_core::MailPredicate::All(vec![predicate, field.predicate(value)]);
-            }
-            if self.saved_predicate.as_ref() != Some(&predicate) || self.search != saved.source {
-                let panel = self.partition_panel;
-                let result = self.set_search(saved.source, Some(predicate), false);
-                self.active_saved_search = Some(id);
-                self.partition_selection = partition;
-                self.partition_panel = panel;
-                return result;
+            let resolved = match self.archive()?.resolve_search(id) {
+                Ok(resolved) => Some(resolved),
+                Err(moonmail_store::Error::NotFound) => {
+                    self.active_saved_search = None;
+                    self.saved_predicate = None;
+                    self.partition_selection = None;
+                    self.partition_panel = false;
+                    self.search.clear();
+                    self.query.search_matches = false;
+                    self.prepared_search = None;
+                    None
+                },
+                Err(error) => return Err(error.into()),
+            };
+            if let Some((saved, mut predicate)) = resolved {
+                let field = self.archive()?.search_partition(id)?;
+                let partition = self
+                    .partition_selection
+                    .clone()
+                    .filter(|(selected, _)| field == Some(*selected));
+                if let Some((field, value)) = &partition {
+                    predicate =
+                        moonmail_core::MailPredicate::All(vec![predicate, field.predicate(value)]);
+                }
+                if self.saved_predicate.as_ref() != Some(&predicate) || self.search != saved.source
+                {
+                    let panel = self.partition_panel;
+                    let result = self.set_search(saved.source, Some(predicate), false);
+                    self.active_saved_search = Some(id);
+                    self.partition_selection = partition;
+                    self.partition_panel = panel;
+                    return result;
+                }
             }
         }
         if self.search.trim().is_empty() {
@@ -425,7 +447,9 @@ impl Mail {
         laps.lap("mark read");
         let detail = self.archive()?.detail(id)?;
         laps.lap("detail");
-        let links = crate::reader_resources::links(&detail.text, detail.html.as_deref())?;
+        let shown = self.security.view(&detail);
+        let effective = shown.as_ref().unwrap_or(&detail);
+        let links = crate::reader_resources::links(&effective.text, effective.html.as_deref())?;
         if self
             .selected
             .as_ref()
@@ -511,7 +535,11 @@ impl Mail {
             "unresolved_operations":archive.unresolved_move_count()? + archive.unresolved_folder_count()? + archive.unresolved_keyword_count()? + archive.unresolved_remote_count()?,
             "selected_moving":self.selected.as_ref().map(|detail|archive.has_pending_move(detail.summary.id)).transpose()?.unwrap_or(false),
             "list_key":format!("{:016x}",list_hash.finish()),"anchor":self.anchor,
-            "selected":self.selected.as_ref().map(|detail|json!({"summary":detail.summary,"html":detail.html.is_some()})),"related":related,
+            "selected":self.selected.as_ref().map(|detail| {
+                let effective = self.security.view(detail);
+                let has_html = effective.as_ref().unwrap_or(detail).html.is_some();
+                json!({"summary":detail.summary,"html":has_html})
+            }),"related":related,
             "mailbox":self.query.mailbox,"search":self.search,"draft":self.draft,"outbox":outbox.rows,
             "drafts":archive.drafts(self.draft_before.as_ref(),50)?,"draft_count":archive.draft_count()?,
             "attachments":self.attachments,"attachment_message":self.attachment_message,
@@ -632,6 +660,7 @@ impl Mail {
         laps.lap("reader view");
         snapshot["security"] = self.security.snapshot();
         snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
+        snapshot["draft_protections"] = self.security.drafts_snapshot();
         snapshot["thread_warnings"] = json!(
             self.selected
                 .as_ref()
@@ -738,6 +767,9 @@ impl Mail {
         if self.job.is_some() {
             bail!("A network operation is already running");
         }
+        if self.security.protecting() {
+            bail!("Wait for the message being signed or encrypted to finish");
+        }
         let (sender, receiver) = mpsc::sync_channel(32);
         let root = self.root.clone();
         std::thread::Builder::new()
@@ -752,11 +784,11 @@ impl Mail {
     }
 
     /// Freeze a draft into the outbox; `send` starts delivery at once.
-    fn queue_draft(&mut self, draft: Draft, send: bool) -> Result<()> {
+    fn queue_draft(&mut self, draft: Draft, send: bool, source: QueueSource) -> Result<()> {
         if send && self.demo {
             bail!("Sending is disabled in the synthetic demo");
         }
-        if send && self.job.is_some() {
+        if send && (self.job.is_some() || self.security.protecting()) {
             bail!("Wait for the current network operation to finish");
         }
         let account = if self.demo && draft.account == "you@example.com" {
@@ -769,14 +801,14 @@ impl Mail {
         // or encrypted again.
         if draft.redirect.is_some() {
             let (raw, recipients) = self.prepare_redirect(&account, &draft)?;
-            return self.finish_queue(draft, &account.email, &raw, &recipients, send);
+            return self.finish_queue(draft, &account.email, &raw, &recipients, send, source);
         }
         let (raw, recipients) = moonmail_network::prepare_message_with_attachments(
             &account,
             &draft,
             &FileBlobs::attachments(&self.root),
         )?;
-        self.protect_and_queue(draft, &account.email, raw, recipients, send)
+        self.protect_and_queue(draft, &account.email, raw, recipients, send, source)
     }
 
     /// Store the frozen bytes and queue them; `send` starts delivery at once.
@@ -787,6 +819,7 @@ impl Mail {
         raw: &[u8],
         recipients: &[String],
         send: bool,
+        source: QueueSource,
     ) -> Result<()> {
         let blob = FileBlobs::new(&self.root).put(raw)?;
         // A redirect keeps the original's Message-ID, which already names a
@@ -797,13 +830,24 @@ impl Mail {
             moonmail_core::MimeParser::parse(&moonmail_mime::StalwartParser::default(), raw)?
                 .message_id
         };
-        let id = self.archive_mut()?.queue_with_message_id(
-            &draft,
-            account,
-            &blob,
-            recipients,
-            message_id.as_deref(),
-        )?;
+        let archive = self.archive_mut()?;
+        let id = match source {
+            QueueSource::SavedDraft { approval } => archive.queue_saved_draft(
+                &draft,
+                account,
+                &blob,
+                recipients,
+                message_id.as_deref(),
+                approval,
+            )?,
+            QueueSource::CalendarReply => archive.queue_with_message_id(
+                &draft,
+                account,
+                &blob,
+                recipients,
+                message_id.as_deref(),
+            )?,
+        };
         if self.draft.as_ref().is_some_and(|open| open.id == draft.id) {
             self.draft = None;
         }
@@ -1477,7 +1521,11 @@ impl Mail {
                     draft.id == text("id"),
                     "This compose view is stale; reopen the intended draft"
                 );
-                self.queue_draft(draft, action == "queue")?;
+                self.queue_draft(
+                    draft,
+                    action == "queue",
+                    QueueSource::SavedDraft { approval: None },
+                )?;
             },
             "send" => {
                 let id = message
@@ -1674,6 +1722,7 @@ impl Native for Mail {
             }
             return;
         }
+        let action_name = action.clone();
         let mut laps = crate::perf::Laps::new("action").detail(action);
         let window = self.composer_window_event(&message);
         let window_id = message.get("id").and_then(Data::as_str).map(str::to_owned);
@@ -1681,9 +1730,13 @@ impl Native for Mail {
             self.error = format!("{error:#}");
         }
         laps.lap("handle");
+        let defer_close = window == Some("close")
+            && self.security.protecting()
+            && matches!(action_name.as_str(), "queue" | "queue_only");
         if let Err(error) = self.publish(host) {
             host.fail(format!("{error:#}"));
         } else if self.error.is_empty()
+            && !defer_close
             && let Some(event) = window
             && let Err(error) = self.composer_event(host, event, window_id.as_deref())
         {

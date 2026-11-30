@@ -130,7 +130,7 @@ impl Archive {
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => transaction.execute_batch(include_str!("schema.sql"))?,
-            1..=34 => {},
+            1..=35 => {},
             version => return Err(Error::Schema(version)),
         }
         if version < 2 {
@@ -280,6 +280,45 @@ impl Archive {
                 transaction.execute_batch(include_str!("composer.sql"))?;
             }
             transaction.execute_batch("PRAGMA user_version=34;")?;
+        }
+        if version < 35 {
+            let has_generation: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projection') WHERE name='generation')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_generation {
+                transaction.execute_batch(
+                    "ALTER TABLE projection ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            transaction.execute_batch(
+                "DROP TRIGGER IF EXISTS draft_cleanup;
+                 DROP TRIGGER IF EXISTS draft_account_change;
+                 CREATE TABLE expunge_operations_v35 (
+                     id INTEGER PRIMARY KEY, account TEXT NOT NULL, mailbox TEXT NOT NULL,
+                     epoch INTEGER NOT NULL CHECK(epoch>0), uid INTEGER NOT NULL CHECK(uid>0),
+                     draft_id TEXT,
+                     state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','unknown','done','unsupported','stale','dismissed'))
+                 );
+                 INSERT INTO expunge_operations_v35(id,account,mailbox,epoch,uid,draft_id,state)
+                 SELECT id,account,mailbox,epoch,uid,draft_id,state FROM expunge_operations;
+                 DROP TABLE expunge_operations;
+                 ALTER TABLE expunge_operations_v35 RENAME TO expunge_operations;
+                 CREATE UNIQUE INDEX expunge_active ON expunge_operations(account,mailbox,epoch,uid) WHERE state IN ('queued','unknown');
+                 CREATE INDEX expunge_queue ON expunge_operations(account,state,id);
+                 CREATE TRIGGER draft_cleanup BEFORE DELETE ON drafts WHEN OLD.remote_uid IS NOT NULL BEGIN
+                     INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
+                     VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
+                 END;
+                 CREATE TRIGGER draft_account_change AFTER UPDATE OF account ON drafts
+                 WHEN NEW.account<>OLD.account AND OLD.remote_uid IS NOT NULL BEGIN
+                     INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
+                     VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
+                     UPDATE drafts SET remote_mailbox=NULL,remote_epoch=NULL,remote_uid=NULL,remote_synced_at=NULL,pending_remote_delete=1 WHERE id=NEW.id;
+                 END;
+                 PRAGMA user_version=35;",
+            )?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;
@@ -573,17 +612,38 @@ impl Archive {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn index_generation(&self) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT generation FROM projection WHERE name='search'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn acknowledge_index(&self, sequence: i64) -> Result<()> {
         self.connection.execute(
-            "UPDATE projection SET cursor=MAX(cursor,?1) WHERE name='search'",
+            "UPDATE projection SET cursor=MAX(cursor, MIN(?1, COALESCE((SELECT MAX(seq) FROM changes), 0))) WHERE name='search'",
             [sequence],
         )?;
         Ok(())
     }
 
+    /// Advance the search projection cursor only if `reset_index` has not
+    /// bumped `generation` since the batch was fetched.
+    pub fn acknowledge_index_for(&self, generation: i64, sequence: i64) -> Result<bool> {
+        let changed = self.connection.execute(
+            "UPDATE projection SET cursor=MAX(cursor, MIN(?2, COALESCE((SELECT MAX(seq) FROM changes), 0)))
+             WHERE name='search' AND generation=?1",
+            params![generation, sequence],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn reset_index(&self) -> Result<()> {
-        self.connection
-            .execute("UPDATE projection SET cursor=0 WHERE name='search'", [])?;
+        self.connection.execute(
+            "UPDATE projection SET cursor=0, generation=generation+1 WHERE name='search'",
+            [],
+        )?;
         Ok(())
     }
 

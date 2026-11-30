@@ -56,6 +56,7 @@ struct ProtectJob {
     account: String,
     recipients: Vec<String>,
     send: bool,
+    source: QueueSource,
     result: Receiver<std::result::Result<Vec<u8>, String>>,
 }
 
@@ -65,6 +66,10 @@ fn gpg() -> Gpg {
 }
 
 impl SecurityState {
+    pub(super) fn forget_draft(&mut self, id: &str) {
+        self.drafts.remove(id);
+    }
+
     pub(super) fn reset(&mut self) {
         let drafts = std::mem::take(&mut self.drafts);
         let protect = self.protect.take();
@@ -118,6 +123,27 @@ impl SecurityState {
             "encrypt": protection.encrypt,
             "busy": self.protect.is_some(),
         })
+    }
+
+    pub(super) fn drafts_snapshot(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(self.drafts.len());
+        let busy = self.protect.is_some();
+        for (id, protection) in &self.drafts {
+            map.insert(
+                id.clone(),
+                json!({
+                    "protocol": protection.protocol,
+                    "sign": protection.sign,
+                    "encrypt": protection.encrypt,
+                    "busy": busy,
+                }),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+
+    pub(super) fn protecting(&self) -> bool {
+        self.protect.is_some()
     }
 }
 
@@ -222,6 +248,7 @@ impl Mail {
                     self.reader_links =
                         crate::reader_resources::links(&opened.text, opened.html.as_deref())?;
                     self.security.opened = Some(opened.clone());
+                    self.view.invalidate_source();
                     self.prepare_reader(&opened)?;
                 }
             },
@@ -285,6 +312,7 @@ impl Mail {
         raw: Vec<u8>,
         recipients: Vec<String>,
         send: bool,
+        source: QueueSource,
     ) -> Result<()> {
         let protection = self
             .security
@@ -293,7 +321,7 @@ impl Mail {
             .copied()
             .unwrap_or_default();
         if !protection.is_requested() {
-            return self.finish_queue(draft, account, &raw, &recipients, send);
+            return self.finish_queue(draft, account, &raw, &recipients, send, source);
         }
         anyhow::ensure!(
             self.security.protect.is_none(),
@@ -322,6 +350,7 @@ impl Mail {
             account: account.to_owned(),
             recipients,
             send,
+            source,
             result,
         });
         Ok(())
@@ -339,15 +368,37 @@ impl Mail {
         let Some(job) = self.security.protect.take() else {
             return Ok(false);
         };
-        match protected {
+        let outcome: Result<()> = match protected {
             Ok(raw) => {
-                self.security.drafts.remove(&job.draft.id);
-                self.finish_queue(job.draft, &job.account, &raw, &job.recipients, job.send)?;
+                let draft_id = job.draft.id.clone();
+                let queued = self.finish_queue(
+                    job.draft,
+                    &job.account,
+                    &raw,
+                    &job.recipients,
+                    job.send,
+                    job.source,
+                );
+                if queued.is_ok() {
+                    self.security.drafts.remove(&draft_id);
+                    self.outside.composer = Some("close");
+                    self.outside.composer_id = Some(draft_id);
+                }
+                queued
             },
-            Err(error) => {
-                self.status = "Not queued".into();
-                self.error = format!("Could not protect the message: {error}");
-            },
+            Err(error) => Err(anyhow::anyhow!("Could not protect the message: {error}")),
+        };
+        if let Err(error) = outcome {
+            let detail = format!("{error:#}");
+            self.status = "Not queued".into();
+            self.error = detail.clone();
+            if let QueueSource::SavedDraft {
+                approval: Some(request_id),
+            } = job.source
+            {
+                self.archive()?
+                    .settle_request(request_id, "failed", &detail)?;
+            }
         }
         Ok(true)
     }
