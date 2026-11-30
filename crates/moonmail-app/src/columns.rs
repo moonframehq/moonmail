@@ -3,6 +3,10 @@ use {
     serde::{Deserialize, Serialize},
 };
 
+pub const MIN_COLUMN_WIDTH: u16 = 64;
+pub const MAX_COLUMN_WIDTH: u16 = 520;
+pub const MAX_FIXED_TOTAL_WIDTH: u32 = 1200;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
@@ -82,8 +86,8 @@ impl Columns {
                 );
             } else {
                 ensure!(
-                    (80..=300).contains(&column.width),
-                    "Column width must be between 80 and 300 points"
+                    (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width),
+                    "Column width must be between {MIN_COLUMN_WIDTH} and {MAX_COLUMN_WIDTH} points"
                 );
             }
         }
@@ -93,8 +97,8 @@ impl Columns {
                 .filter(|column| column.visible)
                 .map(|column| u32::from(column.width))
                 .sum::<u32>()
-                <= 700,
-            "Visible fixed-width columns may use at most 700 points"
+                <= MAX_FIXED_TOTAL_WIDTH,
+            "Visible fixed-width columns may use at most {MAX_FIXED_TOTAL_WIDTH} points"
         );
         Ok(())
     }
@@ -143,8 +147,8 @@ mod tests {
         assert_eq!(columns.0[1].field, Field::Date);
         for (operation, field, width) in [
             ("toggle", "subject", None),
-            ("width", "date", Some(79)),
-            ("width", "date", Some(301)),
+            ("width", "date", Some(i64::from(MIN_COLUMN_WIDTH) - 1)),
+            ("width", "date", Some(i64::from(MAX_COLUMN_WIDTH) + 1)),
             ("width", "date", Some(-1)),
             ("width", "subject", Some(100)),
             ("toggle", "unknown", None),

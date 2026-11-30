@@ -20,46 +20,174 @@ local toolbar_editor = use "toolbar-editor"
 local security_notice = use "security-notice"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
+local COLUMN_DEFAULTS = { sender = 220, date = 156, recipients = 220 }
+local RELATED_DATE_DEFAULT = 106
+local MIN_COL_WIDTH = 64
+local MAX_COL_WIDTH = 520
+local MAX_FIXED_TOTAL = 1200
+local HANDLE_W = 5
 
-local function columns(mail, related)
-	if related then return { { field = "subject", width = 0 }, { field = "date", width = 106 } } end
+local function effective_col_width(field, base_width, related, state, mail)
+	if state and state.col_drag and state.col_drag.related == related and state.col_drag.field == field then
+		return state.col_drag.width
+	end
+	if related then
+		return (state and state.related_date_width) or RELATED_DATE_DEFAULT
+	end
+	if state and state.col_pending and state.col_pending.field == field and state.col_pending.base == mail.columns_key then
+		return state.col_pending.width
+	end
+	return base_width
+end
+
+local function columns(mail, related, state)
+	if related then
+		return {
+			{ field = "subject", width = 0 },
+			{ field = "date", width = effective_col_width("date", RELATED_DATE_DEFAULT, true, state, mail) },
+		}
+	end
 	local visible = {}
 	for _, column in (mail.preferences or {}).columns or DEFAULT_COLUMNS do
-		if column.visible then table.insert(visible, column) end
+		if column.visible then
+			local width = if column.field == "subject" then 0 else effective_col_width(column.field, column.width, false, state, mail)
+			table.insert(visible, { field = column.field, width = width, visible = true })
+		end
 	end
 	return visible
 end
 
-local function cell(text, width, heading, tone, last)
-	return ui.column { width = width, height = if heading then 25 else ROW, gap = "none", grow = width == nil, shrink = width == nil,
-		justify = "center", class = if heading then (if last then "mail-table-heading-cell mail-table-heading-last" else "mail-table-heading-cell") else "mail-table-cell",
-		ui.text { text, truncate = true, tone = tone, weight = if heading then "semibold" else "normal" },
+local function cell(text, width, is_heading, tone, last, extra_class)
+	local cls = if is_heading then (if last then "mail-table-heading-cell mail-table-heading-last" else "mail-table-heading-cell") else "mail-table-cell"
+	if extra_class then cls ..= " " .. extra_class end
+	return ui.column {
+		width = width,
+		gap = "none",
+		grow = width == nil,
+		shrink = width == nil,
+		justify = "center",
+		class = cls,
+		ui.text { text, truncate = true, tone = tone, weight = if is_heading then "semibold" else "normal" },
 	}
 end
 
-local function heading(label, width, field, related, state, mail, last)
+local function adaptive_date_parts(mail, width, font_size, related)
+	local fmt = mail.date_fmt
+	if not fmt then
+		return string.sub(mail.date_label or "", 6, if related then 16 else 22), nil
+	end
+	local w = width or 156
+	local em = math.max(font_size or 12, 8)
+	local chars = (w - 14) / (em * 0.62)
+	if chars >= 25 then
+		return fmt.full, fmt.time
+	elseif chars >= 19 then
+		return fmt.medium, fmt.time
+	elseif chars >= 15 then
+		return fmt.short, fmt.time
+	elseif chars >= 11 then
+		if fmt.relative then return fmt.relative, nil end
+		if chars >= 12.5 then return fmt.medium, nil end
+		return fmt.short, nil
+	else
+		return fmt.compact, nil
+	end
+end
+
+local function date_cell(mail, width, font_size, related)
+	local left, right = adaptive_date_parts(mail, width, font_size, related)
+	if not right then
+		return cell(left, width, false)
+	end
+	return ui.row {
+		width = width,
+		shrink = false,
+		align = "center",
+		gap = "small",
+		class = "mail-table-cell",
+		ui.column { grow = true, shrink = true, ui.text { left, truncate = true } },
+		ui.text { right },
+	}
+end
+
+local function heading(label, width, field, related, state, mail, extra_class)
 	local sorted = if related then mail.related_sort else mail.sort or "date"
 	local ascending = if related then mail.related_ascending else mail.ascending
-	return ui.row { width = width, height = 25, grow = width == nil, shrink = width == nil, align = "center", gap = "none",
-		class = if last then "mail-table-heading-cell mail-table-heading-last" else "mail-table-heading-cell",
+	local cls = "mail-table-heading-cell"
+	if extra_class then cls ..= " " .. extra_class end
+	return ui.row {
+		width = width,
+		grow = width == nil,
+		shrink = width == nil,
+		align = "center",
+		gap = "none",
+		class = cls,
 		msg = if related then { action = "related_sort", field = field, anchor = mail.anchor } else { action = "sort", field = field },
-		ui.column { grow = true, ui.text { label, truncate = true, weight = "semibold" } },
+		ui.column { grow = true, shrink = true, ui.text { label, truncate = true, weight = "semibold" } },
 		if sorted == field then ui.icon { name = if ascending then "chevron-up" else "chevron-down", size = "small" } else nil,
+	}
+end
+
+local function col_handle(field, width, sign, related, active, base, other_fixed)
+	return ui.row {
+		width = HANDLE_W,
+		shrink = false,
+		justify = "center",
+		class = if active then "mail-col-handle mail-col-handle-active" else "mail-col-handle",
+		cursor = "col-resize",
+		pointer = {
+			col_resize = field,
+			start = width,
+			sign = sign,
+			related = related,
+			base = base,
+			other_fixed = other_fixed,
+		},
+		ui.column { width = 1, shrink = false, class = "mail-col-handle-line" },
 	}
 end
 
 local function table_header(related, state, mail)
 	local headings = {}
-	local layout = columns(mail, related)
+	local layout = columns(mail, related, state)
+	local subject_idx = #layout + 1
+	local total_fixed = 0
 	for index, column in layout do
-		local width = if column.width == 0 then nil else column.width
-		table.insert(headings, if column.field == "recipients" then cell("To", width, true, nil, index == #layout) else heading(COLUMN_LABELS[column.field], width, column.field, related, state, mail, index == #layout))
+		if column.field == "subject" then
+			subject_idx = index
+		else
+			total_fixed += column.width
+		end
+	end
+	local drag = state and state.col_drag
+	local base = mail.columns_key or ""
+	for index, column in layout do
+		local is_subject = column.field == "subject"
+		local before_subject = index < subject_idx
+		local after_subject = index > subject_idx
+		local active = drag ~= nil and drag.related == related and drag.field == column.field
+		local other_fixed = total_fixed - column.width
+		local inner_width = if is_subject then nil else math.max(1, column.width - HANDLE_W)
+		local extra_class = if is_subject then "mail-table-heading-no-border"
+			elseif before_subject then "mail-table-heading-trim-right"
+			else "mail-table-heading-trim-left"
+		local node = if column.field == "recipients" then cell("To", inner_width, true, nil, false, extra_class)
+			else heading(COLUMN_LABELS[column.field], inner_width, column.field, related, state, mail, extra_class)
+		if after_subject then
+			table.insert(headings, col_handle(column.field, column.width, -1, related, active, base, other_fixed))
+			table.insert(headings, node)
+		elseif before_subject then
+			table.insert(headings, node)
+			table.insert(headings, col_handle(column.field, column.width, 1, related, active, base, other_fixed))
+		else
+			table.insert(headings, node)
+		end
 	end
 	return ui.row { height = 25, shrink = false, gap = "none", class = "mail-table-heading",
 		if not related then cell("✓", 24, true) else nil,
 		if not related then cell("●", 24, true) else nil,
 		if not related then cell("⚑", 24, true) else nil,
-		if not related then ui.row { width = 22, height = 25, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", tooltip = "Attachments", ui.icon { name = "paperclip", size = "small" } } else nil,
+		if not related then ui.row { width = 22, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", tooltip = "Attachments", ui.icon { name = "paperclip", size = "small" } } else nil,
 		table.unpack(headings),
 	}
 end
@@ -82,7 +210,7 @@ local function thread_disclosure(mail)
 		ui.icon { name = if mail.expanded then "chevron-down" else "chevron-right", size = "small" } }
 end
 
-local function rows(messages, selected_id, related, key, threaded, layout, outgoing)
+local function rows(messages, selected_id, related, key, threaded, layout, outgoing, font_size)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -106,25 +234,39 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 			for _, column in layout do if column.field == "sender" then disclosure = "sender" end end
 			for _, column in layout do
 				local width = if column.width == 0 then nil else column.width
-				local value = if column.field == "date" then string.sub(mail.date_label, 6, if related then 16 else 22) else mail[column.field] or ""
-				if column.field == "subject" and threaded and (mail.thread_count or 1) > 1 then value ..= "  (" .. tostring(mail.thread_count) .. ")" end
-				if not related and threaded and column.field == disclosure then
-					table.insert(cells, ui.row { width = width, height = ROW, grow = width == nil, shrink = width == nil, align = "center", gap = "none",
-						ui.row { width = 20 + math.min(mail.depth or 0, 5) * 14, shrink = false, justify = "end", align = "center",
-							thread_disclosure(mail),
-						}, cell(value, nil, false),
-					})
-				else table.insert(cells, cell(value, width, false)) end
+				if column.field == "date" then
+					table.insert(cells, date_cell(mail, width, font_size, related))
+				else
+					local value = mail[column.field] or ""
+					if column.field == "subject" and threaded and (mail.thread_count or 1) > 1 then value ..= "  (" .. tostring(mail.thread_count) .. ")" end
+					if not related and threaded and column.field == disclosure then
+						table.insert(cells, ui.row {
+							width = width,
+							grow = width == nil,
+							shrink = width == nil,
+							align = "center",
+							gap = "none",
+							class = "mail-table-cell",
+							style = { padding = 0 },
+							ui.row { width = 20 + math.min(mail.depth or 0, 5) * 14, shrink = false, justify = "end", align = "center",
+								thread_disclosure(mail),
+							},
+							cell(value, nil, false),
+						})
+					else
+						table.insert(cells, cell(value, width, false))
+					end
+				end
 			end
 			return ui.row {
-				height = ROW, shrink = false, gap = "none", padding = "none", align = "center",
+				height = ROW, shrink = false, gap = "none", padding = "none",
 				class = if i % 2 == 0 then "mail-table-row mail-table-row-even" else "mail-table-row",
 				selected = selected_id == mail.id,
 				msg = { action = if outgoing then "outbox_select" elseif related then "related" else "select", id = mail.id },
-				if not related and not outgoing then ui.row { width = 24, height = ROW, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if mail.checked then "accent" else "muted" } } else nil,
+				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if mail.checked then "accent" else "muted" } } else nil,
 				if not related and not outgoing then cell(if mail.unread then "●" else "", 24, false, "accent") else nil,
 				if not related and not outgoing then cell(if mail.starred then "⚑" else "", 24, false) else nil,
-				if not related and not outgoing then ui.row { width = 22, height = ROW, shrink = false, align = "center", justify = "center", if mail.attachments then ui.icon { name = "paperclip", size = "small", tone = "muted" } else nil } else nil,
+				if not related and not outgoing then ui.row { width = 22, shrink = false, align = "center", justify = "center", if mail.attachments then ui.icon { name = "paperclip", size = "small", tone = "muted" } else nil } else nil,
 				table.unpack(cells),
 			}
 		end,
@@ -152,7 +294,7 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 			end
 			local subject = mail.subject or ""
 			if threaded and (mail.thread_count or 1) > 1 then subject ..= "  (" .. tostring(mail.thread_count) .. ")" end
-			local date = string.sub(mail.date_label or "", 6, 16)
+			local date = if mail.date_fmt then mail.date_fmt.compact else string.sub(mail.date_label or "", 6, 16)
 			return ui.column { height = 50, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
 				msg = { action = if outgoing then "outbox_select" else "select", id = mail.id },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
@@ -290,7 +432,7 @@ local function apply_optimistic_action(state, msg)
 		opt.nav_seq = observed.seq
 		if observed.mark_read then
 			reset_stale_mutations(opt)
-			opt.unread[msg.id] = false
+			opt.unread[tostring(msg.id)] = false
 			opt.mut_seq = observed.seq
 			opt.mut_write_gen = observed.write_gen
 		end
@@ -300,26 +442,27 @@ local function apply_optimistic_action(state, msg)
 		opt.nav_seq = observed.seq
 	elseif act == "star" and observed.selected_id then
 		reset_stale_mutations(opt)
-		local id = observed.selected_id
-		local current = if opt.starred[id] ~= nil then opt.starred[id] else observed.selected_starred
-		opt.starred[id] = not current
+		local key = tostring(observed.selected_id)
+		local current = if opt.starred[key] ~= nil then opt.starred[key] else observed.selected_starred
+		opt.starred[key] = not current
 		opt.mut_seq = observed.seq
 		opt.mut_write_gen = observed.write_gen
 	elseif act == "unread" and observed.selected_id then
 		reset_stale_mutations(opt)
-		local id = observed.selected_id
-		local current = if opt.unread[id] ~= nil then opt.unread[id] else observed.selected_unread
-		opt.unread[id] = not current
+		local key = tostring(observed.selected_id)
+		local current = if opt.unread[key] ~= nil then opt.unread[key] else observed.selected_unread
+		opt.unread[key] = not current
 		opt.mut_seq = observed.seq
 		opt.mut_write_gen = observed.write_gen
 	elseif act == "selection_flag" then
 		reset_stale_mutations(opt)
 		local targets = msg.messages or observed.move_selection or {}
 		for _, id in targets do
+			local key = tostring(id)
 			if msg.kind == "seen" then
-				opt.unread[id] = not msg.value
+				opt.unread[key] = not msg.value
 			elseif msg.kind == "flagged" then
-				opt.starred[id] = msg.value == true
+				opt.starred[key] = msg.value == true
 			end
 		end
 		opt.mut_seq = observed.seq
@@ -328,14 +471,14 @@ local function apply_optimistic_action(state, msg)
 		reset_stale_mutations(opt)
 		local targets = observed.move_selection
 		if #targets == 0 and observed.selected_id then targets = { observed.selected_id } end
-		for _, id in targets do opt.hidden[id] = true end
+		for _, id in targets do opt.hidden[tostring(id)] = true end
 		opt.mut_seq = observed.seq
 		opt.mut_write_gen = observed.write_gen
 	elseif act == "trash_messages" and not observed.in_trash then
 		reset_stale_mutations(opt)
 		local targets = observed.move_selection
 		if #targets == 0 and observed.selected_id then targets = { observed.selected_id } end
-		for _, id in targets do opt.hidden[id] = true end
+		for _, id in targets do opt.hidden[tostring(id)] = true end
 		opt.mut_seq = observed.seq
 		opt.mut_write_gen = observed.write_gen
 	end
@@ -618,7 +761,7 @@ return mod {
 			{ label = "Report an Issue…", msg = "help-issue" },
 		} },
 	},
-	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, agent_open = if previous then previous.agent_open == true else false, optimistic = new_optimistic() } end,
+	init = function(previous) return { query = "", email = "", pane = "mail", rich = true, thread = false, focus = false, sidebar_hidden = false, closed = if previous then previous.closed or {} else {}, related_sort = "date", related_ascending = false, related_date_width = if previous and type(previous.related_date_width) == "number" then previous.related_date_width else RELATED_DATE_DEFAULT, agent_open = if previous then previous.agent_open == true else false, optimistic = new_optimistic() } end,
 	update = function(state, msg)
 		local old_pane, old_event, old_agent = state.pane, state.calendar_event, state.agent_open
 		local function apply(state, msg)
@@ -681,6 +824,57 @@ return mod {
 		elseif msg == "rules" then state.pane = "rules"
 		elseif type(msg) == "table" then
 			if msg.cancelled then return state
+			elseif msg.col_resize then
+				local phase = msg.phase
+				if phase == "down" then
+					if msg.button and msg.button ~= "left" then return state end
+					local is_related = msg.related == true
+					local other_fixed = msg.other_fixed or 0
+					local max_w = if is_related then 360 else math.max(MIN_COL_WIDTH, math.min(MAX_COL_WIDTH, MAX_FIXED_TOTAL - other_fixed))
+					if (msg.clicks or 1) >= 2 then
+						state.col_drag = nil
+						if is_related then
+							state.related_date_width = RELATED_DATE_DEFAULT
+							return state
+						end
+						local target_w = math.clamp(COLUMN_DEFAULTS[msg.col_resize] or 156, MIN_COL_WIDTH, max_w)
+						state.col_pending = { field = msg.col_resize, width = target_w, base = msg.base or "" }
+						return state, { { to = "provider:mail", msg = { action = "columns_edit", base = msg.base or "", operation = "width", field = msg.col_resize, width = target_w } } }
+					end
+					local start_w = math.clamp(math.floor((msg.start or 156) + 0.5), MIN_COL_WIDTH, max_w)
+					state.col_drag = {
+						field = msg.col_resize,
+						start = start_w,
+						width = start_w,
+						sign = if msg.sign == -1 then -1 else 1,
+						related = is_related,
+						min = MIN_COL_WIDTH,
+						max = max_w,
+						base = msg.base or "",
+					}
+					return state
+				elseif phase == "move" then
+					local drag = state.col_drag
+					if drag then
+						drag.width = math.clamp(math.floor(drag.start + drag.sign * (msg.dx or 0) + 0.5), drag.min, drag.max)
+					end
+					return state
+				elseif phase == "up" then
+					local drag = state.col_drag
+					state.col_drag = nil
+					if drag then
+						local final_w = math.clamp(math.floor(drag.start + drag.sign * (msg.dx or 0) + 0.5), drag.min, drag.max)
+						if drag.related then
+							state.related_date_width = final_w
+							return state
+						elseif final_w ~= drag.start then
+							state.col_pending = { field = drag.field, width = final_w, base = drag.base }
+							return state, { { to = "provider:mail", msg = { action = "columns_edit", base = drag.base, operation = "width", field = drag.field, width = final_w } } }
+						end
+					end
+					return state
+				end
+				return state
 			elseif msg.expunge_prompt then
 				state.expunge = table.clone(msg.expunge_prompt)
 				state.expunge.message = msg.message
@@ -1211,9 +1405,10 @@ return mod {
 			if not outgoing and mut_active and items then
 				local projected = {}
 				for _, row in items do
-					if not opt.hidden[row.id] then
-						local next_unread = opt.unread[row.id]
-						local next_starred = opt.starred[row.id]
+					local row_key = tostring(row.id)
+					if not opt.hidden[row_key] then
+						local next_unread = opt.unread[row_key]
+						local next_starred = opt.starred[row_key]
 						if next_unread ~= nil or next_starred ~= nil then
 							local copy = table.clone(row)
 							if next_unread ~= nil then copy.unread = next_unread end
@@ -1226,13 +1421,14 @@ return mod {
 				end
 				items = projected
 			end
-			local list_columns = columns(mail, false)
+			local list_font_size = (mail.preferences or {}).font_size or 12
+			local list_columns = columns(mail, false, state)
 			local list_header = table_header(false, state, mail)
 			if outgoing then
 				items = {}
 				for _, entry in mail.outbox or {} do
 					table.insert(items, { id = entry.id, sender = table.concat(entry.recipients, ", "), subject = if entry.subject == "" then "(No subject)" else entry.subject,
-						date_label = entry.date_label, delivery = delivery_label(entry) })
+						date_label = entry.date_label, date_fmt = entry.date_fmt, delivery = delivery_label(entry) })
 				end
 				anchor = (mail.outbox_reader or {}).id
 				key = "outbox-" .. tostring(if items[1] then items[1].id else 0)
@@ -1249,7 +1445,7 @@ return mod {
 				ui.spacer {},
 				action("First", if outgoing then "outbox_first" else "first"),
 				ui.button { label = "Previous", small = true, disabled = not (if outgoing then mail.outbox_previous else mail.previous), msg = { action = if outgoing then "outbox_previous" else "previous" }, to = "provider:mail" },
-				ui.button { label = "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_next" else "next" }, to = "provider:mail" },
+				ui.button { label = "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_more" else "next" }, to = "provider:mail" },
 			}
 			local correspondence_pane = if outgoing then nil else ui.column { grow = true, gap = "none",
 				ui.row { height = 27, class = "correspondence-title", shrink = false, align = "center",
@@ -1258,7 +1454,7 @@ return mod {
 					ui.button { icon = "list", small = true, variant = "ghost", tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" },
 				},
 				table_header(true, state, mail),
-				rows(related, selected and selected.summary.id, true, (mail.related_key or "") .. (if mail.related_thread then "-thread" else "-pairs"), false, columns(mail, true)),
+				rows(related, selected and selected.summary.id, true, (mail.related_key or "") .. (if mail.related_thread then "-thread" else "-pairs"), false, columns(mail, true, state), false, list_font_size),
 				ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
 			}
 			if position == "left" or (position == "automatic" and layout == "mail") then
@@ -1278,7 +1474,7 @@ return mod {
 			else
 				local message_list_pane = ui.column { grow = true, gap = "none",
 					list_header,
-					(not outgoing and first_sync_prompt(mail, sync)) or rows(items, anchor, false, key, threaded, list_columns, outgoing),
+					(not outgoing and first_sync_prompt(mail, sync)) or rows(items, anchor, false, key, threaded, list_columns, outgoing, list_font_size),
 					list_footer,
 				}
 				mail_body = ui.vsplit { id = "message-table-and-preview", divider = false,

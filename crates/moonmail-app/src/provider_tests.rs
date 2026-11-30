@@ -982,6 +982,400 @@ fn column_edits_reject_stale_events_and_failed_saves_without_changing_navigation
 }
 
 #[test]
+fn subject_truncates_and_columns_resize_with_adaptive_dates() -> Result<()> {
+    use moonframe::moonframe_core::{Cursor, Node};
+
+    fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+        visit(node);
+        match node {
+            Node::Stack(stack) => {
+                for child in &stack.children {
+                    walk(child, visit);
+                }
+            },
+            Node::Split(split) => {
+                for pane in &split.panes {
+                    for child in &pane.children {
+                        walk(child, visit);
+                    }
+                }
+            },
+            Node::List(list) => {
+                for row in &list.rows {
+                    walk(row, visit);
+                }
+            },
+            Node::Panel(panel) => {
+                for child in &panel.children {
+                    walk(child, visit);
+                }
+            },
+            Node::Popover(popover) => {
+                for child in &popover.anchor {
+                    walk(child, visit);
+                }
+                walk(&popover.content, visit);
+            },
+            Node::Overlay(overlay) => {
+                walk(&overlay.content, visit);
+            },
+            _ => {},
+        }
+    }
+
+    fn collect_texts(node: &Node) -> Vec<String> {
+        let mut texts = Vec::new();
+        walk(node, &mut |n| {
+            if let Node::Text(text) = n {
+                texts.push(text.text.clone());
+            }
+        });
+        texts
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let long_subject = "Synthetic very long shipping logistics status update that must truncate cleanly instead of overflowing into the date column";
+    let raw = format!(
+        "From: Logistics Desk <desk@example.org>\r\n\
+         To: You <you@example.com>\r\n\
+         Date: Mon, 26 Oct 2026 08:44:00 +0000\r\n\
+         Subject: {long_subject}\r\n\
+         Message-ID: <long-subj-1@example.org>\r\n\r\n\
+         Synthetic message body.\r\n"
+    );
+    let fixed_ts = 1_792_994_640i64; // 2026-10-26 08:44:00 UTC
+    archive.ingest(
+        &moonmail_mime::StalwartParser::default(),
+        &FileBlobs::new(dir.path()),
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "synthetic-columns",
+            epoch: 0,
+            uid: Some(1),
+            seen: true,
+            starred: false,
+            received_at: fixed_ts,
+            raw: raw.as_bytes(),
+        },
+    )?;
+    drop(archive);
+
+    let mut mail =
+        Mail::new(dir.path().to_owned(), true).with_font_config(dir.path().join("ui/style.luau"));
+    mail.initialize()?;
+    mail.handle(data(json!({"action":"layout","value":"mailmate"})))?;
+    // Wait for background correspondence page if needed so both lists are populated.
+    let initial_snapshot = mail.snapshot()?;
+    let row0 = &initial_snapshot["rows"][0];
+    let full_date = row0["date_fmt"]["full"]
+        .as_str()
+        .context("missing date_fmt.full")?
+        .to_owned();
+    let medium_date = row0["date_fmt"]["medium"]
+        .as_str()
+        .context("missing date_fmt.medium")?
+        .to_owned();
+    let short_date = row0["date_fmt"]["short"]
+        .as_str()
+        .context("missing date_fmt.short")?
+        .to_owned();
+    let compact_date = row0["date_fmt"]["compact"]
+        .as_str()
+        .context("missing date_fmt.compact")?
+        .to_owned();
+    let clock_time = row0["date_fmt"]["time"]
+        .as_str()
+        .context("missing date_fmt.time")?
+        .to_owned();
+    let initial_list_key = initial_snapshot["list_key"]
+        .as_str()
+        .context("missing list_key")?
+        .to_owned();
+    let base_key = initial_snapshot["columns_key"]
+        .as_str()
+        .context("missing columns_key")?
+        .to_owned();
+
+    let mut workspace = ui_workspace()?;
+    workspace.set_host("mail", data(initial_snapshot.clone()));
+    workspace.set_host("sync", data(json!({"syncing":false})));
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+
+    // 1. Verify Subject cell is unsized flex_1 (width=None, height=None, grow=true, shrink=true)
+    //    with truncate=true text, and resize handles expose col-resize cursor.
+    let tree = workspace.shell().view().context("No shell view")?;
+    let mut found_subject_cell = false;
+    let mut found_col_resize_handle = false;
+    let mut found_medium_date_split = false;
+    walk(tree, &mut |node| {
+        if let Node::Stack(stack) = node {
+            if stack
+                .pointer
+                .as_ref()
+                .is_some_and(|p| p.cursor == Some(Cursor::ColResize))
+            {
+                found_col_resize_handle = true;
+            }
+            if stack.children.len() == 1
+                && let Node::Text(text) = &stack.children[0]
+                && text.text == long_subject
+            {
+                found_subject_cell = true;
+                assert!(text.truncate, "subject text must truncate");
+                assert!(
+                    stack.frame.grow && stack.frame.shrink,
+                    "subject cell must grow and shrink"
+                );
+                assert_eq!(
+                    stack.frame.width, None,
+                    "subject cell must not have a fixed width"
+                );
+                assert_eq!(
+                    stack.frame.height, None,
+                    "subject cell must not set fixed height so Moonframe uses flex_1 instead of flex_shrink_0"
+                );
+            }
+            if stack.frame.width == Some(156.0) {
+                let texts = collect_texts(node);
+                if texts == vec![medium_date.clone(), clock_time.clone()] {
+                    found_medium_date_split = true;
+                }
+            }
+        }
+    });
+    assert!(found_subject_cell, "expected rendered subject cell");
+    assert!(
+        found_col_resize_handle,
+        "expected col-resize handle in table header"
+    );
+    assert!(
+        found_medium_date_split,
+        "default 156pt Date column should display medium date + aligned time"
+    );
+
+    // 2. Drag Date column wider (156 -> 226pt): live-adapts to full month + time, persists on up.
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 156,
+            "sign": -1,
+            "related": false,
+            "base": base_key,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": -70.0
+        })),
+    );
+    let wide_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_full_date = false;
+    walk(&wide_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(226.0)
+            && collect_texts(node) == vec![full_date.clone(), clock_time.clone()]
+        {
+            found_full_date = true;
+        }
+    });
+    assert!(
+        found_full_date,
+        "dragging Date column to 226pt should live-adapt to full month + time"
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": -70.0
+        })),
+    );
+    let outbox = workspace.take_outbox();
+    assert_eq!(outbox.len(), 1, "mouse-up should emit columns_edit");
+    assert_eq!(
+        outbox[0].2.get("action").and_then(Data::as_str),
+        Some("columns_edit")
+    );
+    assert_eq!(
+        outbox[0].2.get("field").and_then(Data::as_str),
+        Some("date")
+    );
+    assert_eq!(outbox[0].2.get("width").and_then(Data::as_i64), Some(226));
+
+    // Apply persisted edit to provider and confirm list_key stays unchanged (no scroll reset).
+    mail.handle(outbox[0].2.clone())?;
+    assert_eq!(mail.preferences.columns.0[2].width, 226);
+    let wide_snapshot = mail.snapshot()?;
+    assert_eq!(
+        wide_snapshot["list_key"].as_str(),
+        Some(initial_list_key.as_str()),
+        "resizing column width must not reset list_key / scroll position"
+    );
+    let wide_base = wide_snapshot["columns_key"]
+        .as_str()
+        .context("missing columns_key")?
+        .to_owned();
+    workspace.set_host("mail", data(wide_snapshot));
+
+    // 3. Drag Date column narrow (226 -> 136pt) and ultra-compact (226 -> 80pt).
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 226,
+            "sign": -1,
+            "related": false,
+            "base": wide_base,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": 90.0
+        })),
+    );
+    let narrow_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_short_date = false;
+    walk(&narrow_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(136.0)
+            && collect_texts(node) == vec![short_date.clone(), clock_time.clone()]
+        {
+            found_short_date = true;
+        }
+    });
+    assert!(
+        found_short_date,
+        "dragging Date column to 136pt should adapt to numeric short date + time"
+    );
+
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": 146.0
+        })),
+    );
+    let compact_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_compact_date = false;
+    walk(&compact_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(80.0)
+            && collect_texts(node) == vec![compact_date.clone()]
+        {
+            found_compact_date = true;
+        }
+    });
+    assert!(
+        found_compact_date,
+        "dragging Date column to 80pt should adapt to compact date without time"
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": 146.0
+        })),
+    );
+    workspace.take_outbox();
+
+    // 4. Double-clicking the Date divider resets to default 156pt.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 2,
+            "start": 80,
+            "sign": -1,
+            "related": false,
+            "base": wide_base,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    let reset_outbox = workspace.take_outbox();
+    assert_eq!(reset_outbox.len(), 1);
+    assert_eq!(
+        reset_outbox[0].2.get("width").and_then(Data::as_i64),
+        Some(156)
+    );
+
+    // 5. Correspondence Date column resizes cleanly in shell state.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 106,
+            "sign": -1,
+            "related": true,
+            "base": "",
+            "other_fixed": 0,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": -60.0
+        })),
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "no state persistence or Luau problems: {:?}",
+        workspace.problems()
+    );
+    assert!(
+        workspace.shell().view_diagnostics("shell").is_empty(),
+        "no shell view diagnostics: {:?}",
+        workspace.shell().view_diagnostics("shell")
+    );
+    Ok(())
+}
+
+#[test]
 fn attachment_actions_copy_files_atomically_bind_drafts_and_export_without_overwrite() -> Result<()>
 {
     let dir = tempfile::tempdir()?;

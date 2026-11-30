@@ -5,6 +5,7 @@ mod archive_backup;
 mod cli;
 mod columns;
 mod composer_windows;
+mod date_format;
 mod file_export;
 mod fonts;
 mod forward;

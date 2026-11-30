@@ -245,13 +245,28 @@ fn sync_slice_and_frame_zero_optimistic_ui_reconcile_cleanly() -> Result<()> {
         "app.sync syncing button must render"
     );
 
-    // Frame-0 optimistic click on m1 and folder switch before provider:mail responds.
+    // Frame-0 optimistic click on a non-1 ID (m2.0 == 2), star/unread/archive,
+    // and folder switch before provider:mail responds: optimistic maps must use
+    // string keys so Moonframe state persistence never flags sparse integer keys.
     workspace.send(
         "shell",
         "shell",
-        tests::data(json!({"action":"select","id":m1.0})),
+        tests::data(json!({"action":"select","id":m2.0})),
     );
     workspace.send("shell", "shell", tests::data(json!({"action":"star"})));
+    workspace.send("shell", "shell", tests::data(json!({"action":"unread"})));
+    workspace.send(
+        "shell",
+        "shell",
+        tests::data(
+            json!({"action":"selection_flag","kind":"seen","value":true,"messages":[m1.0, m2.0]}),
+        ),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        tests::data(json!({"action":"archive_messages"})),
+    );
     workspace.send(
         "shell",
         "shell",

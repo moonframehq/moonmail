@@ -927,7 +927,11 @@ impl Mail {
         use std::hash::{Hash, Hasher};
         let mut list_hash = std::hash::DefaultHasher::new();
         format!("{:?}-{}", self.query, self.search).hash(&mut list_hash);
-        serde_json::to_string(&self.preferences.columns)?.hash(&mut list_hash);
+        // Hash column visibility and order, but not pixel widths, so resizing a
+        // column does not reset the message list scroll position on commit.
+        for column in &self.preferences.columns.0 {
+            (column.field as u8, column.visible).hash(&mut list_hash);
+        }
         let mut expanded: Vec<_> = self
             .expanded
             .iter()
@@ -986,6 +990,27 @@ impl Mail {
         snapshot["outbox_reader"] = json!(self.outbox_reader);
         snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
         snapshot["outbox_show_history"] = json!(self.outbox_show_history);
+        let now = chrono::Local::now().fixed_offset();
+        if let Some(related_val) = snapshot["related"].as_object_mut() {
+            if let Some(anchor) = related_val.get_mut("anchor")
+                && let Some(ts) = anchor["date"].as_i64()
+                && let Some(fmt) = crate::date_format::format_local(ts, now)
+            {
+                anchor["date_fmt"] = json!(fmt);
+            }
+            if let Some(rows) = related_val
+                .get_mut("rows")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for row in rows {
+                    if let Some(ts) = row["date"].as_i64()
+                        && let Some(fmt) = crate::date_format::format_local(ts, now)
+                    {
+                        row["date_fmt"] = json!(fmt);
+                    }
+                }
+            }
+        }
         if let Some(rows) = snapshot["outbox"].as_array_mut() {
             let accounts = Account::load_all(&self.root)?;
             for row in rows {
@@ -996,6 +1021,11 @@ impl Mail {
                             && a.transport == moonmail_network::Transport::Imap)
                 );
                 row["date_label"] = json!(reader::date_label(row["created"].as_i64()));
+                if let Some(ts) = row["created"].as_i64()
+                    && let Some(fmt) = crate::date_format::format_local(ts, now)
+                {
+                    row["date_fmt"] = json!(fmt);
+                }
             }
         }
         snapshot["outbox_more"] = json!(outbox.next.is_some());
@@ -1136,12 +1166,18 @@ impl Mail {
                 self.outline_rows(summary.id, &children.rows, &mut rows)?;
             }
         }
+        let now = chrono::Local::now().fixed_offset();
         for row in &mut rows {
             row["checked"] = json!(
                 row["id"]
                     .as_u64()
                     .is_some_and(|id| self.checked.contains(&MessageId(id)))
             );
+            if let Some(ts) = row["date"].as_i64()
+                && let Some(fmt) = crate::date_format::format_local(ts, now)
+            {
+                row["date_fmt"] = json!(fmt);
+            }
         }
         Ok(rows)
     }

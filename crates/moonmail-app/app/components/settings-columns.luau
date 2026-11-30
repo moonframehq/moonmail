@@ -13,7 +13,7 @@ return component { title = "Message columns", example = { mail = {} }, build = f
 				button(if column.visible then "Hide" else "Show", "toggle", column, column.field == "subject"),
 				button("←", "left", column, index == 1), button("→", "right", column, index == #layout),
 			},
-			if column.field ~= "subject" then ui.row { align = "center", ui.text { tostring(column.width) .. " pt", tone = "muted" }, button("−", "width", column, column.width <= 80, math.max(80, column.width - 20)), button("+", "width", column, column.width >= 300, math.min(300, column.width + 20)) } else ui.text { "Always visible · flexible width", tone = "muted", size = "small" },
+			if column.field ~= "subject" then ui.row { align = "center", ui.text { tostring(column.width) .. " pt", tone = "muted" }, button("−", "width", column, column.width <= 64, math.max(64, column.width - 20)), button("+", "width", column, column.width >= 520, math.min(520, column.width + 20)) } else ui.text { "Always visible · flexible width", tone = "muted", size = "small" },
 		})
 	end
 	table.insert(items, button("Restore column defaults", "reset"))
