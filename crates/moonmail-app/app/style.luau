@@ -20,6 +20,11 @@ return style {
 		["settings-control"] = { light = "#ffffff", dark = "#58585c" },
 	},
 	rules = {
+		-- Twelve compact Moonframe month grids share the year view.
+		[".month-grid"] = { gap = 1 },
+		[".month-grid-week"] = { gap = 1 },
+		[".month-grid-day"] = { padding = { 2, 0 }, gap = 0, radius = 4 },
+
 		-- Keep the composer controls at interface size in the narrow sidebar.
 		[".agent-chat-bottom"] = { size = "normal" },
 		[".compose-window"] = { background = "background" },

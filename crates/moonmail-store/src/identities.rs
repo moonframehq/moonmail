@@ -6,7 +6,7 @@ use {
 
 /// An explicitly configured sending identity. Authentication remains attached
 /// to `account`; address/name/Reply-To and signature are frozen into each draft.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Identity {
     pub id: String,

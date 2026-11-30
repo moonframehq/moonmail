@@ -32,6 +32,39 @@ The Fastmail trace in `target/moonmail-debug.log` shows the callback, token exch
 IMAP and SMTP checks, and authentication rejection codes. These events omit account
 addresses, tokens, and raw server replies.
 
+### Click latency and performance logs
+
+Opening a message does only what the reader needs at once: mark it read, load
+its stored text, write the reader page, and publish the window. The work that
+grows with the archive runs on threads with their own database connections:
+list and sidebar counts, the Correspondence or Reply Thread page, attachment
+and image decoding for originals over 1 MiB, and the one-time List-Id index of
+older mail. Their results appear on the provider's next tick, at most 100 ms
+later, with the counts adjusted at once for the message just read. Database
+reads never take the write lock, so a sync, an import or an agent writing
+mail does not hold up a click.
+
+Every step on the click path is timed. Any step on the provider thread slower
+than 16 ms is logged as a warning with its breakdown, whatever the log level:
+
+```text
+WARN moonmail::perf: slow on the UI thread name="select" detail="message 3" ms=25.6
+  laps="mark read 0.4, detail 0.7, links 2.2, read original 9.7, inspect 2.7, prepare reader 8.6, …"
+```
+
+`just debug` (or `RUST_LOG=moonmail::perf=debug,moonframe::perf=debug`) logs
+every step, the background queries (`worker.counts`, `worker.related`,
+`worker.folders`, `worker.inspect`, `worker.list_backfill`) and Moonframe's
+side: how long the views took to apply each publish and how long each frame
+took to build. To time clicks on your own mail without changing it, copy the
+archive and run the ignored probe against the copy:
+
+```sh
+cp -cR ~/Library/Application\ Support/moonmail /tmp/moonmail-copy
+MOONMAIL_MSGVAULT=0 MOONMAIL_PERF_ROOT=/tmp/moonmail-copy \
+  cargo test --release -p moonmail-app perf_tests -- --ignored --nocapture
+```
+
 For a screenshot, choose **View → Toggle Scramble Mode**. Wait for **Scramble Mode**
 at the bottom of the mail, composer, or settings window, then capture that window.
 Private fields display invented words and sample addresses. The reader shows a
@@ -341,8 +374,77 @@ of up to 8 MiB each are shown, and each remains available as an `.eml` file.
 A calendar invitation (`text/calendar`, for example METHOD:REQUEST) shows a card
 above the body with the title, time, organizer and location of the first event.
 Times are shown as written in the invitation (UTC, the named TZID, or "floating
-time"). Moonmail does not convert time zones. Accept/Decline replies (iMIP REPLY)
-are not implemented: reply from your calendar app.
+time"). For a single-event request addressed to the receiving account, **Email
+acceptance** sends an iMIP REPLY to the displayed organizer through the mail
+outbox. This replies by email. To update an invitation already present on your
+calendar, accept it in Calendars.
+
+### Calendars
+
+Open **Settings → Internet Accounts**. Add the account if needed, then choose
+**Connect Calendar…** under its address. Connected accounts show **Reconnect Calendar…**.
+
+| Account | Calendar sign-in |
+| --- | --- |
+| Fastmail | Enter a Fastmail app password with calendar access. |
+| iCloud, including me.com | Enter an Apple app-specific password for the account. |
+| Google | Enable Google Calendar API on the desktop OAuth client's project. Sign in with the account's primary address and grant calendar list and event access. |
+
+For an Other mail account, enter its HTTPS CalDAV discovery URL before choosing **Connect Calendar…**. The local fixture also accepts loopback HTTP.
+
+Mail sign-in alone does not connect a calendar. Calendar credentials live separately in Keychain. Open **Calendar sources** to
+choose a calendar under its account or switch to the local folder. **Day**, **Week**, **Month** and
+**Year** follow the selected date. Weeks begin on Monday. Select a day for its
+hourly grid, a month heading in Year for its month grid, or an event for details.
+The arrows move one period and **Today** returns to the current date. Timed
+events use the computer's local time. All-day dates retain their original dates.
+
+Moonmail reopens the last selected calendar for this archive. While Calendars is
+open, it checks the selected remote calendar about once a minute for new events,
+invitations, and responses, including while mail is syncing. **Refresh** checks
+immediately. Use **+** to schedule a timed event with one guest
+(enter both times in UTC). Open a pending event and choose **Accept invitation**
+to update your attendee status. CalDAV acceptance supports individual events
+addressed to the account. Email acceptance also requires the attendee to match
+the receiving account. Aliases, declines and tentative replies are unsupported.
+
+#### Work IQ and local iCalendar folders
+
+Open **Calendar sources → Choose .ics folder…**. Moonmail remembers the folder
+for this archive and reads all top-level UTF-8 `.ics` files together. The
+default is the `Calendars` subfolder of the archive. The folder works offline
+and refreshes about once a minute while active, or immediately with **Refresh**.
+A parser or I/O error leaves the last displayed calendar available. Write
+complete files under temporary names and rename them into place. Multiple
+VEVENTs and already-expanded occurrences are supported. Exporters must expand
+recurrence rules before writing. Limits are 10,000 files, 32 MiB per folder and
+10,000 displayed events per period. Folder calendars are read-only.
+For folder and CalDAV events, Moonmail accepts UTC, floating times, and IANA
+time zone names such as `America/New_York`. Export events with custom time
+zones in UTC. Moonmail reports an unsupported time zone during refresh.
+
+The optional Work IQ helper runs on the computer that has Microsoft 365 access.
+Give it a private folder accessible to Moonmail, either directly or through
+your organization's approved file sync. Register a public client application
+in your Microsoft Entra tenant, enable public client flows for device sign-in,
+and have the administrator grant the delegated `WorkIQ.Read` permission. The
+tenant must enable Work IQ and permit calendar reads. [Microsoft permissions reference](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/permissions)
+
+From the repository, with `uv` installed, run:
+
+```sh
+uv run scripts/workiq_calendar.py "$HOME/Calendars/Work" \
+  --tenant YOUR_TENANT_ID --client-id YOUR_PUBLIC_CLIENT_ID --interval 300
+```
+
+Complete the device sign-in on the work computer. The helper reads your
+primary Microsoft 365 calendar through Work IQ's structured `calendarView`.
+Each successful run atomically replaces `workiq.ics`, including updates and
+removals. Other files in the folder are preserved. It exports 90 days of
+history and 365 days ahead by default. Change these with `--past-days` and
+`--future-days`, or omit `--interval` for a single export. A running helper
+can refresh its sign-in in memory. Restarting it requires signing in again.
+[Work IQ tool reference](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/tool-reference)
 
 When you open a message from a search, words from the plain and `body:` search
 terms are highlighted in the body. The highlight is a case-insensitive word match

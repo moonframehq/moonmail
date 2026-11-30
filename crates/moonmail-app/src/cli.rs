@@ -219,6 +219,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
                 Account::load(root)?
             };
             if let Some(account) = account {
+                Auth::new(Keychain).forget_calendar(account.provider, &account.email)?;
                 Auth::new(Keychain).disconnect(&account.email)?;
                 Account::remove(root, &account.email)?;
             }

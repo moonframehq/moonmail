@@ -12,7 +12,7 @@ pub trait BlobStore {
     fn get(&self, hash: &str) -> Result<Vec<u8>, Self::Error>;
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mailbox {
     /// Last durably observed UIDVALIDITY; zero for an unscanned/local folder.
     pub epoch: u32,

@@ -1,10 +1,11 @@
 use {
     crate::{
-        DraftAppend, Error, ExpungeOutcome, IncomingMail, Result, SyncError, sync::check_cancel,
+        DraftAppend, Error, ExpungeOutcome, IncomingMail, Result, SyncError, store::SyncStore,
+        sync::check_cancel,
     },
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MimeAttachments, MimeParser},
-    moonmail_store::{Archive, Draft, DraftAttachment, FileBlobs},
+    moonmail_store::{Draft, DraftAttachment, FileBlobs},
 };
 
 fn encode(draft: &Draft, message_id: &str, attachments: &FileBlobs) -> Result<Vec<u8>> {
@@ -99,6 +100,7 @@ fn decode(
     for item in files {
         let bytes = parser.attachment(raw, &item.id)?;
         draft.attachments.push(DraftAttachment {
+            calendar_reply: false,
             id: item.id,
             name: item.name,
             bytes: item.bytes,
@@ -111,27 +113,40 @@ fn decode(
 pub(crate) fn sync<I: IncomingMail>(
     incoming: &mut I,
     account: &str,
-    archive: &mut Archive,
+    store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
     (folder, mailbox, epoch): (&str, i64, u32),
     cancelled: &impl Fn() -> bool,
 ) -> std::result::Result<(), SyncError<I::Error>> {
     let attachments = blobs.draft_attachments();
-    let identities = archive.identities(account)?;
+    let identities = store.reader().identities(account)?;
     let mut first_error = None;
-    archive.retire_missing_drafts(account, folder, mailbox)?;
+    if !store.is_managed() {
+        let account = account.to_owned();
+        let folder = folder.to_owned();
+        store.write_low("retire_missing_drafts", move |archive| {
+            archive.retire_missing_drafts(&account, &folder, mailbox)
+        })?;
+    }
     let mut after = 0;
     loop {
         check_cancel(cancelled)?;
-        let Some(source) = archive.unimported_draft(account, folder, mailbox, epoch, after)? else {
+        let Some(source) = store
+            .reader()
+            .unimported_draft(account, folder, mailbox, epoch, after)?
+        else {
             break;
         };
         let uid = source.uid;
         after = uid;
-        if let Some(id) = source.upload
-            && archive.accept_draft_upload(account, folder, epoch, uid, &id)?
-        {
-            continue;
+        if let Some(id) = source.upload {
+            let account = account.to_owned();
+            let folder = folder.to_owned();
+            if store.write_low("accept_draft_upload", move |archive| {
+                archive.accept_draft_upload(&account, &folder, epoch, uid, &id)
+            })? {
+                continue;
+            }
         }
         let raw = blobs
             .get(&source.blob)
@@ -143,12 +158,19 @@ pub(crate) fn sync<I: IncomingMail>(
                 continue;
             },
         };
-        archive.import_remote_draft(&draft, folder, epoch, uid)?;
+        let folder_owned = folder.to_owned();
+        store.write_low("import_remote_draft", move |archive| {
+            archive.import_remote_draft(&draft, &folder_owned, epoch, uid)
+        })?;
     }
     let mut after = 0;
     for _ in 0..100 {
         check_cancel(cancelled)?;
-        let Some((draft, revision)) = archive.dirty_draft(account, after)? else {
+        let account_owned = account.to_owned();
+        let dirty = store.write_low("dirty_draft", move |archive| {
+            archive.dirty_draft(&account_owned, after)
+        })?;
+        let Some((draft, revision)) = dirty else {
             break;
         };
         after = revision;
@@ -160,7 +182,15 @@ pub(crate) fn sync<I: IncomingMail>(
                 continue;
             },
         };
-        if !archive.claim_draft_upload(&draft, revision, folder, &message_id)? {
+        let claimed = {
+            let draft = draft.clone();
+            let folder = folder.to_owned();
+            let message_id = message_id.clone();
+            store.write_low("claim_draft_upload", move |archive| {
+                archive.claim_draft_upload(&draft, revision, &folder, &message_id)
+            })?
+        };
+        if !claimed {
             continue;
         }
         match incoming
@@ -168,9 +198,17 @@ pub(crate) fn sync<I: IncomingMail>(
             .map_err(SyncError::Incoming)?
         {
             DraftAppend::Saved { epoch, uid } => {
-                archive.accept_draft_upload(account, folder, epoch, uid, &message_id)?;
+                let account = account.to_owned();
+                let folder = folder.to_owned();
+                store.write_low("accept_draft_upload", move |archive| {
+                    archive.accept_draft_upload(&account, &folder, epoch, uid, &message_id)
+                })?;
             },
-            DraftAppend::Unsupported => archive.unsupported_draft_upload(&message_id)?,
+            DraftAppend::Unsupported => {
+                store.write_low("unsupported_draft_upload", move |archive| {
+                    archive.unsupported_draft_upload(&message_id)
+                })?;
+            },
             DraftAppend::Unverified => {},
         }
     }
@@ -183,30 +221,31 @@ pub(crate) fn sync<I: IncomingMail>(
 pub(crate) fn deletions<I: IncomingMail>(
     incoming: &mut I,
     account: &str,
-    archive: &mut Archive,
+    store: &mut SyncStore<'_>,
     cancelled: &impl Fn() -> bool,
 ) -> std::result::Result<(), SyncError<I::Error>> {
     loop {
-        let queued = archive.remote_operations(Some(account))?;
+        let queued = store.reader().remote_operations(Some(account))?;
         if queued.is_empty() {
             break;
         }
         for op in queued {
             check_cancel(cancelled)?;
-            if !archive.claim_expunge(op.id)? {
+            let op_id = op.id;
+            if !store.write_low("claim_expunge", move |archive| archive.claim_expunge(op_id))? {
                 continue;
             }
             let result = incoming
                 .expunge_uid(&op.mailbox, op.epoch, op.uid)
                 .map_err(SyncError::Incoming)?;
-            archive.finish_expunge(
-                op.id,
-                match result {
-                    ExpungeOutcome::Removed => "done",
-                    ExpungeOutcome::Stale => "stale",
-                    ExpungeOutcome::Unsupported => "unsupported",
-                },
-            )?;
+            let state = match result {
+                ExpungeOutcome::Removed => "done",
+                ExpungeOutcome::Stale => "stale",
+                ExpungeOutcome::Unsupported => "unsupported",
+            };
+            store.write_low("finish_expunge", move |archive| {
+                archive.finish_expunge(op_id, state)
+            })?;
         }
     }
     Ok(())

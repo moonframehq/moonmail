@@ -224,3 +224,65 @@ fn list_ids_index_at_ingest_backfill_older_blobs_and_filter_by_list() -> Result 
     assert_eq!(page.rows.len(), 2);
     Ok(())
 }
+
+#[test]
+fn empty_mailbox_skips_moving_deletion_inventory_and_dismissed_expunge_is_retryable() -> Result {
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox(ACCOUNT, "INBOX")?;
+    let trash = archive.mailbox(ACCOUNT, "Trash")?;
+    archive.set_mailbox_role(trash, Some(moonmail_core::MailboxRole::Trash))?;
+    archive.reconcile(trash, 7, &[])?;
+    let msg = add(&mut archive, &blobs, trash, 42, true, None)?;
+    // Populate deletion_inventory for UID 42 as IMAP sync does (epoch 7).
+    rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?.execute(
+        "INSERT OR IGNORE INTO deletion_inventory(mailbox_id,epoch,uid) VALUES (?1,7,42)",
+        [trash],
+    )?;
+    // Queue a move of UID 42 back to INBOX, then run Empty Trash.
+    archive.queue_moves(&[msg], Some(trash), MoveTarget::Folder(inbox))?;
+    assert_eq!(
+        archive.queue_empty_mailbox(ACCOUNT, trash, "Trash", 7, 50)?,
+        0,
+        "UID with active move must never be queued for expunge via deletion_inventory"
+    );
+    assert_eq!(
+        archive.queue_expunge(
+            ACCOUNT,
+            trash,
+            "Trash",
+            7,
+            moonmail_core::MailboxRole::Trash,
+            moonmail_store::DeletionTarget::Through(50)
+        )?,
+        0
+    );
+    // Cancel the move, queue expunge, claim -> stale -> ensure stale cannot become done.
+    let mv_id = archive.pending_moves(ACCOUNT)?[0].id;
+    archive.cancel_move(mv_id)?;
+    assert_eq!(
+        archive.queue_empty_mailbox(ACCOUNT, trash, "Trash", 7, 50)?,
+        1
+    );
+    let exp_id = archive.remote_operations(Some(ACCOUNT))?[0].id;
+    assert!(archive.claim_expunge(exp_id)?);
+    archive.finish_expunge(exp_id, "unsupported")?;
+    archive.finish_expunge(exp_id, "queued")?;
+    assert!(archive.claim_expunge(exp_id)?);
+    archive.finish_expunge(exp_id, "stale")?;
+    archive.finish_expunge(exp_id, "done")?;
+    assert_eq!(
+        archive.total()?,
+        1,
+        "stale expunge must not transition to done and delete local occurrence"
+    );
+    // Dismissing allows re-queueing expunge later.
+    archive.finish_expunge(exp_id, "dismissed")?;
+    assert_eq!(
+        archive.queue_empty_mailbox(ACCOUNT, trash, "Trash", 7, 50)?,
+        1,
+        "dismissed expunge must not permanently block future expunge retries"
+    );
+    Ok(())
+}

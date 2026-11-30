@@ -181,6 +181,9 @@ return mod {
 				local account = msg.account_details
 				if state.details_account == account.email then state.details_account = nil
 				else state.details_account = account.email; state.details_name = account.name or ""; state.details_label = account.label or "" end
+			elseif msg.calendar_endpoint then
+				state.calendar_endpoints = state.calendar_endpoints or {}
+				state.calendar_endpoints[msg.calendar_endpoint] = msg.value
 			elseif msg.details_field then
 				if msg.details_field == "name" then state.details_name = msg.value elseif msg.details_field == "label" then state.details_label = msg.value end
 			elseif msg.account_field and state.server_config then
@@ -225,6 +228,7 @@ return mod {
 	end,
 	view = function(state, app)
 		local mail = app.mail or {}
+		local sync = app.sync or mail
 		local v = state.values
 		local badges = (mail.preferences or {}).badges or {}
 		local mode = (app.appearance or {}).mode or "system"
@@ -241,7 +245,7 @@ return mod {
 		for _, entry in PAGES do if entry[1] == state.page then title = entry[2] end end
 		local content
 		if state.page == "fonts" then content = fonts { state = state, mail = mail }
-		elseif state.page == "account" then content = accounts { state = state, mail = mail }
+		elseif state.page == "account" then content = accounts { state = state, mail = mail, sync = sync, calendar = app.calendar }
 		elseif state.page == "appearance" then
 			local height = (mail.preferences or {}).folder_row_height or 20
 			local function font_row(field, title, size)
@@ -293,7 +297,7 @@ return mod {
 		elseif state.page == "sync" then
 			local choices = {}
 			local accounts = {}
-			for _, status in mail.account_sync_status or {} do table.insert(accounts, caption(status)) end
+			for _, status in sync.account_sync_status or mail.account_sync_status or {} do table.insert(accounts, caption(status)) end
 			for _, option in { { "0", "Manual" }, { "1", "1 min" }, { "5", "5 min" }, { "15", "15 min" }, { "30", "30 min" } } do
 				table.insert(choices, ui.button { label = option[2], small = true, variant = if v.sync_minutes == option[1] then "primary" else nil, msg = { sync_minutes = option[1] } })
 			end

@@ -21,7 +21,9 @@ pub(crate) fn page(archive: &Archive, query: &RelatedQuery, limit: usize) -> Res
     let limit = limit.clamp(1, 200);
     // Keep the pinned anchor and this page in one read snapshot while the sync
     // connection may be adding occurrences. No message bodies enter this query.
-    let transaction = archive.connection.unchecked_transaction()?;
+    // Deferred: a read must not take the write lock (the connection default),
+    // or every writer, the UI's mark-as-read included, waits for this query.
+    let transaction = crate::archive::read_transaction(&archive.connection)?;
     let anchor = transaction
         .query_row(
             &format!("{SUMMARY} WHERE m.id=?1"),

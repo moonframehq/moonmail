@@ -451,7 +451,15 @@ fn build_message(
         builder = builder.cc(header_addresses(&cc));
     }
     for (attachment, bytes) in draft.attachments.iter().zip(attachments) {
-        builder = if crate::attached_message::is_message(&attachment.name) {
+        builder = if attachment.calendar_reply {
+            builder.attachment(
+                mail_builder::headers::content_type::ContentType::new("text/calendar")
+                    .attribute("method", "REPLY")
+                    .attribute("charset", "utf-8"),
+                attachment.name.as_str(),
+                bytes.as_slice(),
+            )
+        } else if crate::attached_message::is_message(&attachment.name) {
             crate::attached_message::attach(builder, &attachment.name, bytes)
         } else {
             builder.attachment(

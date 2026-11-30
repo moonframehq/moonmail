@@ -38,13 +38,14 @@ mod redirect;
 mod remote_drafts;
 mod sent_copy;
 mod sent_verification;
+mod store;
 mod submission;
 mod sync;
 
 pub use {
     account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
     account_connection::check_account,
-    auth::{Auth, AuthError, Browser, LoginSecret, oauth_bearer},
+    auth::{Auth, AuthError, Browser, LoginSecret, calendar_key, oauth_bearer},
     certificate_probe::{CertificateDetails, probe_certificates},
     certificate_trust::{
         CertificateError, CertificatePin, certificate_refused, fingerprint,
@@ -53,8 +54,8 @@ pub use {
     composition::{ReplyMode, compose_list_reply, compose_reply, compose_reply_with_identities},
     credentials::{CredentialStore, Keychain, KeychainError},
     delivery::{
-        DeliveryError, DeliveryResult, send_queued, send_queued_with, send_smtp_with,
-        transmit_queued,
+        DeliveryError, DeliveryResult, send_queued, send_queued_with, send_queued_with_writer,
+        send_smtp_with, transmit_queued,
     },
     error::{Error, Result},
     forwarding::{attached_message_name, compose_forward, compose_forward_as_attachment},
@@ -71,7 +72,10 @@ pub use {
     redirect::prepare_redirect,
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},
-    sent_verification::{SentCopyCheck, check_sent_copy, repair_sent_copy, verify_sent_copy},
+    sent_verification::{
+        SentCopyCheck, check_sent_copy, repair_sent_copy, repair_sent_copy_with_writer,
+        verify_sent_copy,
+    },
     submission::{
         PrepareError, PreparedMessage, SmtpSubmission, Submission, SubmissionFailure, SubmitError,
         prepare_message, prepare_message_with_attachments,

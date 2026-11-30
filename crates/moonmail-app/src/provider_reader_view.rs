@@ -4,10 +4,17 @@
 use {
     super::*,
     crate::reader_message::{self, ReaderMessage},
+    std::sync::Arc,
 };
 
 const ZOOM_STEPS: [u16; 11] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 const MAX_SOURCE: usize = 4 * 1024 * 1024;
+/// Originals up to this size are inspected during the click (a few
+/// milliseconds); larger ones, whose attachments and images take hundreds of
+/// milliseconds to decode, are inspected on a thread.
+const INLINE_INSPECT: usize = 1024 * 1024;
+
+type Inspection = std::result::Result<ReaderMessage, String>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Source {
@@ -17,27 +24,35 @@ pub(super) enum Source {
 
 pub(super) struct ReaderView {
     message: ReaderMessage,
+    reply: Option<moonmail_calendar::MailReply>,
     notice: String,
     zoom: u16,
     source: Option<(Source, String)>,
     unsubscribe: Option<(MessageId, Receiver<std::result::Result<u16, String>>)>,
     unsubscribe_status: String,
+    inspecting: Option<(MessageId, Receiver<Inspection>)>,
 }
 
 impl Default for ReaderView {
     fn default() -> Self {
         Self {
             message: ReaderMessage::default(),
+            reply: None,
             notice: String::new(),
             zoom: 100,
             source: None,
             unsubscribe: None,
             unsubscribe_status: String::new(),
+            inspecting: None,
         }
     }
 }
 
 impl ReaderView {
+    pub(super) fn invalidate_source(&mut self) {
+        self.source = None;
+    }
+
     /// Forget everything tied to the previous message; zoom is a view setting.
     pub(super) fn reset(&mut self) {
         let zoom = self.zoom;
@@ -45,6 +60,10 @@ impl ReaderView {
             zoom,
             ..Self::default()
         };
+    }
+
+    pub(super) fn set_notice(&mut self, notice: impl Into<String>) {
+        self.notice = notice.into();
     }
 }
 
@@ -57,26 +76,89 @@ pub(super) struct Fragments {
 }
 
 impl Mail {
+    /// Read and verify the selected original once, for inspection and the
+    /// security check alike.
+    pub(super) fn read_original(&self, detail: &MailDetail) -> Result<Arc<[u8]>> {
+        Ok(FileBlobs::new(&self.root).get(&detail.blob)?.into())
+    }
+
     /// Parse the verified original once per selection. A structure the parser
     /// cannot inspect still shows its body; only the extras are missing.
-    pub(super) fn inspect_message(&mut self, detail: &MailDetail) {
+    pub(super) fn inspect_message(&mut self, detail: &MailDetail, raw: Result<Arc<[u8]>>) {
         let id = detail.summary.id;
-        let result = (|| -> Result<ReaderMessage> {
-            let raw = FileBlobs::new(&self.root).get(&detail.blob)?;
+        self.view.inspecting = None;
+        let prepared = (|| -> Result<(Arc<[u8]>, bool, bool)> {
+            let raw = raw?;
             let outgoing = self.archive()?.in_outgoing_mailbox(id)?;
             let cid = detail
                 .html
                 .as_deref()
                 .is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
-            reader_message::read(&raw, outgoing, cid)
+            Ok((raw, outgoing, cid))
         })();
+        self.view.reply = None;
+        let (raw, outgoing, cid) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return self.apply_inspection(id, Err(format!("{error:#}"))),
+        };
+        if self.background.is_none() || raw.len() <= INLINE_INSPECT {
+            let result = reader_message::read(&raw, outgoing, cid).map_err(|e| format!("{e:#}"));
+            return self.apply_inspection(id, result);
+        }
+        // The body is already in the reader; files and extra headers follow.
+        self.view.message = ReaderMessage::default();
+        self.attachments.clear();
+        self.attachment_message = None;
+        self.view.notice = "Reading attachments…".into();
+        let (send, receive) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("moonmail-inspect".into())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                let result =
+                    reader_message::read(&raw, outgoing, cid).map_err(|e| format!("{e:#}"));
+                crate::perf::record("worker.inspect", start);
+                let _ = send.send(result);
+            });
+        match spawned {
+            Ok(_) => self.view.inspecting = Some((id, receive)),
+            Err(error) => self.apply_inspection(id, Err(error.to_string())),
+        }
+    }
+
+    /// Apply a finished threaded inspection if its message is still open.
+    pub(super) fn poll_inspection(&mut self) -> Result<bool> {
+        let Some((id, receiver)) = &self.view.inspecting else {
+            return Ok(false);
+        };
+        let id = *id;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => Err("Inspection stopped".into()),
+        };
+        self.view.inspecting = None;
+        let Some(detail) = self
+            .selected
+            .clone()
+            .filter(|detail| detail.summary.id == id)
+        else {
+            return Ok(false);
+        };
+        self.apply_inspection(id, result);
+        // Embedded images are part of the rendered page.
+        self.prepare_reader(&detail)?;
+        Ok(true)
+    }
+
+    pub(super) fn apply_inspection(&mut self, id: MessageId, result: Inspection) {
         self.view.notice.clear();
         match result {
-            Ok(message) => {
-                if let Err(error) = self
-                    .archive()
-                    .and_then(|archive| Ok(archive.record_attachments(id, message.has_files)?))
-                {
+            Ok(mut message) => {
+                let has_files = message.has_files;
+                if let Err(error) = self.write_high("record_attachments", move |archive| {
+                    archive.record_attachments(id, has_files)
+                }) {
                     tracing::warn!("attachment flag not recorded: {error}");
                 }
                 self.attachments = message.attachments.clone();
@@ -88,6 +170,13 @@ impl Mail {
                         1 => "1 embedded image could not be shown".into(),
                         n => format!("{n} embedded images could not be shown"),
                     };
+                }
+                if let Some(invitation) = message.invitation.take()
+                    && let Ok(account) = self
+                        .archive()
+                        .and_then(|archive| Ok(archive.message_account(id)?))
+                {
+                    self.view.reply = moonmail_calendar::mail_reply(&invitation, &account);
                 }
                 self.view.message = message;
             },
@@ -111,7 +200,7 @@ impl Mail {
         font
     }
 
-    fn search_terms(&self) -> Vec<String> {
+    pub(super) fn search_terms(&self) -> Vec<String> {
         if !self.query.search_matches || self.search.trim().is_empty() {
             return Vec::new();
         }
@@ -156,6 +245,39 @@ impl Mail {
         }
     }
 
+    pub(super) fn accept_mail_invite(&mut self, message: &Data) -> Result<()> {
+        let id = Self::reader_message_id(message)?;
+        let detail = self
+            .selected
+            .as_ref()
+            .filter(|d| d.summary.id == id)
+            .context("Select the invitation first")?;
+        let reply = self
+            .view
+            .reply
+            .as_ref()
+            .context("No pending invitation for this account")?;
+        let account = self.archive()?.message_account(id)?;
+        let raw = reply.calendar.as_bytes();
+        let draft = Draft {
+            id: self.archive()?.calendar_reply_draft_id(id)?,
+            account,
+            recipients: reply.organizer.clone(),
+            subject: format!("Accepted: {}", detail.summary.subject),
+            body: "I accept your invitation.".into(),
+            attachments: vec![moonmail_store::DraftAttachment {
+                calendar_reply: true,
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "reply.ics".into(),
+                blob: FileBlobs::attachments(&self.root).put(raw)?,
+                bytes: raw.len() as u64,
+            }],
+            ..Default::default()
+        };
+        self.queue_draft(draft, true, QueueSource::CalendarReply)?;
+        self.view.reply = None;
+        Ok(())
+    }
     fn reader_message_id(message: &Data) -> Result<MessageId> {
         Ok(MessageId(
             message
@@ -199,11 +321,11 @@ impl Mail {
             },
             None => bail!("Missing message ID"),
         };
-        let detail = self
-            .selected
-            .as_ref()
-            .filter(|detail| detail.summary.id == id)
-            .context("This reader action belongs to a different message")?;
+        let detail = self.loaded_selected()?;
+        anyhow::ensure!(
+            detail.summary.id == id,
+            "This reader action belongs to a different message"
+        );
         match action {
             "reader_source" => {
                 let current = self.view.source.as_ref().map(|(kind, _)| *kind);
@@ -227,7 +349,10 @@ impl Mail {
                     },
                     "html" => Some((
                         Source::Html,
-                        detail
+                        self.security
+                            .view(&detail)
+                            .as_ref()
+                            .unwrap_or(&detail)
                             .html
                             .clone()
                             .context("This message has no HTML alternative")?,
@@ -290,7 +415,10 @@ impl Mail {
                             ..Default::default()
                         };
                         // A draft only: the user reviews and sends it themselves.
-                        self.archive()?.save_draft(&draft)?;
+                        let draft_to_save = draft.clone();
+                        self.write_high("save_unsubscribe_draft", move |archive| {
+                            archive.save_draft(&draft_to_save)
+                        })?;
                         self.draft = Some(draft);
                         self.draft_before = None;
                     },
@@ -328,6 +456,7 @@ impl Mail {
         snapshot["reader_fields"] = json!(message.fields);
         snapshot["reader_attachments"] = json!(message.strip());
         snapshot["reader_attached_count"] = json!(message.attached.len());
+        snapshot["invitation_organizer"] = json!(self.view.reply.as_ref().map(|r| &r.organizer));
         snapshot["reader_event"] = json!(message.event);
         snapshot["reader_notice"] = json!(self.view.notice);
         snapshot["reader_zoom"] = json!(self.view.zoom);

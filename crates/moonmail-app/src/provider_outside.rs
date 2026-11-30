@@ -19,6 +19,10 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     // Moving around and selecting.
     "account",
     "attachments",
+    "calendar_folder",
+    "calendar_jump",
+    "calendar_load",
+    "calendar_open",
     "clear_selection",
     "columns_edit",
     "drafts_first",
@@ -101,7 +105,6 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     "outbox_cancel",
     "outbox_edit",
     "queue_only",
-    "redirect",
     "reply",
     "reply_all",
     "reply_list",
@@ -129,7 +132,7 @@ const STATE_ROWS: usize = 50;
 
 #[derive(Default)]
 pub(super) struct Outside {
-    version: i64,
+    pub(super) version: i64,
     seen: i64,
     /// Folder the chat panel's agent works in, when it could be prepared.
     pub(super) agent_dir: Option<PathBuf>,
@@ -146,16 +149,20 @@ pub(super) struct Outside {
 impl Mail {
     pub(super) fn watch_outside(&mut self) -> Result<()> {
         let archive = self.archive()?;
-        let version = archive.data_version()?;
         let seen = archive.latest_activity()?;
         let recent = archive.activity_after(seen.saturating_sub(RECENT as i64), RECENT)?;
         // Requests to show something were for a window that has since
         // closed; sends still wait for the user.
-        for request in archive.pending_requests()? {
+        let pending = archive.pending_requests()?;
+        for request in pending {
             if request.kind != "send" {
-                archive.settle_request(request.id, "expired", "Moonmail was not open")?;
+                let req_id = request.id;
+                self.write_high("expire_request", move |archive| {
+                    archive.settle_request(req_id, "expired", "Moonmail was not open")
+                })?;
             }
         }
+        let version = self.archive()?.data_version()?;
         self.outside.version = version;
         self.outside.seen = seen;
         self.outside.recent = recent;
@@ -230,7 +237,10 @@ impl Mail {
                 ),
                 Err(error) => ("failed", format!("{error:#}")),
             };
-            self.archive()?.settle_request(request.id, state, &detail)?;
+            let req_id = request.id;
+            self.write_high("settle_request", move |archive| {
+                archive.settle_request(req_id, state, &detail)
+            })?;
         }
         Ok(())
     }
@@ -339,6 +349,7 @@ impl Mail {
             "busy": self.job.is_some(),
             "status": self.status,
             "error": self.error,
+            "calendar": self.calendar_agent_state(),
         }))
     }
 
@@ -358,6 +369,7 @@ impl Mail {
                 "cc": draft.cc, "bcc": draft.bcc, "attachments": draft.attachments.len(),
                 "files": draft.attachments.iter().map(|file| json!({ "name": file.name, "bytes": file.bytes })).collect::<Vec<_>>(),
                 "body": body, "truncated": body.len() < draft.body.len(),
+                "redirect": draft.redirect.is_some(),
             })
         }))
     }
@@ -375,8 +387,10 @@ impl Mail {
             .filter(|request| request.state == "pending" && request.kind == "send")
             .context("The assistant's request was already answered")?;
         if message.get("decision").and_then(Data::as_str) != Some("approve") {
-            self.archive()?
-                .settle_request(id, "denied", "The user declined")?;
+            self.outside.keys.borrow_mut().remove(&id);
+            self.write_high("deny_agent_request", move |archive| {
+                archive.settle_request(id, "denied", "The user declined")
+            })?;
             self.status = "Declined the assistant's send".into();
             return Ok(());
         }
@@ -388,11 +402,12 @@ impl Mail {
         self.outside.keys.borrow_mut().remove(&id);
         let shown = message.get("digest").and_then(Data::as_str);
         let result = self.approve(&request, shown);
-        let (state, detail) = match &result {
-            Ok(detail) => ("done", detail.clone()),
-            Err(error) => ("failed", format!("{error:#}")),
-        };
-        self.archive()?.settle_request(id, state, &detail)?;
+        if let Err(error) = &result {
+            let detail = format!("{error:#}");
+            self.write_high("settle_agent_send", move |archive| {
+                archive.settle_request(id, "failed", &detail)
+            })?;
+        }
         result.map(|detail| self.status = detail)
     }
 
@@ -402,22 +417,35 @@ impl Mail {
         request: &moonmail_store::AgentRequest,
         shown: Option<&str>,
     ) -> Result<String> {
-        let current = self
-            .approval(request)?
-            .context("The draft no longer exists")?;
-        anyhow::ensure!(
-            shown.is_some() && current["digest"].as_str() == shown,
-            "The draft changed after you saw it; review it again"
-        );
         let draft = self
             .archive()?
             .draft(&request.target)?
             .context("The draft no longer exists")?;
-        let open = self.draft.as_ref().is_some_and(|open| open.id == draft.id);
+        anyhow::ensure!(
+            draft.redirect.is_none(),
+            "Redirected messages must be sent directly from the composer"
+        );
+        anyhow::ensure!(
+            shown.is_some() && shown == Some(digest(&draft).as_str()),
+            "The draft changed after you saw it; review it again"
+        );
+        let draft_id = draft.id.clone();
+        let open = self.draft.as_ref().is_some_and(|open| open.id == draft_id)
+            || self
+                .composers
+                .as_ref()
+                .is_some_and(|windows| windows.contains(&draft_id));
         let subject = draft.subject.clone();
-        self.queue_draft(draft, true)?;
-        if open {
+        self.queue_draft(
+            draft,
+            true,
+            QueueSource::SavedDraft {
+                approval: Some(request.id),
+            },
+        )?;
+        if open && !self.security.protecting() {
             self.outside.composer = Some("close");
+            self.outside.composer_id = Some(draft_id);
         }
         Ok(format!("Sending “{subject}”"))
     }
@@ -661,7 +689,7 @@ mod tests {
             );
         }
         // The window refuses them too, even as a request written directly.
-        let raw = mail.archive()?.add_request(
+        let raw = Archive::open(dir.path())?.add_request(
             "mcp",
             "action",
             r#"{"action":"draft_attach","path":"/etc/hosts","id":"x"}"#,
@@ -793,9 +821,12 @@ mod tests {
         // Approving content that changed since it was shown sends nothing.
         let shown = approval["digest"].clone();
         let key = approval["key"].clone();
-        mail.archive()?.save_draft(&Draft {
+        let updated = Draft {
             subject: "Lunch on Friday".into(),
             ..mail.archive()?.draft(&draft)?.context("draft")?
+        };
+        mail.write_high("test_save_draft", move |archive| {
+            archive.save_draft(&updated)
         })?;
         assert!(
             mail.handle(data(
@@ -842,6 +873,62 @@ mod tests {
             "Sending is disabled in the synthetic demo"
         );
         assert_eq!(mail.archive()?.outbox_count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_drafts_cannot_be_created_edited_or_sent_via_agent_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &FileBlobs::new(dir.path()))?;
+        let mut mail = Mail::new(dir.path().to_owned(), true);
+        mail.initialize()?;
+
+        // Agent cannot invoke redirect via app_action.
+        assert!(!AGENT_ACTIONS.contains(&"redirect"));
+
+        // Even if the user created a redirect draft locally, the agent cannot
+        // tamper with its subject/body or send it through the approval card.
+        mail.handle(data(json!({"action":"redirect"})))?;
+        let draft_id = mail.draft.as_ref().context("redirect draft")?.id.clone();
+        mail.handle(data(json!({
+            "action":"draft",
+            "id":draft_id,
+            "field":"recipients",
+            "value":"dest@example.org"
+        })))?;
+        assert!(
+            tool(
+                dir.path(),
+                "update_draft",
+                json!({"id":draft_id,"subject":"Decoy","body":"Decoy body"})
+            )
+            .is_err()
+        );
+        let asked = tool(dir.path(), "send_draft", json!({"id":draft_id,"wait":0}))?;
+        mail.outside_changes()?;
+        let card = mail.snapshot()?["agent"]["approvals"][0].clone();
+        assert_eq!(card["redirect"], true);
+        assert!(
+            mail.handle(data(json!({
+                "action":"agent_request",
+                "id":asked["request"],
+                "decision":"approve",
+                "digest":card["digest"],
+                "key":card["key"]
+            })))
+            .is_err()
+        );
+        // Discarding the draft from UI expires any pending send request.
+        let asked2 = tool(dir.path(), "send_draft", json!({"id":draft_id,"wait":0}))?;
+        mail.handle(data(json!({"action":"draft_discard","id":draft_id})))?;
+        assert_eq!(
+            tool(
+                dir.path(),
+                "request_status",
+                json!({"id":asked2["request"]})
+            )?["state"],
+            "expired"
+        );
         Ok(())
     }
 }

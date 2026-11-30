@@ -23,6 +23,7 @@ return component {
 	example = { state = { email = "", add_account = false }, mail = {} },
 	build = function(props)
 		local state, mail = props.state, props.mail
+		local calendar = props.calendar or {}
 		local valid = string.match(state.email, "^[^%s@]+@[^%s@]+%.[^%s@]+$") ~= nil
 		local selected
 		local providers, other_row = {}, nil
@@ -39,7 +40,7 @@ return component {
 		local busy = mail.busy or state.signing_in
 		local can_connect = selected and valid and not busy and not mail.demo
 		local accounts = {}
-		for _, account in mail.account_details or {} do
+		for account_index, account in mail.account_details or {} do
 			local provider = find_provider(account.provider)
 			local title = if account.label and account.label ~= "" then account.label else provider.name
 			local sender = if account.name and account.name ~= "" then account.name .. " <" .. account.email .. ">" else account.email
@@ -51,6 +52,19 @@ return component {
 					ui.button { label = "Disconnect", small = true, variant = "ghost", msg = { action = "disconnect", account = account.email }, to = "provider:mail", disabled = busy or mail.demo },
 				},
 			})
+			if account.provider == "fastmail" or account.provider == "google" or account.provider == "icloud" or account.provider == "other" then
+				local custom = account.provider == "other"
+				local endpoint = (state.calendar_endpoints or {})[account.email] or ""
+				local connected = (calendar.catalog or {})[account.email] ~= nil
+				table.insert(accounts, ui.row { class = "mm-account-details", align = "center", gap = "small",
+					ui.icon { name = "calendar", size = "small" },
+					ui.row { grow = true, ui.text { if connected then "Calendar connected" else "Calendar" } },
+					if custom then ui.input { id = "caldav-url-" .. account_index, grow = true, placeholder = "CalDAV discovery URL", value = endpoint, change = { calendar_endpoint = account.email }, to = "settings" } else nil,
+					ui.button { label = if connected then "Reconnect Calendar…" else "Connect Calendar…", small = true,
+						disabled = mail.demo or account.offline or calendar.writing or (custom and endpoint == ""),
+						msg = { action = "calendar_connect", account = account.email, endpoint = if custom then endpoint else nil }, to = "provider:calendar" },
+				})
+			end
 			if state.details_account == account.email then
 				local pins = {}
 				for _, pin in account.certificate_pins or {} do
@@ -77,13 +91,15 @@ return component {
 				if (mail.features or {}).msgvault ~= false then ui.button { label = "Remove", small = true, variant = "ghost", msg = { action = "msgvault_remove", account = vault.account }, to = "provider:mail", disabled = busy or mail.demo } else nil,
 			})
 		end
+		local status = (props.sync and props.sync.status) or mail.status
 		return ui.column { class = "mm-settings-content", grow = true, scroll = true,
 			ui.column { class = "mm-group", shrink = false,
 				if #accounts > 0 then ui.column { gap = "none", table.unpack(accounts) } else ui.column { class = "mm-account-empty", align = "center", badge("at-sign", "#3478f6"), ui.text { "Add your first account", weight = "semibold", size = "large" }, ui.text { "Keep your mail close. Your messages are stored locally.", tone = "muted" } },
 			},
 			ui.row { justify = "end", if (mail.features or {}).msgvault ~= false then ui.button { label = "Find msgvault Accounts", small = true, variant = "ghost", msg = { action = "msgvault_restore" }, to = "provider:mail", disabled = busy or mail.demo } else nil, ui.button { label = "Add Account…", msg = "add-account", to = "settings", disabled = busy or mail.demo } },
 			ui.text { "Choose a sending account in the composer’s From menu. Passwords and OAuth tokens stay in macOS Keychain.", class = "mm-caption" },
-			if mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
+			if calendar.writing then ui.text { "Updating calendar…", tone = "muted", size = "small" } elseif calendar.error and calendar.error ~= "" then ui.text { calendar.error, class = "error" } else nil,
+			if status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
 			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 700 elseif state.provider_list then 640 elseif selected then 540 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
 				buttons = { { label = if busy then "Close" else "Cancel", msg = "cancel-account" } },
 				ui.column { class = "mm-add-account", gap = "small",
@@ -119,7 +135,7 @@ return component {
 						ui.column { class = "mm-group", shrink = false, other_row },
 					} else nil,
 					if mail.demo then ui.text { "You’re in the offline demo. Run Moonmail with just run to connect an account.", tone = "muted", size = "small" } else nil,
-					if not mail.demo and mail.status and mail.status ~= "" then ui.text { mail.status, tone = "muted", size = "small" } else nil,
+					if not mail.demo and status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
 					if mail.error and mail.error ~= "" then ui.text { mail.error, tone = "danger", size = "small" } else nil,
 				},
 			},

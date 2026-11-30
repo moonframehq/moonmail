@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom"), default="mail", nargs="?")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
@@ -193,6 +193,13 @@ def main():
             raise RuntimeError("Update the capture harness for the shell's initial view")
         settings_views = ("settings", "fonts", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
         pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        if args.view.startswith("calendars"):
+            pane = "calendars"
+            folder = root / "Calendars"
+            folder.mkdir(exist_ok=True)
+            # Two published files exercise source colors and overlapping all-day bars.
+            for filename in ("studio.ics", "observatory.ics"):
+                shutil.copyfile(repo / "fixtures/caldav" / filename, folder / filename)
         if args.view == "inbox":
             subprocess.run([binary, "capture-snapshot", "inbox"], env=env, check=True, stdout=subprocess.DEVNULL)
         if args.view in ("inbox", "outbox", "outbox-top"):

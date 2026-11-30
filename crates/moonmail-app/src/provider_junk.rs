@@ -31,7 +31,10 @@ impl Mail {
                 anyhow::ensure!(!ids.is_empty(), "Select a message first");
                 let junk = action == "junk_messages";
                 let (source, unified) = (self.query.mailbox, self.query.unified_inbox);
-                let outcome = self.archive_mut()?.set_junk(&ids, source, unified, junk)?;
+                let ids_for_write = ids.clone();
+                let outcome = self.write_high("set_junk", move |archive| {
+                    archive.set_junk(&ids_for_write, source, unified, junk)
+                })?;
                 self.flush_messages(&ids)?;
                 self.checked.clear();
                 self.refresh()?;
@@ -61,7 +64,9 @@ impl Mail {
                     anyhow::ensure!(expected == id.0 as i64, "Thread selection changed");
                 }
                 let muted = action == "mute_thread";
-                let outcome = self.archive_mut()?.set_thread_muted(id, muted)?;
+                let outcome = self.write_high("set_thread_muted", move |archive| {
+                    archive.set_thread_muted(id, muted)
+                })?;
                 self.flush_messages(&[id])?;
                 self.refresh()?;
                 self.reload_selected()?;
@@ -90,7 +95,10 @@ impl Mail {
                     .get("value")
                     .and_then(Data::as_bool)
                     .context("Choose whether muted replies are archived")?;
-                self.archive()?.set_mute_archives(account, value)?;
+                let account_owned = account.to_owned();
+                self.write_high("set_mute_archives", move |archive| {
+                    archive.set_mute_archives(&account_owned, value)
+                })?;
                 self.status = if value {
                     "Muted replies that reach this account's Inbox move to its Archive".into()
                 } else {

@@ -13,6 +13,7 @@ local archive, MIME/search adapters, Fastmail workers, and comparison harness.
 - `moonmail-bench`: synthetic corpus and generic comparison harnesses.
 - `moonmail-store`: authoritative SQLite metadata, immutable blobs, durable journal/outbox.
 - `moonmail-network`: generic incoming/submission/credential boundaries, Fastmail adapters.
+- `moonmail-calendar`: CalDAV and Google Calendar scheduling, iMIP replies and read-only iCalendar folders.
 - `moonmail-crypto`: S/MIME (macOS Security framework) and OpenPGP (`gpg --batch`)
   behind narrow verify/open/sign/encrypt traits. No key material, no stored plaintext.
 - `moonmail-app`: CLI, Moonframe provider, Luau shell and bounded UI snapshots.

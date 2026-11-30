@@ -1,5 +1,8 @@
 use {
-    crate::jmap::{Client, JmapError, Result, field},
+    crate::{
+        jmap::{Client, JmapError, Result, field},
+        store::SyncStore,
+    },
     serde_json::{Value, json},
 };
 pub(crate) fn pointer(id: &str) -> String {
@@ -81,12 +84,12 @@ impl Client {
     fn flush_flags(
         &self,
         account: &str,
-        archive: &mut moonmail_store::Archive,
+        store: &mut SyncStore<'_>,
         boundary: &impl Fn() -> crate::Result<()>,
     ) -> crate::Result<()> {
         let mut after = 0;
         loop {
-            let flags = archive.jmap_flags(account, after, self.set_batch)?;
+            let flags = store.reader().jmap_flags(account, after, self.set_batch)?;
             let Some(last) = flags.last() else {
                 return Ok(());
             };
@@ -100,7 +103,7 @@ impl Client {
             let reply = self.method("Email/set", json!({"update":updates}))?;
             let mut accepted = Vec::new();
             let mut failure = None;
-            for flag in &flags {
+            for flag in flags {
                 match check(&reply, "updated", &flag.remote) {
                     Ok(()) | Err(JmapError::NotFound) => accepted.push(flag),
                     Err(error) => {
@@ -108,7 +111,10 @@ impl Client {
                     },
                 }
             }
-            archive.acknowledge_jmap_flags(&accepted)?;
+            store.write_low("acknowledge_jmap_flags", move |archive| {
+                let refs: Vec<&_> = accepted.iter().collect();
+                archive.acknowledge_jmap_flags(&refs)
+            })?;
             if let Some(error) = failure {
                 return Err(error.into());
             }
@@ -118,7 +124,7 @@ impl Client {
     pub(crate) fn flush_edits(
         &self,
         account: &str,
-        archive: &mut moonmail_store::Archive,
+        store: &mut SyncStore<'_>,
         stop: &impl Fn() -> bool,
     ) -> crate::Result<()> {
         let boundary = || {
@@ -128,10 +134,10 @@ impl Client {
                 Ok(())
             }
         };
-        self.flush_flags(account, archive, &boundary)?;
+        self.flush_flags(account, store, &boundary)?;
         let mut after = 0;
         loop {
-            let ops = archive.keyword_operations(account, after)?;
+            let ops = store.reader().keyword_operations(account, after)?;
             if ops.is_empty() {
                 break;
             }
@@ -141,29 +147,41 @@ impl Client {
                     continue;
                 }
                 boundary()?;
-                if !archive.keyword_source_exists(op.id)? {
-                    archive.block_keyword(op.id, "Source membership disappeared")?;
+                let op_id = op.id;
+                if !store.reader().keyword_source_exists(op_id)? {
+                    store.write_low("block_keyword", move |archive| {
+                        archive.block_keyword(op_id, "Source membership disappeared")
+                    })?;
                     continue;
                 }
                 let result = self.keyword(
-                    &archive.jmap_remote(account, op.uid)?,
+                    &store.reader().jmap_remote(account, op.uid)?,
                     &op.keyword,
                     op.value,
                 );
                 match result {
-                    Ok(()) => archive.acknowledge_keyword(op.id)?,
-                    Err(JmapError::Rejected | JmapError::NotFound) => archive
-                        .block_keyword(op.id, "The JMAP server rejected the keyword change")?,
+                    Ok(()) => {
+                        store.write_low("acknowledge_keyword", move |archive| {
+                            archive.acknowledge_keyword(op_id)
+                        })?;
+                    },
+                    Err(JmapError::Rejected | JmapError::NotFound) => {
+                        store.write_low("block_keyword", move |archive| {
+                            archive
+                                .block_keyword(op_id, "The JMAP server rejected the keyword change")
+                        })?;
+                    },
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        let folders = archive.jmap_folder_map(account)?;
-        for op in archive.pending_moves(account)? {
+        let folders = store.reader().jmap_folder_map(account)?;
+        for op in store.reader().pending_moves(account)? {
             boundary()?;
             if op.epoch != 0 {
                 continue;
             }
+            let op_id = op.id;
             let find = |id| {
                 folders
                     .iter()
@@ -171,35 +189,45 @@ impl Client {
                     .map(|(remote, _, _)| remote)
             };
             let (Some(source), Some(dest)) = (find(op.source_id), find(op.destination_id)) else {
-                archive.fail_queued_move(op.id, "Mailbox disappeared")?;
+                store.write_low("fail_queued_move", move |archive| {
+                    archive.fail_queued_move(op_id, "Mailbox disappeared")
+                })?;
                 continue;
             };
-            let email = archive.jmap_remote(account, op.uid)?;
+            let email = store.reader().jmap_remote(account, op.uid)?;
             let data = self.method(
                 "Email/get",
                 json!({"ids":[email],"properties":["mailboxIds"]}),
             )?;
             if data["list"][0]["mailboxIds"][source] != true {
-                archive.fail_queued_move(op.id, "Source membership disappeared")?;
+                store.write_low("fail_queued_move", move |archive| {
+                    archive.fail_queued_move(op_id, "Source membership disappeared")
+                })?;
                 continue;
             }
             let mut patch = json!({format!("mailboxIds/{}",pointer(dest)):true});
-            if op.kind == "move" {
+            if op.kind == "move" && source != dest {
                 patch[format!("mailboxIds/{}", pointer(source))] = Value::Null;
             }
             let args = json!({"ifInState":field(&data,"state")?,"update":{&email:patch}});
-            if archive.claim_move(op.id)? {
+            if store.write_low("claim_move", move |archive| archive.claim_move(op_id))? {
                 let outcome = self
                     .method("Email/set", args)
                     .and_then(|reply| check(&reply, "updated", &email));
                 let (state, detail) = operation_result(&outcome);
-                archive.finish_move(op.id, state, detail)?;
+                store.write_low("finish_move", move |archive| {
+                    archive.finish_move(op_id, state, detail)
+                })?;
                 outcome?;
             }
         }
-        if let Some(op) = archive.pending_folder_edit(account)? {
+        if let Some(op) = store.reader().pending_folder_edit(account)? {
             boundary()?;
-            let (state, _) = archive.jmap_states(account)?;
+            // Refresh Mailbox state right before Mailbox/set so unrelated
+            // email arrivals since the last sync do not trigger stateMismatch.
+            self.refresh_folders(store, account)?;
+            let folders = store.reader().jmap_folder_map(account)?;
+            let (state, _) = store.reader().jmap_states(account)?;
             let by_path = |path: &str| {
                 folders
                     .iter()
@@ -215,10 +243,13 @@ impl Client {
                 };
                 Ok(json!({"name":name.replace("%2F","/").replace("%25","%"),"parentId":parent}))
             };
+            let op_id = op.id;
             if op.members.iter().any(|m| {
                 m.epoch != 0 || !folders.iter().any(|(_, id, p)| *id == m.id && *p == m.name)
             }) {
-                archive.fail_folder_edit(op.id, "Folder changed since queuing")?;
+                store.write_low("fail_folder_edit", move |archive| {
+                    archive.fail_folder_edit(op_id, "Folder changed since queuing")
+                })?;
                 return Ok(());
             }
             use moonmail_core::FolderChange;
@@ -243,12 +274,16 @@ impl Client {
                 },
             };
             args["ifInState"] = json!(state);
-            if archive.claim_folder_edit(op.id)? {
+            if store.write_low("claim_folder_edit", move |archive| {
+                archive.claim_folder_edit(op_id)
+            })? {
                 let outcome = self
                     .method("Mailbox/set", args)
                     .and_then(|reply| check(&reply, key, id));
                 let (state, detail) = operation_result(&outcome);
-                archive.finish_folder_edit(&op, state, detail)?;
+                store.write_low("finish_folder_edit", move |archive| {
+                    archive.finish_folder_edit(&op, state, detail)
+                })?;
                 outcome?;
             }
         }

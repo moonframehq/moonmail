@@ -133,9 +133,9 @@ fn the_composer_offers_openpgp_only_with_gpg() -> Result<()> {
         cfg!(feature = "openpgp")
     );
     // The composer's protocol button cycles only through what exists.
+    choose(&mut mail, "smime")?;
     let (_dir, mut workspace) = embedded_workspace()?;
-    let mut snapshot = mail.snapshot()?;
-    snapshot["draft_protection"] = json!({ "protocol": "smime" });
+    let snapshot = mail.snapshot()?;
     workspace.set_host("mail", data(snapshot.clone()));
     workspace.send(
         "provider:mail",

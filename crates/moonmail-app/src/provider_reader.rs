@@ -163,7 +163,8 @@ impl Mail {
     }
 
     pub(super) fn rebuild_reader(&mut self) -> Result<()> {
-        let detail = self.selected.take().context("Select a message")?;
+        self.reader_view_dirty = true;
+        let detail = self.loaded_selected()?;
         let result = self.prepare_reader(&detail);
         self.selected = Some(detail);
         result
@@ -282,8 +283,9 @@ impl Mail {
                 .as_ref()
                 .filter(|detail| detail.summary.id == id)
                 .context("Select this message before loading its images")?;
+            let effective = self.security.view(detail);
             anyhow::ensure!(
-                detail.html.is_some(),
+                effective.as_ref().unwrap_or(detail).html.is_some(),
                 "This message has no HTML alternative"
             );
             if action == "reader_remote_images" {

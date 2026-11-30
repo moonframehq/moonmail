@@ -1,0 +1,802 @@
+[
+  {
+    "index_from_top": 0,
+    "uid": 10000,
+    "kind": "plain",
+    "subject": "Quarterly storage capacity review #00 (plain)",
+    "size_bytes": 1003,
+    "date": "Sat, 28 Nov 2026 18:00:00 +0000",
+    "internal_date": "28-Nov-2026 18:00:00 +0000",
+    "message_id": "<synth-009999@moonmail.test>"
+  },
+  {
+    "index_from_top": 1,
+    "uid": 9999,
+    "kind": "html",
+    "subject": "Release checklist for autumn milestone #01 (html)",
+    "size_bytes": 10315,
+    "date": "Sat, 28 Nov 2026 17:30:00 +0000",
+    "internal_date": "28-Nov-2026 17:30:00 +0000",
+    "message_id": "<synth-009998@moonmail.test>"
+  },
+  {
+    "index_from_top": 2,
+    "uid": 9998,
+    "kind": "large_attachment",
+    "subject": "Indexer latency numbers and notes #02 (attachment)",
+    "size_bytes": 940477,
+    "date": "Sat, 28 Nov 2026 17:00:00 +0000",
+    "internal_date": "28-Nov-2026 17:00:00 +0000",
+    "message_id": "<synth-009997@moonmail.test>"
+  },
+  {
+    "index_from_top": 3,
+    "uid": 9997,
+    "kind": "plain",
+    "subject": "Design critique: message list density #03 (plain)",
+    "size_bytes": 1502,
+    "date": "Sat, 28 Nov 2026 16:30:00 +0000",
+    "internal_date": "28-Nov-2026 16:30:00 +0000",
+    "message_id": "<synth-009996@moonmail.test>"
+  },
+  {
+    "index_from_top": 4,
+    "uid": 9996,
+    "kind": "html",
+    "subject": "Schema migration dry-run results #04 (html)",
+    "size_bytes": 3347,
+    "date": "Sat, 28 Nov 2026 16:00:00 +0000",
+    "internal_date": "28-Nov-2026 16:00:00 +0000",
+    "message_id": "<synth-009995@moonmail.test>"
+  },
+  {
+    "index_from_top": 5,
+    "uid": 9995,
+    "kind": "large_attachment",
+    "subject": "IMAP sync reliability follow-up #05 (attachment)",
+    "size_bytes": 584714,
+    "date": "Sat, 28 Nov 2026 15:30:00 +0000",
+    "internal_date": "28-Nov-2026 15:30:00 +0000",
+    "message_id": "<synth-009994@moonmail.test>"
+  },
+  {
+    "index_from_top": 6,
+    "uid": 9994,
+    "kind": "plain",
+    "subject": "Weekly engineering digest #06 (plain)",
+    "size_bytes": 1150,
+    "date": "Sat, 28 Nov 2026 15:00:00 +0000",
+    "internal_date": "28-Nov-2026 15:00:00 +0000",
+    "message_id": "<synth-009993@moonmail.test>"
+  },
+  {
+    "index_from_top": 7,
+    "uid": 9993,
+    "kind": "html",
+    "subject": "Attachment cache eviction policy #07 (html)",
+    "size_bytes": 10268,
+    "date": "Sat, 28 Nov 2026 14:30:00 +0000",
+    "internal_date": "28-Nov-2026 14:30:00 +0000",
+    "message_id": "<synth-009992@moonmail.test>"
+  },
+  {
+    "index_from_top": 8,
+    "uid": 9992,
+    "kind": "large_attachment",
+    "subject": "Search tokenization edge cases #08 (attachment)",
+    "size_bytes": 311076,
+    "date": "Sat, 28 Nov 2026 14:00:00 +0000",
+    "internal_date": "28-Nov-2026 14:00:00 +0000",
+    "message_id": "<synth-009991@moonmail.test>"
+  },
+  {
+    "index_from_top": 9,
+    "uid": 9991,
+    "kind": "plain",
+    "subject": "Build pipeline caching update #09 (plain)",
+    "size_bytes": 1768,
+    "date": "Sat, 28 Nov 2026 13:30:00 +0000",
+    "internal_date": "28-Nov-2026 13:30:00 +0000",
+    "message_id": "<synth-009990@moonmail.test>"
+  },
+  {
+    "index_from_top": 10,
+    "uid": 9990,
+    "kind": "html",
+    "subject": "Accessibility audit summary #10 (html)",
+    "size_bytes": 3436,
+    "date": "Sat, 28 Nov 2026 13:00:00 +0000",
+    "internal_date": "28-Nov-2026 13:00:00 +0000",
+    "message_id": "<synth-009989@moonmail.test>"
+  },
+  {
+    "index_from_top": 11,
+    "uid": 9989,
+    "kind": "large_attachment",
+    "subject": "Backup verification schedule #11 (attachment)",
+    "size_bytes": 1214235,
+    "date": "Sat, 28 Nov 2026 12:30:00 +0000",
+    "internal_date": "28-Nov-2026 12:30:00 +0000",
+    "message_id": "<synth-009988@moonmail.test>"
+  },
+  {
+    "index_from_top": 12,
+    "uid": 9988,
+    "kind": "plain",
+    "subject": "TLS certificate rotation window #12 (plain)",
+    "size_bytes": 1287,
+    "date": "Sat, 28 Nov 2026 12:00:00 +0000",
+    "internal_date": "28-Nov-2026 12:00:00 +0000",
+    "message_id": "<synth-009987@moonmail.test>"
+  },
+  {
+    "index_from_top": 13,
+    "uid": 9987,
+    "kind": "html",
+    "subject": "Memory footprint profile #13 (html)",
+    "size_bytes": 10321,
+    "date": "Sat, 28 Nov 2026 11:30:00 +0000",
+    "internal_date": "28-Nov-2026 11:30:00 +0000",
+    "message_id": "<synth-009986@moonmail.test>"
+  },
+  {
+    "index_from_top": 14,
+    "uid": 9986,
+    "kind": "large_attachment",
+    "subject": "Typography and reader contrast #14 (attachment)",
+    "size_bytes": 940532,
+    "date": "Sat, 28 Nov 2026 11:00:00 +0000",
+    "internal_date": "28-Nov-2026 11:00:00 +0000",
+    "message_id": "<synth-009985@moonmail.test>"
+  },
+  {
+    "index_from_top": 15,
+    "uid": 9985,
+    "kind": "plain",
+    "subject": "Telemetry dashboard snapshot #15 (plain)",
+    "size_bytes": 946,
+    "date": "Sat, 28 Nov 2026 10:30:00 +0000",
+    "internal_date": "28-Nov-2026 10:30:00 +0000",
+    "message_id": "<synth-009984@moonmail.test>"
+  },
+  {
+    "index_from_top": 16,
+    "uid": 9984,
+    "kind": "html",
+    "subject": "Quarterly storage capacity review #16 (html)",
+    "size_bytes": 3502,
+    "date": "Sat, 28 Nov 2026 10:00:00 +0000",
+    "internal_date": "28-Nov-2026 10:00:00 +0000",
+    "message_id": "<synth-009983@moonmail.test>"
+  },
+  {
+    "index_from_top": 17,
+    "uid": 9983,
+    "kind": "large_attachment",
+    "subject": "Release checklist for autumn milestone #17 (attachment)",
+    "size_bytes": 584734,
+    "date": "Sat, 28 Nov 2026 09:30:00 +0000",
+    "internal_date": "28-Nov-2026 09:30:00 +0000",
+    "message_id": "<synth-009982@moonmail.test>"
+  },
+  {
+    "index_from_top": 18,
+    "uid": 9982,
+    "kind": "plain",
+    "subject": "Indexer latency numbers and notes #18 (plain)",
+    "size_bytes": 1547,
+    "date": "Sat, 28 Nov 2026 09:00:00 +0000",
+    "internal_date": "28-Nov-2026 09:00:00 +0000",
+    "message_id": "<synth-009981@moonmail.test>"
+  },
+  {
+    "index_from_top": 19,
+    "uid": 9981,
+    "kind": "html",
+    "subject": "Design critique: message list density #19 (html)",
+    "size_bytes": 10246,
+    "date": "Sat, 28 Nov 2026 08:30:00 +0000",
+    "internal_date": "28-Nov-2026 08:30:00 +0000",
+    "message_id": "<synth-009980@moonmail.test>"
+  },
+  {
+    "index_from_top": 20,
+    "uid": 9980,
+    "kind": "large_attachment",
+    "subject": "Schema migration dry-run results #20 (attachment)",
+    "size_bytes": 311030,
+    "date": "Sat, 28 Nov 2026 08:00:00 +0000",
+    "internal_date": "28-Nov-2026 08:00:00 +0000",
+    "message_id": "<synth-009979@moonmail.test>"
+  },
+  {
+    "index_from_top": 21,
+    "uid": 9979,
+    "kind": "plain",
+    "subject": "IMAP sync reliability follow-up #21 (plain)",
+    "size_bytes": 1085,
+    "date": "Sat, 28 Nov 2026 07:30:00 +0000",
+    "internal_date": "28-Nov-2026 07:30:00 +0000",
+    "message_id": "<synth-009978@moonmail.test>"
+  },
+  {
+    "index_from_top": 22,
+    "uid": 9978,
+    "kind": "html",
+    "subject": "Weekly engineering digest #22 (html)",
+    "size_bytes": 3343,
+    "date": "Sat, 28 Nov 2026 07:00:00 +0000",
+    "internal_date": "28-Nov-2026 07:00:00 +0000",
+    "message_id": "<synth-009977@moonmail.test>"
+  },
+  {
+    "index_from_top": 23,
+    "uid": 9977,
+    "kind": "large_attachment",
+    "subject": "Attachment cache eviction policy #23 (attachment)",
+    "size_bytes": 1214255,
+    "date": "Sat, 28 Nov 2026 06:30:00 +0000",
+    "internal_date": "28-Nov-2026 06:30:00 +0000",
+    "message_id": "<synth-009976@moonmail.test>"
+  },
+  {
+    "index_from_top": 24,
+    "uid": 9976,
+    "kind": "plain",
+    "subject": "Search tokenization edge cases #24 (plain)",
+    "size_bytes": 1854,
+    "date": "Sat, 28 Nov 2026 06:00:00 +0000",
+    "internal_date": "28-Nov-2026 06:00:00 +0000",
+    "message_id": "<synth-009975@moonmail.test>"
+  },
+  {
+    "index_from_top": 25,
+    "uid": 9975,
+    "kind": "html",
+    "subject": "Build pipeline caching update #25 (html)",
+    "size_bytes": 10303,
+    "date": "Sat, 28 Nov 2026 05:30:00 +0000",
+    "internal_date": "28-Nov-2026 05:30:00 +0000",
+    "message_id": "<synth-009974@moonmail.test>"
+  },
+  {
+    "index_from_top": 26,
+    "uid": 9974,
+    "kind": "large_attachment",
+    "subject": "Accessibility audit summary #26 (attachment)",
+    "size_bytes": 940467,
+    "date": "Sat, 28 Nov 2026 05:00:00 +0000",
+    "internal_date": "28-Nov-2026 05:00:00 +0000",
+    "message_id": "<synth-009973@moonmail.test>"
+  },
+  {
+    "index_from_top": 27,
+    "uid": 9973,
+    "kind": "plain",
+    "subject": "Backup verification schedule #27 (plain)",
+    "size_bytes": 1304,
+    "date": "Sat, 28 Nov 2026 04:30:00 +0000",
+    "internal_date": "28-Nov-2026 04:30:00 +0000",
+    "message_id": "<synth-009972@moonmail.test>"
+  },
+  {
+    "index_from_top": 28,
+    "uid": 9972,
+    "kind": "html",
+    "subject": "TLS certificate rotation window #28 (html)",
+    "size_bytes": 3348,
+    "date": "Sat, 28 Nov 2026 04:00:00 +0000",
+    "internal_date": "28-Nov-2026 04:00:00 +0000",
+    "message_id": "<synth-009971@moonmail.test>"
+  },
+  {
+    "index_from_top": 29,
+    "uid": 9971,
+    "kind": "large_attachment",
+    "subject": "Memory footprint profile #29 (attachment)",
+    "size_bytes": 584701,
+    "date": "Sat, 28 Nov 2026 03:30:00 +0000",
+    "internal_date": "28-Nov-2026 03:30:00 +0000",
+    "message_id": "<synth-009970@moonmail.test>"
+  },
+  {
+    "index_from_top": 30,
+    "uid": 9970,
+    "kind": "plain",
+    "subject": "Typography and reader contrast #30 (plain)",
+    "size_bytes": 888,
+    "date": "Sat, 28 Nov 2026 03:00:00 +0000",
+    "internal_date": "28-Nov-2026 03:00:00 +0000",
+    "message_id": "<synth-009969@moonmail.test>"
+  },
+  {
+    "index_from_top": 31,
+    "uid": 9969,
+    "kind": "html",
+    "subject": "Telemetry dashboard snapshot #31 (html)",
+    "size_bytes": 10265,
+    "date": "Sat, 28 Nov 2026 02:30:00 +0000",
+    "internal_date": "28-Nov-2026 02:30:00 +0000",
+    "message_id": "<synth-009968@moonmail.test>"
+  },
+  {
+    "index_from_top": 32,
+    "uid": 9968,
+    "kind": "large_attachment",
+    "subject": "Quarterly storage capacity review #32 (attachment)",
+    "size_bytes": 311083,
+    "date": "Sat, 28 Nov 2026 02:00:00 +0000",
+    "internal_date": "28-Nov-2026 02:00:00 +0000",
+    "message_id": "<synth-009967@moonmail.test>"
+  },
+  {
+    "index_from_top": 33,
+    "uid": 9967,
+    "kind": "plain",
+    "subject": "Release checklist for autumn milestone #33 (plain)",
+    "size_bytes": 1590,
+    "date": "Sat, 28 Nov 2026 01:30:00 +0000",
+    "internal_date": "28-Nov-2026 01:30:00 +0000",
+    "message_id": "<synth-009966@moonmail.test>"
+  },
+  {
+    "index_from_top": 34,
+    "uid": 9966,
+    "kind": "html",
+    "subject": "Indexer latency numbers and notes #34 (html)",
+    "size_bytes": 3449,
+    "date": "Sat, 28 Nov 2026 01:00:00 +0000",
+    "internal_date": "28-Nov-2026 01:00:00 +0000",
+    "message_id": "<synth-009965@moonmail.test>"
+  },
+  {
+    "index_from_top": 35,
+    "uid": 9965,
+    "kind": "large_attachment",
+    "subject": "Design critique: message list density #35 (attachment)",
+    "size_bytes": 1214251,
+    "date": "Sat, 28 Nov 2026 00:30:00 +0000",
+    "internal_date": "28-Nov-2026 00:30:00 +0000",
+    "message_id": "<synth-009964@moonmail.test>"
+  },
+  {
+    "index_from_top": 36,
+    "uid": 9964,
+    "kind": "plain",
+    "subject": "Schema migration dry-run results #36 (plain)",
+    "size_bytes": 1098,
+    "date": "Sat, 28 Nov 2026 00:00:00 +0000",
+    "internal_date": "28-Nov-2026 00:00:00 +0000",
+    "message_id": "<synth-009963@moonmail.test>"
+  },
+  {
+    "index_from_top": 37,
+    "uid": 9963,
+    "kind": "html",
+    "subject": "IMAP sync reliability follow-up #37 (html)",
+    "size_bytes": 10333,
+    "date": "Fri, 27 Nov 2026 23:30:00 +0000",
+    "internal_date": "27-Nov-2026 23:30:00 +0000",
+    "message_id": "<synth-009962@moonmail.test>"
+  },
+  {
+    "index_from_top": 38,
+    "uid": 9962,
+    "kind": "large_attachment",
+    "subject": "Weekly engineering digest #38 (attachment)",
+    "size_bytes": 940520,
+    "date": "Fri, 27 Nov 2026 23:00:00 +0000",
+    "internal_date": "27-Nov-2026 23:00:00 +0000",
+    "message_id": "<synth-009961@moonmail.test>"
+  },
+  {
+    "index_from_top": 39,
+    "uid": 9961,
+    "kind": "plain",
+    "subject": "Attachment cache eviction policy #39 (plain)",
+    "size_bytes": 1823,
+    "date": "Fri, 27 Nov 2026 22:30:00 +0000",
+    "internal_date": "27-Nov-2026 22:30:00 +0000",
+    "message_id": "<synth-009960@moonmail.test>"
+  },
+  {
+    "index_from_top": 40,
+    "uid": 9960,
+    "kind": "html",
+    "subject": "Search tokenization edge cases #40 (html)",
+    "size_bytes": 3495,
+    "date": "Fri, 27 Nov 2026 22:00:00 +0000",
+    "internal_date": "27-Nov-2026 22:00:00 +0000",
+    "message_id": "<synth-009959@moonmail.test>"
+  },
+  {
+    "index_from_top": 41,
+    "uid": 9959,
+    "kind": "large_attachment",
+    "subject": "Build pipeline caching update #41 (attachment)",
+    "size_bytes": 584714,
+    "date": "Fri, 27 Nov 2026 21:30:00 +0000",
+    "internal_date": "27-Nov-2026 21:30:00 +0000",
+    "message_id": "<synth-009958@moonmail.test>"
+  },
+  {
+    "index_from_top": 42,
+    "uid": 9958,
+    "kind": "plain",
+    "subject": "Accessibility audit summary #42 (plain)",
+    "size_bytes": 1353,
+    "date": "Fri, 27 Nov 2026 21:00:00 +0000",
+    "internal_date": "27-Nov-2026 21:00:00 +0000",
+    "message_id": "<synth-009957@moonmail.test>"
+  },
+  {
+    "index_from_top": 43,
+    "uid": 9957,
+    "kind": "html",
+    "subject": "Backup verification schedule #43 (html)",
+    "size_bytes": 10228,
+    "date": "Fri, 27 Nov 2026 20:30:00 +0000",
+    "internal_date": "27-Nov-2026 20:30:00 +0000",
+    "message_id": "<synth-009956@moonmail.test>"
+  },
+  {
+    "index_from_top": 44,
+    "uid": 9956,
+    "kind": "large_attachment",
+    "subject": "TLS certificate rotation window #44 (attachment)",
+    "size_bytes": 311027,
+    "date": "Fri, 27 Nov 2026 20:00:00 +0000",
+    "internal_date": "27-Nov-2026 20:00:00 +0000",
+    "message_id": "<synth-009955@moonmail.test>"
+  },
+  {
+    "index_from_top": 45,
+    "uid": 9955,
+    "kind": "plain",
+    "subject": "Memory footprint profile #45 (plain)",
+    "size_bytes": 888,
+    "date": "Fri, 27 Nov 2026 19:30:00 +0000",
+    "internal_date": "27-Nov-2026 19:30:00 +0000",
+    "message_id": "<synth-009954@moonmail.test>"
+  },
+  {
+    "index_from_top": 46,
+    "uid": 9954,
+    "kind": "html",
+    "subject": "Typography and reader contrast #46 (html)",
+    "size_bytes": 3353,
+    "date": "Fri, 27 Nov 2026 19:00:00 +0000",
+    "internal_date": "27-Nov-2026 19:00:00 +0000",
+    "message_id": "<synth-009953@moonmail.test>"
+  },
+  {
+    "index_from_top": 47,
+    "uid": 9953,
+    "kind": "large_attachment",
+    "subject": "Telemetry dashboard snapshot #47 (attachment)",
+    "size_bytes": 1214247,
+    "date": "Fri, 27 Nov 2026 18:30:00 +0000",
+    "internal_date": "27-Nov-2026 18:30:00 +0000",
+    "message_id": "<synth-009952@moonmail.test>"
+  },
+  {
+    "index_from_top": 48,
+    "uid": 9952,
+    "kind": "plain",
+    "subject": "Quarterly storage capacity review #48 (plain)",
+    "size_bytes": 1649,
+    "date": "Fri, 27 Nov 2026 18:00:00 +0000",
+    "internal_date": "27-Nov-2026 18:00:00 +0000",
+    "message_id": "<synth-009951@moonmail.test>"
+  },
+  {
+    "index_from_top": 49,
+    "uid": 9951,
+    "kind": "html",
+    "subject": "Release checklist for autumn milestone #49 (html)",
+    "size_bytes": 10321,
+    "date": "Fri, 27 Nov 2026 17:30:00 +0000",
+    "internal_date": "27-Nov-2026 17:30:00 +0000",
+    "message_id": "<synth-009950@moonmail.test>"
+  },
+  {
+    "index_from_top": 50,
+    "uid": 9950,
+    "kind": "large_attachment",
+    "subject": "Indexer latency numbers and notes #50 (attachment)",
+    "size_bytes": 940479,
+    "date": "Fri, 27 Nov 2026 17:00:00 +0000",
+    "internal_date": "27-Nov-2026 17:00:00 +0000",
+    "message_id": "<synth-009949@moonmail.test>"
+  },
+  {
+    "index_from_top": 51,
+    "uid": 9949,
+    "kind": "plain",
+    "subject": "Design critique: message list density #51 (plain)",
+    "size_bytes": 1125,
+    "date": "Fri, 27 Nov 2026 16:30:00 +0000",
+    "internal_date": "27-Nov-2026 16:30:00 +0000",
+    "message_id": "<synth-009948@moonmail.test>"
+  },
+  {
+    "index_from_top": 52,
+    "uid": 9948,
+    "kind": "html",
+    "subject": "Schema migration dry-run results #52 (html)",
+    "size_bytes": 3350,
+    "date": "Fri, 27 Nov 2026 16:00:00 +0000",
+    "internal_date": "27-Nov-2026 16:00:00 +0000",
+    "message_id": "<synth-009947@moonmail.test>"
+  },
+  {
+    "index_from_top": 53,
+    "uid": 9947,
+    "kind": "large_attachment",
+    "subject": "IMAP sync reliability follow-up #53 (attachment)",
+    "size_bytes": 584715,
+    "date": "Fri, 27 Nov 2026 15:30:00 +0000",
+    "internal_date": "27-Nov-2026 15:30:00 +0000",
+    "message_id": "<synth-009946@moonmail.test>"
+  },
+  {
+    "index_from_top": 54,
+    "uid": 9946,
+    "kind": "plain",
+    "subject": "Weekly engineering digest #54 (plain)",
+    "size_bytes": 1822,
+    "date": "Fri, 27 Nov 2026 15:00:00 +0000",
+    "internal_date": "27-Nov-2026 15:00:00 +0000",
+    "message_id": "<synth-009945@moonmail.test>"
+  },
+  {
+    "index_from_top": 55,
+    "uid": 9945,
+    "kind": "html",
+    "subject": "Attachment cache eviction policy #55 (html)",
+    "size_bytes": 10274,
+    "date": "Fri, 27 Nov 2026 14:30:00 +0000",
+    "internal_date": "27-Nov-2026 14:30:00 +0000",
+    "message_id": "<synth-009944@moonmail.test>"
+  },
+  {
+    "index_from_top": 56,
+    "uid": 9944,
+    "kind": "large_attachment",
+    "subject": "Search tokenization edge cases #56 (attachment)",
+    "size_bytes": 311077,
+    "date": "Fri, 27 Nov 2026 14:00:00 +0000",
+    "internal_date": "27-Nov-2026 14:00:00 +0000",
+    "message_id": "<synth-009943@moonmail.test>"
+  },
+  {
+    "index_from_top": 57,
+    "uid": 9943,
+    "kind": "plain",
+    "subject": "Build pipeline caching update #57 (plain)",
+    "size_bytes": 1373,
+    "date": "Fri, 27 Nov 2026 13:30:00 +0000",
+    "internal_date": "27-Nov-2026 13:30:00 +0000",
+    "message_id": "<synth-009942@moonmail.test>"
+  },
+  {
+    "index_from_top": 58,
+    "uid": 9942,
+    "kind": "html",
+    "subject": "Accessibility audit summary #58 (html)",
+    "size_bytes": 3436,
+    "date": "Fri, 27 Nov 2026 13:00:00 +0000",
+    "internal_date": "27-Nov-2026 13:00:00 +0000",
+    "message_id": "<synth-009941@moonmail.test>"
+  },
+  {
+    "index_from_top": 59,
+    "uid": 9941,
+    "kind": "large_attachment",
+    "subject": "Backup verification schedule #59 (attachment)",
+    "size_bytes": 1214233,
+    "date": "Fri, 27 Nov 2026 12:30:00 +0000",
+    "internal_date": "27-Nov-2026 12:30:00 +0000",
+    "message_id": "<synth-009940@moonmail.test>"
+  },
+  {
+    "index_from_top": 60,
+    "uid": 9940,
+    "kind": "plain",
+    "subject": "TLS certificate rotation window #60 (plain)",
+    "size_bytes": 909,
+    "date": "Fri, 27 Nov 2026 12:00:00 +0000",
+    "internal_date": "27-Nov-2026 12:00:00 +0000",
+    "message_id": "<synth-009939@moonmail.test>"
+  },
+  {
+    "index_from_top": 61,
+    "uid": 9939,
+    "kind": "html",
+    "subject": "Memory footprint profile #61 (html)",
+    "size_bytes": 10320,
+    "date": "Fri, 27 Nov 2026 11:30:00 +0000",
+    "internal_date": "27-Nov-2026 11:30:00 +0000",
+    "message_id": "<synth-009938@moonmail.test>"
+  },
+  {
+    "index_from_top": 62,
+    "uid": 9938,
+    "kind": "large_attachment",
+    "subject": "Typography and reader contrast #62 (attachment)",
+    "size_bytes": 940530,
+    "date": "Fri, 27 Nov 2026 11:00:00 +0000",
+    "internal_date": "27-Nov-2026 11:00:00 +0000",
+    "message_id": "<synth-009937@moonmail.test>"
+  },
+  {
+    "index_from_top": 63,
+    "uid": 9937,
+    "kind": "plain",
+    "subject": "Telemetry dashboard snapshot #63 (plain)",
+    "size_bytes": 1617,
+    "date": "Fri, 27 Nov 2026 10:30:00 +0000",
+    "internal_date": "27-Nov-2026 10:30:00 +0000",
+    "message_id": "<synth-009936@moonmail.test>"
+  },
+  {
+    "index_from_top": 64,
+    "uid": 9936,
+    "kind": "html",
+    "subject": "Quarterly storage capacity review #64 (html)",
+    "size_bytes": 3502,
+    "date": "Fri, 27 Nov 2026 10:00:00 +0000",
+    "internal_date": "27-Nov-2026 10:00:00 +0000",
+    "message_id": "<synth-009935@moonmail.test>"
+  },
+  {
+    "index_from_top": 65,
+    "uid": 9935,
+    "kind": "large_attachment",
+    "subject": "Release checklist for autumn milestone #65 (attachment)",
+    "size_bytes": 584732,
+    "date": "Fri, 27 Nov 2026 09:30:00 +0000",
+    "internal_date": "27-Nov-2026 09:30:00 +0000",
+    "message_id": "<synth-009934@moonmail.test>"
+  },
+  {
+    "index_from_top": 66,
+    "uid": 9934,
+    "kind": "plain",
+    "subject": "Indexer latency numbers and notes #66 (plain)",
+    "size_bytes": 1151,
+    "date": "Fri, 27 Nov 2026 09:00:00 +0000",
+    "internal_date": "27-Nov-2026 09:00:00 +0000",
+    "message_id": "<synth-009933@moonmail.test>"
+  },
+  {
+    "index_from_top": 67,
+    "uid": 9933,
+    "kind": "html",
+    "subject": "Design critique: message list density #67 (html)",
+    "size_bytes": 10246,
+    "date": "Fri, 27 Nov 2026 08:30:00 +0000",
+    "internal_date": "27-Nov-2026 08:30:00 +0000",
+    "message_id": "<synth-009932@moonmail.test>"
+  },
+  {
+    "index_from_top": 68,
+    "uid": 9932,
+    "kind": "large_attachment",
+    "subject": "Schema migration dry-run results #68 (attachment)",
+    "size_bytes": 311029,
+    "date": "Fri, 27 Nov 2026 08:00:00 +0000",
+    "internal_date": "27-Nov-2026 08:00:00 +0000",
+    "message_id": "<synth-009931@moonmail.test>"
+  },
+  {
+    "index_from_top": 69,
+    "uid": 9931,
+    "kind": "plain",
+    "subject": "IMAP sync reliability follow-up #69 (plain)",
+    "size_bytes": 1823,
+    "date": "Fri, 27 Nov 2026 07:30:00 +0000",
+    "internal_date": "27-Nov-2026 07:30:00 +0000",
+    "message_id": "<synth-009930@moonmail.test>"
+  },
+  {
+    "index_from_top": 70,
+    "uid": 9930,
+    "kind": "html",
+    "subject": "Weekly engineering digest #70 (html)",
+    "size_bytes": 3342,
+    "date": "Fri, 27 Nov 2026 07:00:00 +0000",
+    "internal_date": "27-Nov-2026 07:00:00 +0000",
+    "message_id": "<synth-009929@moonmail.test>"
+  },
+  {
+    "index_from_top": 71,
+    "uid": 9929,
+    "kind": "large_attachment",
+    "subject": "Attachment cache eviction policy #71 (attachment)",
+    "size_bytes": 1214255,
+    "date": "Fri, 27 Nov 2026 06:30:00 +0000",
+    "internal_date": "27-Nov-2026 06:30:00 +0000",
+    "message_id": "<synth-009928@moonmail.test>"
+  },
+  {
+    "index_from_top": 72,
+    "uid": 9928,
+    "kind": "plain",
+    "subject": "Search tokenization edge cases #72 (plain)",
+    "size_bytes": 1444,
+    "date": "Fri, 27 Nov 2026 06:00:00 +0000",
+    "internal_date": "27-Nov-2026 06:00:00 +0000",
+    "message_id": "<synth-009927@moonmail.test>"
+  },
+  {
+    "index_from_top": 73,
+    "uid": 9927,
+    "kind": "html",
+    "subject": "Build pipeline caching update #73 (html)",
+    "size_bytes": 10302,
+    "date": "Fri, 27 Nov 2026 05:30:00 +0000",
+    "internal_date": "27-Nov-2026 05:30:00 +0000",
+    "message_id": "<synth-009926@moonmail.test>"
+  },
+  {
+    "index_from_top": 74,
+    "uid": 9926,
+    "kind": "large_attachment",
+    "subject": "Accessibility audit summary #74 (attachment)",
+    "size_bytes": 940467,
+    "date": "Fri, 27 Nov 2026 05:00:00 +0000",
+    "internal_date": "27-Nov-2026 05:00:00 +0000",
+    "message_id": "<synth-009925@moonmail.test>"
+  },
+  {
+    "index_from_top": 75,
+    "uid": 9925,
+    "kind": "plain",
+    "subject": "Backup verification schedule #75 (plain)",
+    "size_bytes": 908,
+    "date": "Fri, 27 Nov 2026 04:30:00 +0000",
+    "internal_date": "27-Nov-2026 04:30:00 +0000",
+    "message_id": "<synth-009924@moonmail.test>"
+  },
+  {
+    "index_from_top": 76,
+    "uid": 9924,
+    "kind": "html",
+    "subject": "TLS certificate rotation window #76 (html)",
+    "size_bytes": 3349,
+    "date": "Fri, 27 Nov 2026 04:00:00 +0000",
+    "internal_date": "27-Nov-2026 04:00:00 +0000",
+    "message_id": "<synth-009923@moonmail.test>"
+  },
+  {
+    "index_from_top": 77,
+    "uid": 9923,
+    "kind": "large_attachment",
+    "subject": "Memory footprint profile #77 (attachment)",
+    "size_bytes": 584701,
+    "date": "Fri, 27 Nov 2026 03:30:00 +0000",
+    "internal_date": "27-Nov-2026 03:30:00 +0000",
+    "message_id": "<synth-009922@moonmail.test>"
+  },
+  {
+    "index_from_top": 78,
+    "uid": 9922,
+    "kind": "plain",
+    "subject": "Typography and reader contrast #78 (plain)",
+    "size_bytes": 1626,
+    "date": "Fri, 27 Nov 2026 03:00:00 +0000",
+    "internal_date": "27-Nov-2026 03:00:00 +0000",
+    "message_id": "<synth-009921@moonmail.test>"
+  },
+  {
+    "index_from_top": 79,
+    "uid": 9921,
+    "kind": "html",
+    "subject": "Telemetry dashboard snapshot #79 (html)",
+    "size_bytes": 10265,
+    "date": "Fri, 27 Nov 2026 02:30:00 +0000",
+    "internal_date": "27-Nov-2026 02:30:00 +0000",
+    "message_id": "<synth-009920@moonmail.test>"
+  }
+]

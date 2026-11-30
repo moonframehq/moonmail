@@ -6,29 +6,35 @@ use {
 const LIST_MESSAGE: &str = "From: Clara <clara@example.org>\r\nTo: dev@lists.example.org\r\nSubject: Release plan\r\nMessage-ID: <plan@example.org>\r\nList-Post: <mailto:dev@lists.example.org>\r\nDelivered-To: you@example.com\r\n\r\nShall we ship on Friday?\r\n";
 
 fn ingest(mail: &mut Mail, account: &str, origin: &str, raw: &str) -> Result<MessageId> {
-    let mut archive = match mail.archive.take() {
-        Some(archive) => archive,
-        None => Archive::open(&mail.root)?,
-    };
-    let inbox = archive.mailbox(account, "INBOX")?;
-    let id = archive.ingest(
+    if mail.writer_handle.is_none() {
+        let archive = Archive::open(&mail.root)?;
+        mail.index = Some(crate::local::open_index(&mail.root, &archive)?);
+        mail.attach_test_archive(archive)?;
+    }
+    let stored = moonmail_store::StoredMime::prepare(
         &moonmail_mime::StalwartParser::default(),
         &FileBlobs::new(&mail.root),
-        moonmail_store::IncomingMessage {
-            account,
-            mailbox: inbox,
-            origin,
-            epoch: 0,
-            uid: None,
-            seen: true,
-            starred: false,
-            received_at: 1,
-            raw: raw.as_bytes(),
-        },
+        raw.as_bytes(),
     )?;
-    mail.index = Some(crate::local::open_index(&mail.root, &archive)?);
-    mail.archive = Some(archive);
-    Ok(id)
+    let account = account.to_owned();
+    let origin = origin.to_owned();
+    mail.write_high("test_compose_ingest", move |archive| {
+        let inbox = archive.mailbox(&account, "INBOX")?;
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: &account,
+                mailbox: inbox,
+                origin: &origin,
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: 1,
+                raw: stored,
+            },
+            &[],
+        )
+    })
 }
 
 fn selected(dir: &std::path::Path, raw: &str) -> Result<(Mail, MessageId)> {
@@ -197,7 +203,9 @@ fn a_new_message_is_from_the_selected_mailboxs_account() -> Result<()> {
     let mut mail = Mail::new(dir.path().to_owned(), true);
     mail.initialize()?;
     let id = ingest(&mut mail, "alice@example.org", "alice", LIST_MESSAGE)?;
-    let inbox = mail.archive()?.mailbox("alice@example.org", "INBOX")?;
+    let inbox = mail.write_high("test_mailbox", |archive| {
+        archive.mailbox("alice@example.org", "INBOX")
+    })?;
     let from = |mail: &mut Mail, event: serde_json::Value| -> Result<String> {
         mail.handle(data(event))?;
         mail.handle(data(json!({"action":"compose"})))?;
@@ -227,7 +235,9 @@ fn a_new_message_is_from_the_selected_mailboxs_account() -> Result<()> {
         "alice@example.org"
     );
     // A mailbox of an account that cannot send falls back to the first one.
-    let local = mail.archive()?.mailbox("local", "Imported")?;
+    let local = mail.write_high("test_mailbox", |archive| {
+        archive.mailbox("local", "Imported")
+    })?;
     assert_eq!(
         from(&mut mail, json!({"action":"folder","id":local}))?,
         mail.configured_account()?

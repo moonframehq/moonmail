@@ -71,8 +71,11 @@ impl Mail {
         );
         if action == "thread_first" {
             self.expanded.insert(id, None);
-        } else if let Some(next) = self.archive()?.page(&self.expanded_query(id), 100)?.next {
-            self.expanded.insert(id, Some(next));
+        } else {
+            self.ensure_prepared_search()?;
+            if let Some(next) = self.archive()?.page(&self.expanded_query(id), 100)?.next {
+                self.expanded.insert(id, Some(next));
+            }
         }
         self.checked.clear();
         Ok(())
@@ -88,12 +91,60 @@ impl Mail {
         })
     }
 
+    /// The Correspondence or Reply Thread page for the current anchor. With
+    /// the query worker running this is the last page it returned for the
+    /// same query, or None while the first one is still being read.
     pub(super) fn related_page(&self) -> Result<Option<moonmail_core::RelatedPage>> {
-        let archive = self.archive()?;
-        Ok(self
-            .related_query()
-            .map(|query| archive.related_page(&query, 50))
-            .transpose()?)
+        let Some(query) = self.related_query() else {
+            return Ok(None);
+        };
+        if self.background.is_some() {
+            let cache = &self.related_cache;
+            return Ok((cache.key == related_key(&query))
+                .then(|| cache.page.clone())
+                .flatten());
+        }
+        Ok(Some(self.archive()?.related_page(&query, 50)?))
+    }
+
+    /// Ask the worker for the current related page. The data may have
+    /// changed even for the same query, so this asks again on every refresh.
+    pub(super) fn request_related(&mut self) {
+        let Some(worker) = &self.background else {
+            return;
+        };
+        let Some(query) = self.related_query() else {
+            return;
+        };
+        self.related_cache.generation += 1;
+        self.related_cache.pending = related_key(&query);
+        let generation = self.related_cache.generation;
+        if !worker.send(background::Request::Related { generation, query }) {
+            tracing::warn!("query worker stopped; reading related messages inline");
+            self.background = None;
+        }
+    }
+
+    pub(super) fn apply_related(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<moonmail_core::RelatedPage, String>,
+    ) -> bool {
+        let cache = &mut self.related_cache;
+        if generation != cache.generation {
+            return false;
+        }
+        match result {
+            Ok(page) => {
+                cache.key = std::mem::take(&mut cache.pending);
+                cache.page = Some(page);
+                true
+            },
+            Err(error) => {
+                tracing::warn!(%error, "related messages unavailable");
+                false
+            },
+        }
     }
 
     pub(super) fn handle_relationship(&mut self, action: &str, message: &Data) -> Result<()> {
@@ -137,6 +188,20 @@ impl Mail {
             },
             _ => {},
         }
+        self.request_related();
         Ok(())
     }
+}
+
+/// The last related page the worker returned, and the query it answers.
+#[derive(Default)]
+pub(super) struct RelatedCache {
+    key: String,
+    page: Option<moonmail_core::RelatedPage>,
+    pending: String,
+    generation: u64,
+}
+
+fn related_key(query: &RelatedQuery) -> String {
+    format!("{query:?}")
 }

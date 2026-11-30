@@ -3,6 +3,7 @@ default-members = ["crates/moonmail-app"]
 members = [
   "crates/moonmail-app",
   "crates/moonmail-bench",
+  "crates/moonmail-calendar",
   "crates/moonmail-core",
   "crates/moonmail-crypto",
   "crates/moonmail-mime",
@@ -24,7 +25,8 @@ version      = "0.1.0"
 ammonia    = "4"
 anyhow     = "1"
 base64     = "0.22"
-chrono     = { default-features = false, features = ["std"], version = "0.4" }
+chrono     = { default-features = false, features = ["clock", "std"], version = "0.4" }
+chrono-tz  = "0.10"
 core-text  = "21"
 criterion  = "0.8"
 css-inline = { default-features = false, version = "0.25" }
@@ -47,8 +49,9 @@ markdown     = "1"
 # Moonframe's features every build uses. `acp`, `chat` and `studio` run
 # external agents or edit the app itself, so moonmail-app turns them on only
 # through its own `assistant` and `customize` features (docs/app-store.md).
-moonframe     = { default-features = false, features = ["browser", "dock", "markdown", "status-item"], git = "https://github.com/moonframehq/moonframe", rev = "27d7c3be7f13aed2cb51361921bb31fb7d1058d1" }
-moonmail-core = { path = "crates/moonmail-core" }
+moonframe         = { default-features = false, features = ["browser", "dock", "markdown", "status-item"], git = "https://github.com/moonframehq/moonframe", rev = "27d7c3be7f13aed2cb51361921bb31fb7d1058d1" }
+moonmail-calendar = { path = "crates/moonmail-calendar" }
+moonmail-core     = { path = "crates/moonmail-core" }
 # `gpg` (OpenPGP through the user's GnuPG) is chosen per crate.
 moonmail-crypto     = { default-features = false, path = "crates/moonmail-crypto" }
 moonmail-mime       = { path = "crates/moonmail-mime" }
@@ -65,6 +68,7 @@ open                = "5"
 percent-encoding    = "2"
 rcgen               = { default-features = false, features = ["aws_lc_rs", "pem"], version = "0.14.10" }
 reqwest             = { default-features = false, features = ["blocking", "json", "rustls-tls"], version = "0.12" }
+roxmltree           = "0.21"
 rpassword           = "7"
 rusqlite            = { features = ["bundled"], version = "0.41.0" }
 # Moonframe's own rust-embed, with `$OUT_DIR` folders for the generated

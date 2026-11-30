@@ -152,7 +152,9 @@ impl Archive {
         predicate: &MailPredicate,
     ) -> std::result::Result<(), SearchError<I::Error>> {
         let compiled = compile(predicate)?;
-        let transaction = self.connection.transaction().map_err(Error::from)?;
+        // Only the connection's TEMP database is written: never acquire a main write lock.
+        let transaction =
+            crate::archive::read_transaction(&self.connection).map_err(Error::from)?;
         transaction.execute_batch("CREATE TEMP TABLE IF NOT EXISTS search_terms(term INTEGER,id INTEGER,PRIMARY KEY(term,id)); DELETE FROM search_terms;").map_err(Error::from)?;
         let mut failure = None;
         {

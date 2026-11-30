@@ -276,12 +276,24 @@ impl Account {
                 {
                     return Err(Error::Invalid("Invalid JMAP username"));
                 }
-                Ok(())
+                self.validate_common()
             },
             _ => Err(Error::Invalid(
                 "JMAP is available for Fastmail and Other Mail Account",
             )),
         }
+    }
+
+    fn validate_common(&self) -> Result<()> {
+        for text in [&self.name, &self.label] {
+            if text.chars().count() > 128 || text.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "Names and descriptions are at most 128 characters on one line",
+                ));
+            }
+        }
+        crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
+        crate::certificate_trust::validate_pins(self)
     }
 
     fn validate_servers(&self) -> Result<()> {
@@ -292,15 +304,7 @@ impl Account {
                 ));
             }
         }
-        for text in [&self.name, &self.label] {
-            if text.chars().count() > 128 || text.chars().any(char::is_control) {
-                return Err(Error::Invalid(
-                    "Names and descriptions are at most 128 characters on one line",
-                ));
-            }
-        }
-        crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
-        crate::certificate_trust::validate_pins(self)?;
+        self.validate_common()?;
         if self.imap_port == 0 || self.smtp_port == 0 {
             return Err(Error::Invalid("Server ports must be between 1 and 65535"));
         }
@@ -325,7 +329,7 @@ impl Account {
 
     fn check_transport_change(&self, root: &Path, previous: &Self) -> Result<()> {
         if previous.transport != self.transport && root.join("archive.sqlite3").exists() {
-            let archive = moonmail_store::Archive::open(root)?;
+            let archive = moonmail_store::Archive::open_read_only(root)?;
             if archive.mail_edits_pending(&self.email)?
                 || !archive.pending_sent_copies(&self.email)?.is_empty()
             {

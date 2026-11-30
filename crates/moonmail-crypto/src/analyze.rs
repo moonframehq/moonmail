@@ -110,15 +110,33 @@ where
             report.signature = opened
                 .signature
                 .map(|verification| SignatureReport::new(verification, from));
+            let outer_encrypted = report.encrypted;
             let mut content = opened.content;
             if depth + 1 < MAX_DEPTH {
                 let inner = analyze_at(&content, from, smime, pgp, decrypt, depth + 1)?;
-                if inner.report.signature.is_some() {
-                    report.signature = inner.report.signature;
+                if let Some(inner_sig) = inner.report.signature {
+                    let rank = |verdict: crate::Verdict| match verdict {
+                        crate::Verdict::Invalid => 0,
+                        crate::Verdict::SignerMismatch => 1,
+                        crate::Verdict::UnknownKey => 2,
+                        crate::Verdict::Untrusted => 3,
+                        crate::Verdict::Valid => 4,
+                    };
+                    let replace = report
+                        .signature
+                        .as_ref()
+                        .is_none_or(|outer_sig| rank(inner_sig.verdict) < rank(outer_sig.verdict));
+                    if replace {
+                        report.signature = Some(inner_sig);
+                    }
                 }
                 if inner.report.encrypted {
                     report.encrypted = true;
-                    report.decrypted &= inner.report.decrypted;
+                    report.decrypted =
+                        (!outer_encrypted || report.decrypted) && inner.report.decrypted;
+                }
+                if report.unsupported.is_none() && inner.report.unsupported.is_some() {
+                    report.unsupported = inner.report.unsupported;
                 }
                 if let Some(inner) = inner.content {
                     content = inner;
