@@ -5401,6 +5401,7 @@ dependencies = [
  "moonmail-core",
  "moonmail-mime",
  "moonmail-search",
+ "moonmail-store",
  "tempfile",
 ]
 

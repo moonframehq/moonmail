@@ -30,8 +30,9 @@ const HIGH_WARN_THRESHOLD: Duration = Duration::from_millis(25);
 const LOW_WARN_THRESHOLD: Duration = Duration::from_millis(50);
 /// Wait this long after going idle before running a passive WAL checkpoint.
 const IDLE_CHECKPOINT_DELAY: Duration = Duration::from_millis(100);
-/// Inspect the WAL file size every this many commits during sustained writes.
-const WAL_STAT_INTERVAL_COMMITS: u64 = 16;
+/// Inspect the WAL file size on every low-lane commit (`stat` ~1 µs) so even
+/// multi-message low batches cannot grow the WAL unchecked before checkpointing.
+const WAL_STAT_INTERVAL_COMMITS: u64 = 1;
 /// Trigger a passive WAL checkpoint once the WAL file reaches this size (3 MiB),
 /// keeping WAL growth bounded well below 8 MiB without checkpointing on tiny
 /// flag-toggle commits.
