@@ -2,6 +2,7 @@ local scramble_view = use "scramble-view"
 local fonts = use "settings-fonts"
 local accounts = use "settings-accounts"
 local columns = use "settings-columns"
+local dropdown = use "dropdown"
 
 local function microsoft_smtp(email)
 	local domain = string.lower(string.match(email or "", "@(.+)$") or "")
@@ -42,12 +43,12 @@ local function port_for_mode(kind, old_mode, new_mode, port)
 	return port
 end
 
-local DEFAULTS = { interface_family = ".AppleSystemUIFont", list_family = "JetBrains Mono", font_size = "12", reader_family = "Helvetica", reader_size = "12", reader_renderer = "webkit", load_remote_images = false, threaded = false, mark_read = true, sync_minutes = "15", app_icon = "wax-seal", layout = "mail" }
-local PAGES = { { "appearance", "Appearance", "palette", "#8b5cf6" }, { "fonts", "Fonts", "case-sensitive", "#f28b35" }, { "reading", "Reading & Lists", "list-tree", "#3894ef" }, { "sync", "Synchronization", "refresh-cw", "#3894ef" }, { "account", "Internet Accounts", "at-sign", "#3478f6" }, { "storage", "Storage", "archive", "#8b929b" } }
+local DEFAULTS = { interface_family = ".AppleSystemUIFont", list_family = "JetBrains Mono", font_size = "12", reader_family = "Helvetica", reader_size = "12", reader_renderer = "webkit", load_remote_images = false, trusted_remote_images = false, threaded = false, mark_read = true, sync_minutes = "15", app_icon = "wax-seal", layout = "mail" }
+local PAGES = { { "appearance", "Appearance", "palette", "#8b5cf6" }, { "fonts", "Fonts", "case-sensitive", "#f28b35" }, { "reading", "Reading & Lists", "list-tree", "#3894ef" }, { "junk", "Junk Mail", "shield", "#3894ef" }, { "sync", "Synchronization", "refresh-cw", "#3894ef" }, { "account", "Internet Accounts", "at-sign", "#3478f6" }, { "storage", "Storage", "archive", "#8b929b" } }
 local function values(p)
 	p = p or {}
 	return { interface_family = p.interface_family or DEFAULTS.interface_family, list_family = p.list_family or DEFAULTS.list_family,
-		font_size = tostring(p.font_size or 12), reader_family = (p.reader or {}).family or "Helvetica", reader_size = tostring((p.reader or {}).size or 12), reader_renderer = p.reader_renderer or DEFAULTS.reader_renderer, load_remote_images = p.load_remote_images == true, threaded = p.threaded == true, mark_read = p.mark_read ~= false, sync_minutes = tostring(p.sync_minutes or 15), app_icon = p.app_icon or DEFAULTS.app_icon, layout = p.layout or DEFAULTS.layout }
+		font_size = tostring(p.font_size or 12), reader_family = (p.reader or {}).family or "Helvetica", reader_size = tostring((p.reader or {}).size or 12), reader_renderer = p.reader_renderer or DEFAULTS.reader_renderer, load_remote_images = p.load_remote_images == true, trusted_remote_images = p.trusted_remote_images == true, threaded = p.threaded == true, mark_read = p.mark_read ~= false, sync_minutes = tostring(p.sync_minutes or 15), app_icon = p.app_icon or DEFAULTS.app_icon, layout = p.layout or DEFAULTS.layout }
 end
 local function preview(state)
 	local size = if state.font_target == "reader_family" then state.values.reader_size else state.values.font_size
@@ -126,6 +127,8 @@ return mod {
 			local size = if state.font_target == "reader_family" then "reader_size" else "font_size"
 			state.values[size] = DEFAULTS[size]; state.dirty = true
 			return state, { preview(state) }
+		elseif msg == "toggle-sieve-folders" then state.sieve_folders = not state.sieve_folders
+		elseif msg == "close-sieve-folders" then state.sieve_folders = false
 		elseif msg == "apply" then
 			return save(state)
 		elseif msg == "add-account" then start_add_account(state)
@@ -174,6 +177,16 @@ return mod {
 				end
 			elseif msg.action == "oauth_client_import" and not msg.cancelled then
 				return state, { { to = "provider:mail", msg = msg } }
+			elseif msg.report_picker then
+				state.report_picker = if state.report_picker == msg.report_picker then nil else msg.report_picker
+			elseif msg.dismiss_report then state.report_picker = nil
+			elseif msg.report_folder and state.report_picker then
+				local account = state.report_picker
+				state.report_picker = nil
+				return state, { { to = "provider:mail", msg = { action = "junk_report_folder", account = account, mailbox = tonumber(msg.report_folder) } } }
+			elseif msg.sieve_folder then
+				state.sieve_folders = false
+				return state, { { to = "provider:mail", msg = { action = "spamsieve_settings", mailbox = tonumber(msg.sieve_folder), smart_mailbox = tonumber(string.match(msg.sieve_folder, "^smart:(%d+)$")) } } }
 			elseif msg.edit_account then
 				state.add_account = true; state.editing_account = true; state.email = msg.edit_account.email; state.provider_list = false; state.lookup_pending = false; state.lookup_note = nil
 				choose_provider(state, msg.edit_account.provider, msg.edit_account)
@@ -279,7 +292,9 @@ return mod {
 						ui.button { label = "WebKit", small = true, variant = if v.reader_renderer == "webkit" then "primary" else nil, msg = { field = "reader_renderer", value = "webkit" } },
 					}),
 					hairline(),
-					row("Automatically load remote images", "For every email you open. Senders can learn when you read a message and see your IP address.", switch(v.load_remote_images, { toggle = "load_remote_images" })),
+					row("Automatically load remote images", "Senders can see when you read mail. Junk and Trash always block remote images.", switch(v.load_remote_images, { toggle = "load_remote_images" })),
+					hairline(),
+					row("Load images for Not Junk messages", "Includes mail marked Not Junk by the SpamSieve score threshold.", switch(v.trusted_remote_images, { toggle = "trusted_remote_images" })),
 					hairline(),
 					row("Group messages into threads", "Expand a conversation using its disclosure arrow.", switch(v.threaded, { toggle = "threaded" })),
 					hairline(),
@@ -294,6 +309,51 @@ return mod {
 				caption("Click From, Subject or Date to sort; click again to reverse. Expanded threads page through all matching messages with First / Next 100."),
 				columns { mail = mail }
 			)
+		elseif state.page == "junk" then
+			local sieve = mail.spamsieve
+			local controls = if sieve then { row("Use SpamSieve", "Filter newly synchronized messages on this Mac.", switch(sieve.enabled, { action = "spamsieve_settings", enabled = not sieve.enabled }, "provider:mail")) } else {}
+			if sieve and sieve.enabled then
+				local folders = { { id = "0", label = "Inbox · all accounts" } }
+				for _, folder in mail.mailboxes or {} do
+					if folder.selectable then table.insert(folders, { id = tostring(folder.id), label = folder.name, detail = folder.account }) end
+				end
+				table.insert(controls, hairline())
+				for _, search in mail.saved_searches or {} do
+					table.insert(folders, { id = "smart:" .. tostring(search.id), label = search.name, detail = "Smart mailbox" })
+				end
+				table.insert(controls, row("Filter new mail in", nil, dropdown { open = state.sieve_folders, toggle = "toggle-sieve-folders", dismiss = "close-sieve-folders", event = "sieve_folder", options = folders, selected = if sieve.smart_mailbox then "smart:" .. tostring(sieve.smart_mailbox) else tostring(sieve.mailbox or 0), placeholder = "Choose mailbox", align = "end", width = 320 }))
+				table.insert(controls, hairline())
+				table.insert(controls, row("Train on corrections", "Learn from Junk and Not Junk commands and moves into or out of Junk.", switch(sieve.train, { action = "spamsieve_settings", train = not sieve.train }, "provider:mail")))
+				table.insert(controls, hairline())
+				local choices = {}
+				for _, value in { 0, 10, 25, 50 } do
+					table.insert(choices, ui.button { label = if value == 0 then "Off" else tostring(value), small = true, variant = if sieve.good_below == value then "primary" else nil, msg = { action = "spamsieve_settings", good_below = value }, to = "provider:mail" })
+				end
+				table.insert(controls, row("Mark as Not Junk below", "Apply the Not Junk keyword to scores below this value.", ui.row { gap = "small", table.unpack(choices) }))
+			end
+			local sections = {}
+			if sieve then
+				table.insert(sections, group(table.unpack(controls)))
+				table.insert(sections, caption("Requires SpamSieve for macOS and permission to control it. Scores of 50 or higher are marked as Junk."))
+				if mail.spamsieve_error and sieve.enabled then table.insert(sections, row("Filtering paused", mail.spamsieve_error, action("Retry", "spamsieve_settings"))) end
+			end
+			local reporting = {}
+			for _, account in mail.accounts or {} do
+				local options = { { id = "0", label = "Account Junk mailbox" } }
+				for _, folder in mail.mailboxes or {} do
+					if folder.selectable and folder.account == account then table.insert(options, { id = tostring(folder.id), label = folder.name }) end
+				end
+				if #reporting > 0 then table.insert(reporting, hairline()) end
+				table.insert(reporting, row(account, nil, dropdown { open = state.report_picker == account, toggle = { report_picker = account }, dismiss = { dismiss_report = true }, event = "report_folder", options = options, selected = tostring((mail.junk_report_folders or {})[account] or 0), placeholder = "Choose mailbox", align = "end", width = 320 }))
+			end
+			if #reporting == 0 then
+				table.insert(sections, caption("Add a mail account in Internet Accounts to choose where Report Junk sends messages."))
+			else
+				table.insert(sections, ui.text { "Report Junk destination", class = "mm-section-title" })
+				table.insert(sections, group(table.unpack(reporting)))
+				table.insert(sections, caption("Report Junk moves selected mail here. For Fastmail training, choose a folder with spam learning enabled in Fastmail."))
+			end
+			content = page(table.unpack(sections))
 		elseif state.page == "sync" then
 			local choices = {}
 			local accounts = {}

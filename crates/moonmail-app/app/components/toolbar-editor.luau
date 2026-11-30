@@ -1,7 +1,7 @@
 local LABELS = {
 	back = "Back", forward = "Forward", previous = "Previous message", next = "Next message",
 	compose = "Compose", reply = "Reply", reply_all = "Reply All", forward_message = "Forward message",
-	archive = "Archive", trash = "Trash", move = "Move to folder", junk = "Junk", not_junk = "Not Junk",
+	archive = "Archive", trash = "Trash", move = "Move to folder", junk = "Report Junk", not_junk = "Not Junk",
 	mute = "Mute / Unmute thread", flag = "Flag", unread = "Mark unread", threaded = "Threads", sync = "Sync",
 	separator = "Separator",
 }

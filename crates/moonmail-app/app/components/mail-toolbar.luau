@@ -20,7 +20,7 @@ local function items(mail, ctx)
 		archive = { icon = "archive", tip = "Archive selected or checked messages", msg = { action = "archive_messages" }, local_msg = true, disabled = ctx.no_bulk },
 		trash = { icon = "trash-2", tip = "Move selected or checked messages to Trash", msg = { action = "trash_messages" }, local_msg = true, disabled = ctx.no_bulk },
 		move = { icon = "folder-open", tip = "Move to folder / configure folder roles", msg = "organize", local_msg = true, disabled = ctx.outgoing },
-		junk = { icon = "octagon-alert", tip = "Mark as Junk and move to Junk · ⇧⌘J", msg = { action = "junk_messages" }, disabled = ctx.no_bulk },
+		junk = { icon = "octagon-alert", tip = "Report Junk · ⇧⌘J", msg = { action = "junk_messages" }, disabled = ctx.no_bulk },
 		not_junk = { icon = "thumbs-up", tip = "Mark as Not Junk; move out of Junk · ⌥⇧⌘J", msg = { action = "not_junk_messages" }, disabled = ctx.no_bulk },
 		mute = { icon = if muted then "bell" else "bell-off", tip = if muted then "Unmute thread" else "Mute thread: new replies arrive read · ⌃⌘M",
 			msg = { action = if muted then "unmute_thread" else "mute_thread", id = selected and selected.summary.id }, disabled = ctx.no_action, on = muted },

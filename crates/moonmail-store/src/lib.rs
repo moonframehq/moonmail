@@ -38,6 +38,9 @@ mod search;
 mod search_sources;
 mod sent;
 mod sent_copy;
+mod spamsieve;
+mod spamsieve_scope;
+pub use spamsieve_scope::SpamSieveScope;
 mod sync_inventory;
 mod thread_graph;
 mod thread_outline;
@@ -75,6 +78,7 @@ pub use {
     requests::AgentRequest,
     rules::{KeywordRule, KeywordRuleRun},
     saved_searches::SavedSearch,
+    spamsieve::{SpamSieveJob, SpamSieveSettings},
     sync_inventory::{GmailMetadata, InventoryKind, SyncCheckpoint, SyncFlags, SyncMessage},
     writer::{ArchiveWriter, ArchiveWriterHandle},
 };

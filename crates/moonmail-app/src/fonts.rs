@@ -47,6 +47,7 @@ pub struct Preferences {
     pub reader: ReaderFont,
     pub reader_renderer: crate::reader_backend::Renderer,
     pub load_remote_images: bool,
+    pub trusted_remote_images: bool,
     pub threaded: bool,
     pub mark_read: bool,
     /// Zero is manual; automatic synchronization only runs while the app is open.
@@ -71,6 +72,7 @@ impl Default for Preferences {
             reader: ReaderFont::default(),
             reader_renderer: Default::default(),
             load_remote_images: false,
+            trusted_remote_images: false,
             threaded: false,
             mark_read: true,
             sync_minutes: 15,

@@ -532,6 +532,7 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "appearance",
         "fonts",
         "reading",
+        "junk",
         "sync",
         "account",
         "storage",
@@ -543,6 +544,29 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             workspace.problems()
         );
     }
+    workspace.send("shell", "settings", data(json!({"page":"junk"})));
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "settings",
+        data(json!({"report_picker":"you@example.com"})),
+    );
+    workspace.send("shell", "settings", data(json!({"report_folder":"0"})));
+    workspace.send("shell", "settings", data(json!({"sieve_folder":"smart:7"})));
+    let actions = workspace.take_outbox();
+    assert!(
+        actions
+            .iter()
+            .any(
+                |(_, _, m)| m.get("action").and_then(Data::as_str) == Some("junk_report_folder")
+                    && m.get("mailbox").and_then(Data::as_i64) == Some(0)
+            )
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|(_, _, m)| m.get("smart_mailbox").and_then(Data::as_i64) == Some(7))
+    );
     workspace.send("shell", "settings", data(json!({"page":"account"})));
     for message in [
         json!("add-account"),

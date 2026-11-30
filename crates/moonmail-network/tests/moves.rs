@@ -62,6 +62,7 @@ impl IncomingMail for Server {
                     "INBOX" => Some(MailboxRole::Inbox),
                     "Conserves" => Some(MailboxRole::Archive),
                     "Corbeille" => Some(MailboxRole::Trash),
+                    "[Gmail]/Courrier indésirable" | "Junk" => Some(MailboxRole::Junk),
                     _ => None,
                 },
             })
@@ -563,6 +564,38 @@ fn changed_epoch_missing_destination_unsupported_and_cancelled_moves_never_mutat
         };
         assert_eq!(archive.move_operations()?[0].state, expected, "{scenario}");
         assert_eq!(server.folders["INBOX"], vec![1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn reports_reach_the_server_even_when_junk_keywords_are_unsupported() -> Result {
+    for (folder, custom) in [
+        ("[Gmail]/Courrier indésirable", false),
+        ("Junk", false),
+        ("Learn spam", true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let account = Account::fastmail("me@example.org")?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let mut server = Server::new();
+        server.folders.insert(folder.into(), vec![]);
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        let id = archive.page(&MailQuery::default(), 1)?.rows[0].id;
+        if custom {
+            let report = archive.mailbox(&account.email, folder)?;
+            archive.set_junk_report_folder(&account.email, Some(report))?;
+        }
+        assert_eq!(archive.set_junk(&[id], None, false, true)?.moved, 1);
+        assert!(archive.remote_image_policy(id)?.0);
+        drop(archive);
+        let mut archive = Archive::open(dir.path())?;
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert!(server.folders["INBOX"].is_empty());
+        assert_eq!(server.folders[folder], [101], "{folder}");
+        assert!(archive.keyword_operations(&account.email, 0)?.is_empty());
+        assert_eq!(server.moves, 1);
     }
     Ok(())
 }

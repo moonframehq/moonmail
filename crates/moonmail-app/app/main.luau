@@ -19,8 +19,8 @@ local mail_toolbar = use "mail-toolbar"
 local toolbar_editor = use "toolbar-editor"
 local security_notice = use "security-notice"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
-local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
-local COLUMN_DEFAULTS = { sender = 220, date = 156, recipients = 220 }
+local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To", spamsieve_score = "SpamSieve Score" }
+local COLUMN_DEFAULTS = { sender = 220, date = 156, recipients = 220, spamsieve_score = 115 }
 local RELATED_DATE_DEFAULT = 106
 local MIN_COL_WIDTH = 64
 local MAX_COL_WIDTH = 520
@@ -171,7 +171,7 @@ local function table_header(related, state, mail)
 		local extra_class = if is_subject then "mail-table-heading-no-border"
 			elseif before_subject then "mail-table-heading-trim-right"
 			else "mail-table-heading-trim-left"
-		local node = if column.field == "recipients" then cell("To", inner_width, true, nil, false, extra_class)
+		local node = if column.field == "recipients" or column.field == "spamsieve_score" then cell(COLUMN_LABELS[column.field], inner_width, true, nil, false, extra_class)
 			else heading(COLUMN_LABELS[column.field], inner_width, column.field, related, state, mail, extra_class)
 		if after_subject then
 			table.insert(headings, col_handle(column.field, column.width, -1, related, active, base, other_fixed))
@@ -308,6 +308,7 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 				},
 				ui.row { align = "center", shrink = false, style = { gap = 6, padding = { 0, 0, 0, 13 } },
 					ui.column { grow = true, ui.text { subject, truncate = true, style = { font_size = 12, color = if mail.unread then "foreground" else "muted-foreground" } } },
+					if mail.spamsieve_score then ui.text { "Score " .. mail.spamsieve_score, size = "small", tone = "muted" } else nil,
 				},
 			}
 		end,
@@ -737,8 +738,10 @@ return mod {
 			{ label = "Mark Entire Thread Read", msg = { action = "thread_read" } },
 			{ label = "Mark Entire Thread Unread", msg = { action = "thread_unread" } },
 			"-",
-			{ label = "Mark as Junk", msg = { action = "junk_messages" }, shortcut = "secondary-shift-j" },
+			{ label = "Report Junk", msg = { action = "junk_messages" }, shortcut = "secondary-shift-j" },
 			{ label = "Mark as Not Junk (Move Out of Junk)", msg = { action = "not_junk_messages" }, shortcut = "secondary-alt-shift-j" },
+			{ label = "Evaluate with SpamSieve", msg = { action = "spamsieve_evaluate" } },
+			{ label = "Recompute SpamSieve Score", msg = { action = "spamsieve_rescore" } },
 			{ label = "Mute Thread", msg = { action = "mute_thread" }, shortcut = "secondary-ctrl-m" },
 			{ label = "Unmute Thread", msg = { action = "unmute_thread" } },
 			"-",
@@ -773,7 +776,7 @@ return mod {
 			if type(msg) == "table" and msg.action then
 				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
 				if mapped then return state, { { to = "provider:mail", msg = { action = mapped, value = msg.value } } } end
-				if ({ archive_messages = true, trash_messages = true, star = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true, junk_messages = true, not_junk_messages = true, mute_thread = true, unmute_thread = true })[msg.action] then return state end
+				if ({ archive_messages = true, trash_messages = true, star = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true, junk_messages = true, not_junk_messages = true, spamsieve_evaluate = true, spamsieve_rescore = true, mute_thread = true, unmute_thread = true })[msg.action] then return state end
 			elseif COMPOSE_FROM_MESSAGE[msg] or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
 		end
 		if msg == "compose" or COMPOSE_FROM_MESSAGE[msg] then
@@ -1340,6 +1343,7 @@ return mod {
 				ui.column { class = "reader-head", gap = "none", shrink = false,
 					header_field("From", selected.summary.sender .. " <" .. selected.summary.address .. ">"),
 					header_field("Subject", selected.summary.subject),
+					if mail.spamsieve_score ~= nil then header_field("SpamSieve score", tostring(mail.spamsieve_score)) else nil,
 					header_field(if mail.date_header then "Date" else "Sort date", selected.summary.date_label),
 					if mail.received_date and mail.received_date ~= "" then header_field("Received", mail.received_date) else nil,
 					table.unpack(reader_fields(mail, selected)),
@@ -1498,7 +1502,7 @@ return mod {
 			}
 		end
 		local alerts = ui.column { gap = "none", shrink = false,
-			if showing_calendar and cal_state.error and cal_state.error ~= "" then ui.text { cal_state.error, class = "error" } elseif mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } else nil,
+			if showing_calendar and cal_state.error and cal_state.error ~= "" then ui.text { cal_state.error, class = "error" } elseif mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } elseif mail.spamsieve_error and (mail.spamsieve or {}).enabled then ui.text { "SpamSieve paused · see Settings → Junk Mail", class = "error" } else nil,
 			if state.pane ~= "calendars" and not outgoing and (mail.checked_count or 0) > 0 then ui.row { height = 30, shrink = false, padding = "small", align = "center",
 				ui.text { tostring(mail.checked_count) .. " message(s) checked · thread rows select only their representative", tone = "accent" },
 				ui.spacer {}, action("Clear selection", "clear_selection"),

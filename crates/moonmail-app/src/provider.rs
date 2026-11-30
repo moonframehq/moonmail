@@ -61,6 +61,8 @@ mod navigation_tests;
 mod outbox;
 #[path = "provider_outside.rs"]
 mod outside;
+#[path = "provider_spamsieve.rs"]
+mod spamsieve;
 pub(crate) use outside::AGENT_ACTIONS;
 #[path = "provider_partitions.rs"]
 mod partitions;
@@ -162,6 +164,7 @@ pub struct Mail {
     job: Option<Receiver<Event>>,
     calendar_slot: CalendarSlot,
     cached_snapshot: Option<serde_json::Value>,
+    spamsieve: spamsieve::Filter,
     last_slow_tick: Option<std::time::Instant>,
     last_calendar_mail_publish: Option<std::time::Instant>,
     deferred_mail_refresh: bool,
@@ -263,6 +266,7 @@ impl Mail {
             job: None,
             calendar_slot,
             cached_snapshot: None,
+            spamsieve: Default::default(),
             last_slow_tick: None,
             last_calendar_mail_publish: None,
             deferred_mail_refresh: false,
@@ -1103,6 +1107,14 @@ impl Mail {
         snapshot["remote_images"] = self
             .image_state
             .notice(&self.reader_links.image_urls, self.demo);
+        if !self.reader_links.image_urls.is_empty()
+            && self.selected.is_some()
+            && self.selected_image_policy()?.0
+        {
+            snapshot["remote_images"]["can_load"] = json!(false);
+            snapshot["remote_images"]["status"] =
+                json!("Remote images blocked for junk and deleted mail");
+        }
         snapshot["reader_images"] = json!(self.reader_images);
         self.reader_view_snapshot(&mut snapshot);
         laps.lap("reader view");
@@ -1167,6 +1179,24 @@ impl Mail {
                 self.outline_rows(summary.id, &children.rows, &mut rows)?;
             }
         }
+        if self
+            .preferences
+            .columns
+            .0
+            .iter()
+            .any(|c| c.visible && c.field == crate::columns::Field::SpamsieveScore)
+        {
+            let ids = rows
+                .iter()
+                .filter_map(|r| r["id"].as_u64().map(MessageId))
+                .collect::<Vec<_>>();
+            let scores = self.archive()?.spamsieve_scores(&ids)?;
+            for row in &mut rows {
+                if let Some(score) = row["id"].as_u64().and_then(|id| scores.get(&MessageId(id))) {
+                    row["spamsieve_score"] = json!(score.to_string());
+                }
+            }
+        }
         let now = chrono::Local::now().fixed_offset();
         for row in &mut rows {
             row["checked"] = json!(
@@ -1185,6 +1215,7 @@ impl Mail {
 
     fn publish(&mut self, host: &Handle) -> Result<()> {
         let mut laps = crate::perf::Laps::new("publish");
+        self.refresh_image_policy()?;
         self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         self.push_sync_slice();
         let snapshot = self.snapshot()?;
@@ -1395,8 +1426,19 @@ impl Mail {
             | "mailing_lists"
             | "mailbox_style"
             | "unread_badges" => self.handle_mailbox(&action, &message)?,
-            "junk_messages" | "not_junk_messages" | "mute_thread" | "unmute_thread"
-            | "mute_archive" => self.handle_junk(&action, &message)?,
+            "spamsieve_evaluate" | "spamsieve_rescore" => {
+                anyhow::ensure!(cfg!(target_os = "macos"), "SpamSieve requires macOS");
+                let ids = self.move_selection();
+                let source = self.query.mailbox;
+                let score_only = action == "spamsieve_rescore";
+                self.write_high("spamsieve_evaluate", move |a| {
+                    a.evaluate_spamsieve(&ids, source, score_only)
+                })?;
+                self.status = "Queued for SpamSieve".into();
+            },
+            "spamsieve_settings" => self.configure_spamsieve(&message)?,
+            "junk_report_folder" | "junk_messages" | "not_junk_messages" | "mute_thread"
+            | "unmute_thread" | "mute_archive" => self.handle_junk(&action, &message)?,
             "history_back" | "history_forward" => return self.go_history(action == "history_back"),
             "toolbar_edit" => self.edit_toolbar(&message)?,
             "confirm_empty_folder" | "confirm_delete_message" => {
@@ -1873,6 +1915,10 @@ impl Mail {
                         name => serde_json::from_value(json!(name))
                             .context("Unknown reader renderer")?,
                     },
+                    trusted_remote_images: message
+                        .get("trusted_remote_images")
+                        .and_then(Data::as_bool)
+                        .unwrap_or(self.preferences.trusted_remote_images),
                     load_remote_images: message
                         .get("load_remote_images")
                         .and_then(Data::as_bool)
@@ -1911,7 +1957,9 @@ impl Mail {
                 settings.apply_fonts(&self.font_config)?;
                 settings.save(&self.root)?;
 
-                if self.preferences.load_remote_images && !settings.load_remote_images {
+                if (self.preferences.load_remote_images && !settings.load_remote_images)
+                    || (self.preferences.trusted_remote_images && !settings.trusted_remote_images)
+                {
                     self.image_state.clear_remote();
                 }
                 self.query.threaded = settings.threaded;
@@ -2150,6 +2198,7 @@ impl Mail {
         let handle = writer.handle();
         let archive = Archive::open_read_only_searchable(&self.root)?;
         self.preferences = crate::fonts::Preferences::load(&self.root)?;
+        self.spamsieve.enabled = archive.spamsieve_settings()?.enabled;
 
         self.query.threaded = self.preferences.threaded;
         self.index = Some(crate::local::open_index_with_writer(&self.root, &handle)?);
@@ -2484,6 +2533,10 @@ impl Native for Mail {
             }
         }
         if run_slow {
+            other_changed |= self.poll_spamsieve().unwrap_or_else(|e| {
+                self.spamsieve.error = Some(format!("{e:#}"));
+                true
+            });
             match self.poll_workers() {
                 Ok(true) => {
                     sync_changed = true;
