@@ -43,6 +43,7 @@ impl Mail {
             self.set_search(saved.source, Some(predicate), true)?;
             self.active_saved_search = Some(id);
             self.partition_panel = true;
+            self.ensure_prepared_search()?;
             return Ok(());
         }
         anyhow::ensure!(
@@ -51,6 +52,7 @@ impl Mail {
                 && text("key") == self.partition_key(id)?,
             "Partition source changed; reopen its groups"
         );
+        self.ensure_prepared_search()?;
         match action {
             "partition_field" => {
                 let field = if text("field") == "none" {

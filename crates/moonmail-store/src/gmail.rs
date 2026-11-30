@@ -38,6 +38,43 @@ impl Archive {
         Ok(missing)
     }
 
+    /// Link Gmail messages that already exist locally in another folder,
+    /// guarding directly against `mailboxes.inventory_generation` instead of
+    /// shared connection-local `TEMP` state so concurrent account syncs on a
+    /// shared `ArchiveWriter` never interfere with each other.
+    pub fn link_cached_messages_for_generation(
+        &mut self,
+        mailbox: i64,
+        epoch: u32,
+        generation: i64,
+        page: Vec<SyncMessage>,
+    ) -> Result<Vec<SyncMessage>> {
+        if !page.iter().any(|message| message.gmail.is_some()) {
+            return Ok(page);
+        }
+        let tx = self.connection.transaction()?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailboxes
+             WHERE id=?1 AND epoch=?2 AND inventory_generation=?3)",
+            params![mailbox, epoch, generation],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Err(Error::Invalid("Download inventory was superseded"));
+        }
+        let mut missing = Vec::new();
+        for message in page {
+            if let Some(gmail) = &message.gmail
+                && link_occurrence(&tx, mailbox, epoch, &message, gmail)?
+            {
+                continue;
+            }
+            missing.push(message);
+        }
+        tx.commit()?;
+        Ok(missing)
+    }
+
     /// Replace a label intent with a fresh operation ID. One Gmail UID addresses
     /// the message across all labels. Prefer All Mail for a stable source UID.
     pub fn set_gmail_labels(
@@ -186,6 +223,50 @@ pub(crate) fn reconcile(tx: &rusqlite::Transaction<'_>, mailbox: i64, epoch: u32
              SELECT 1 FROM messages other WHERE other.account=m.account AND other.gm_msgid=s.gm_msgid)))
            AND (m.gm_msgid IS NULL OR m.gm_thrid IS NOT s.gm_thrid OR m.gmail_labels IS NOT s.labels)",
         params![mailbox,epoch]
+    )?;
+    Ok(())
+}
+
+pub(crate) fn reconcile_managed(
+    tx: &rusqlite::Transaction<'_>,
+    scan_id: i64,
+    mailbox: i64,
+    epoch: u32,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS gmail_relinks(old_id INTEGER PRIMARY KEY,new_id INTEGER NOT NULL);
+         DELETE FROM gmail_relinks;",
+    )?;
+    let changes = tx.execute(
+        "INSERT INTO gmail_relinks
+         SELECT old.id,known.id FROM occurrences o
+         JOIN managed_sync_inventory s ON s.scan_id=?1 AND s.uid=o.uid
+         JOIN messages old ON old.id=o.message_id
+         JOIN messages known ON known.account=old.account AND known.gm_msgid=s.gm_msgid
+         WHERE o.mailbox_id=?2 AND o.epoch=?3 AND old.gm_msgid IS NULL
+           AND NOT EXISTS(SELECT 1 FROM move_operations op WHERE op.message_id=old.id
+               AND op.state IN ('queued','running','unknown'))",
+        params![scan_id, mailbox, epoch],
+    )?;
+    if changes > 0 {
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
+        for table in ["occurrence_keywords", "occurrences"] {
+            tx.execute(
+                &format!(
+                    "UPDATE {table} AS o SET message_id=r.new_id FROM gmail_relinks r WHERE o.mailbox_id=?1 AND o.message_id=r.old_id"
+                ),
+                [mailbox],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE messages AS m SET gm_msgid=s.gm_msgid,gm_thrid=s.gm_thrid,gmail_labels=s.labels
+         FROM occurrences o JOIN managed_sync_inventory s ON s.scan_id=?1 AND o.uid=s.uid
+         WHERE o.mailbox_id=?2 AND o.epoch=?3 AND o.message_id=m.id AND s.gm_msgid IS NOT NULL
+           AND (m.gm_msgid=s.gm_msgid OR (m.gm_msgid IS NULL AND NOT EXISTS(
+             SELECT 1 FROM messages other WHERE other.account=m.account AND other.gm_msgid=s.gm_msgid)))
+           AND (m.gm_msgid IS NULL OR m.gm_thrid IS NOT s.gm_thrid OR m.gmail_labels IS NOT s.labels)",
+        params![scan_id, mailbox, epoch],
     )?;
     Ok(())
 }

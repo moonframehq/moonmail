@@ -37,7 +37,9 @@ fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(mail)? {
         anyhow::ensure!(Instant::now() < deadline, "background work did not arrive");
-        mail.poll_search_indexer();
+        if mail.poll_search_indexer() {
+            mail.refresh()?;
+        }
         mail.poll_background()?;
         mail.poll_reader()?;
         mail.poll_inspection()?;
@@ -392,7 +394,9 @@ fn interactive_navigation_stays_responsive_under_background_ingest_and_indexing(
             },
         }
         mail.wake_background_workers();
-        mail.poll_search_indexer();
+        if mail.poll_search_indexer() {
+            mail.refresh()?;
+        }
         mail.poll_background()?;
         mail.poll_reader()?;
     }
@@ -457,6 +461,160 @@ fn drop_mail_quits_instantly_with_blocked_network_and_background_workers() -> Re
     assert!(
         elapsed < Duration::from_millis(100),
         "dropping Mail on Cmd-Q took {elapsed:?} (budget < 100 ms)"
+    );
+    Ok(())
+}
+
+#[test]
+fn async_search_navigation_expand_previous_seek_and_partitions_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let mut ids = Vec::new();
+    for uid in 1..=82u32 {
+        let raw = format!(
+            "From: Alice <alice@example.org>\r\nTo: you@example.com\r\nSubject: Invoice {uid}\r\nMessage-ID: <inv-{uid}@example.org>\r\n{}\r\nQuarterly invoice payload {uid}",
+            if uid == 82 {
+                "In-Reply-To: <inv-81@example.org>\r\nReferences: <inv-81@example.org>\r\n"
+            } else {
+                ""
+            }
+        );
+        let blobs = FileBlobs::new(dir.path());
+        let id = archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &blobs,
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: &format!("test:inv:{uid}"),
+                epoch: 1,
+                uid: Some(uid),
+                seen: uid > 5,
+                starred: false,
+                received_at: 1_700_000_000 + i64::from(uid),
+                raw: raw.as_bytes(),
+            },
+        )?;
+        ids.push(id);
+    }
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // Wait for SearchIndexer to index all 82 messages and async search to populate page 1.
+    mail.handle(tests::data(json!({"action":"search","value":"invoice"})))?;
+    wait(&mut mail, |mail| {
+        Ok(mail.page.rows.len() == 75 && mail.page.next.is_some())
+    })?;
+    assert!(
+        mail.prepared_search.is_none(),
+        "async search must not eagerly prepare temp.search_matches on provider:mail"
+    );
+
+    // Next page (still async, prepared_search == None), then previous page (must prepare on demand).
+    mail.handle(tests::data(json!({"action":"next"})))?;
+    wait(&mut mail, |mail| {
+        Ok(!mail.page.rows.is_empty() && mail.page.rows.len() < 75)
+    })?;
+    assert!(mail.prepared_search.is_none());
+    mail.handle(tests::data(json!({"action":"previous"})))?;
+    assert_eq!(mail.page.rows.len(), 75);
+
+    // Clear prepared_search and verify expand prepares on demand.
+    mail.prepared_search = None;
+    let thread_root = mail.page.rows[0].id;
+    mail.handle(tests::data(json!({"action":"expand","id":thread_root.0})))?;
+    let snap = mail.snapshot()?;
+    assert!(snap["error"].as_str().unwrap_or_default().is_empty());
+
+    // Clear prepared_search and verify seek_unread prepares on demand.
+    mail.prepared_search = None;
+    mail.handle(tests::data(json!({"action":"seek_unread","value":"down"})))?;
+    assert!(mail.selected.is_some());
+
+    // Save the search, clear prepared_search, and verify partition_open prepares on demand.
+    let predicate = moonmail_search::parse_query("invoice")?;
+    let saved_id = mail.write_high("test_save_search", move |archive| {
+        archive.save_search("Invoices", "invoice", &predicate)
+    })?;
+    mail.prepared_search = None;
+    mail.handle(tests::data(
+        json!({"action":"partition_open","id":saved_id}),
+    ))?;
+    let key = mail.snapshot()?["partition_key"].clone();
+    mail.prepared_search = None;
+    mail.handle(tests::data(
+        json!({"action":"partition_field","id":saved_id,"key":key,"field":"sender"}),
+    ))?;
+    let partition_snap = mail.snapshot()?;
+    assert!(
+        !partition_snap["partition_page"]["rows"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "partition panel must populate under async search"
+    );
+    Ok(())
+}
+
+#[test]
+fn reply_forward_and_flag_toggles_work_while_async_reader_is_in_flight() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let id = add(
+        &mut archive,
+        dir.path(),
+        inbox,
+        1,
+        "\r\nImportant original body paragraph for quoting",
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // Selecting dispatches to ReaderWorker; `self.selected` starts as a lightweight
+    // placeholder with an empty blob before `poll_reader` delivers the loaded body.
+    mail.select(id, true)?;
+    assert!(
+        mail.selected.as_ref().is_some_and(|d| d.blob.is_empty()),
+        "ReaderWorker selection should leave a lightweight placeholder until polled"
+    );
+
+    // Reply immediately before ReaderWorker completes: must still quote the real body.
+    mail.handle(tests::data(json!({"action":"reply"})))?;
+    let reply_body = mail
+        .draft
+        .as_ref()
+        .map(|d| d.body.clone())
+        .unwrap_or_default();
+    assert!(
+        reply_body.contains("Important original body paragraph for quoting"),
+        "reply created during async reader load lost quoted body: {reply_body:?}"
+    );
+
+    // Toggle star and unread BEFORE ReaderWorker delivers the loaded message.
+    mail.handle(tests::data(json!({"action":"star"})))?;
+    mail.handle(tests::data(json!({"action":"unread"})))?;
+    assert!(mail.selected.as_ref().is_some_and(|d| d.summary.starred));
+    assert!(mail.selected.as_ref().is_some_and(|d| d.summary.unread));
+
+    // Wait for ReaderWorker reply to be applied via `poll_reader`.
+    wait(&mut mail, |mail| {
+        Ok(mail.selected.as_ref().is_some_and(|d| !d.blob.is_empty()))
+    })?;
+    let selected = mail.selected.as_ref().context("selected message missing")?;
+    assert!(
+        selected.summary.starred,
+        "async reader completion must not overwrite newer starred flag"
+    );
+    assert!(
+        selected.summary.unread,
+        "async reader completion must not overwrite newer unread flag"
     );
     Ok(())
 }

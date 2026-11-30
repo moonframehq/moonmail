@@ -274,11 +274,11 @@ impl Mail {
             },
             None => bail!("Missing message ID"),
         };
-        let detail = self
-            .selected
-            .as_ref()
-            .filter(|detail| detail.summary.id == id)
-            .context("This reader action belongs to a different message")?;
+        let detail = self.loaded_selected()?;
+        anyhow::ensure!(
+            detail.summary.id == id,
+            "This reader action belongs to a different message"
+        );
         match action {
             "reader_source" => {
                 let current = self.view.source.as_ref().map(|(kind, _)| *kind);

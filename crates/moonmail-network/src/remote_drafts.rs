@@ -120,7 +120,7 @@ pub(crate) fn sync<I: IncomingMail>(
     let attachments = blobs.draft_attachments();
     let identities = store.reader().identities(account)?;
     let mut first_error = None;
-    {
+    if !store.is_managed() {
         let account = account.to_owned();
         let folder = folder.to_owned();
         store.write_low("retire_missing_drafts", move |archive| {

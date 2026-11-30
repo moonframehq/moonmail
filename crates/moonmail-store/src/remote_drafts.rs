@@ -120,7 +120,52 @@ impl Archive {
         tx.commit()?;
         Ok(())
     }
+}
 
+pub(crate) fn retire_missing_drafts_managed(
+    tx: &rusqlite::Transaction<'_>,
+    scan_id: i64,
+    mailbox: i64,
+    kind: crate::InventoryKind,
+) -> Result<()> {
+    let Some((account, folder)): Option<(String, String)> = tx
+        .query_row(
+            "SELECT account,name FROM mailboxes WHERE id=?1",
+            [mailbox],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let (base_upper, mode) = match kind {
+        crate::InventoryKind::Full => (0u32, "full"),
+        crate::InventoryKind::Membership(base) => (base.upper, "membership"),
+        crate::InventoryKind::Vanished(base) => (base.upper, "vanished"),
+    };
+    tx.execute(
+        "UPDATE drafts
+             SET remote_uid=NULL
+             WHERE account=?1
+             AND remote_mailbox=?2
+             AND EXISTS(SELECT 1
+             FROM managed_sync_scope c
+             WHERE c.scan_id=?4 AND c.mailbox=?3 AND (c.epoch<>remote_epoch
+             OR (remote_uid<=c.upper_uid
+             AND CASE WHEN ?5='full' OR remote_uid>?6 THEN
+                 NOT EXISTS(SELECT 1 FROM managed_sync_inventory s WHERE s.scan_id=?4 AND s.uid=remote_uid)
+             WHEN ?5='membership' THEN NOT EXISTS(SELECT 1 FROM managed_sync_live s WHERE s.scan_id=?4 AND s.uid=remote_uid)
+             ELSE EXISTS(SELECT 1 FROM managed_sync_vanished s WHERE s.scan_id=?4 AND remote_uid BETWEEN s.lo AND s.hi) END)))",
+        params![account, folder, mailbox, scan_id, mode, base_upper],
+    )?;
+    tx.execute(
+        "DELETE FROM drafts WHERE account=?1 AND remote_mailbox=?2 AND remote_uid IS NULL AND dirty=0",
+        params![account, folder],
+    )?;
+    Ok(())
+}
+
+impl Archive {
     pub fn retry_draft_upload(&self, message_id: &str) -> Result<()> {
         self.connection.execute(
             "DELETE FROM draft_uploads WHERE message_id=?1",

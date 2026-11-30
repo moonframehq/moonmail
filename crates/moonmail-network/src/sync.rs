@@ -161,7 +161,7 @@ fn synchronize_prioritized<I: IncomingMail>(
             account,
             store,
             blobs,
-            &folder.name,
+            (&folder.name, drafts == Some(mailbox)),
             &mut progress,
             cancelled,
         )?;
@@ -210,12 +210,20 @@ pub(crate) fn sync_folder<I: IncomingMail>(
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
-    folder: &str,
+    (folder, retire_drafts): (&str, bool),
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
 ) -> std::result::Result<(usize, u32), SyncError<I::Error>> {
     if store.is_managed() {
-        return sync_folder_managed(incoming, account, store, blobs, folder, progress, cancelled);
+        return sync_folder_managed(
+            incoming,
+            account,
+            store,
+            blobs,
+            (folder, retire_drafts),
+            progress,
+            cancelled,
+        );
     }
     let Some(archive) = store.direct_mut() else {
         return Err(SyncError::Store(moonmail_store::Error::Invalid(
@@ -301,7 +309,7 @@ fn sync_folder_managed<I: IncomingMail>(
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
-    folder: &str,
+    (folder, retire_drafts): (&str, bool),
     mut progress: impl FnMut(String),
     cancelled: impl Fn() -> bool,
 ) -> std::result::Result<(usize, u32), SyncError<I::Error>> {
@@ -356,36 +364,95 @@ fn sync_folder_managed<I: IncomingMail>(
     let (epoch, modseq, generation, missing_messages) = match outcome {
         ScanOutcome::Unchanged(base) => return Ok((0, base.epoch)),
         ScanOutcome::Complete { kind, modseq } => {
-            store.write_low("sync_merge_inventory", move |archive| {
-                archive.begin_mailbox_inventory_with_base(mailbox, base_generation)?;
-                for chunk in &chunks {
+            // Stage in bounded 250-row `write_low` tasks keyed by an isolated
+            // `scan_id` so `write_high` user clicks preempt between slices and
+            // concurrent account syncs never collide on shared TEMP tables.
+            const STAGE_SLICE: usize = 250;
+            let scan_id = store.write_low("sync_begin_scan", move |archive| {
+                archive.begin_managed_sync_scan(mailbox, base_generation)
+            })?;
+            let mut scanned_metadata = Vec::new();
+            let staged: std::result::Result<(u32, i64), SyncError<I::Error>> = (|| {
+                for chunk in chunks {
+                    check_cancel(&cancelled)?;
                     match chunk {
                         OwnedInventoryBatch::Metadata(epoch, upper, rows) => {
-                            archive.stage_sync_inventory(*epoch, *upper, rows)?;
+                            if rows.is_empty() {
+                                store.write_low("sync_stage_inventory", move |archive| {
+                                    archive.stage_managed_sync_inventory(scan_id, epoch, upper, &[])
+                                })?;
+                            } else {
+                                scanned_metadata.extend(rows.iter().cloned());
+                                for slice in rows.chunks(STAGE_SLICE) {
+                                    check_cancel(&cancelled)?;
+                                    let slice = slice.to_vec();
+                                    store.write_low("sync_stage_inventory", move |archive| {
+                                        archive.stage_managed_sync_inventory(
+                                            scan_id, epoch, upper, &slice,
+                                        )
+                                    })?;
+                                }
+                            }
                         },
                         OwnedInventoryBatch::Live(epoch, upper, uids) => {
-                            archive.stage_sync_live(*epoch, *upper, uids)?;
+                            if uids.is_empty() {
+                                store.write_low("sync_stage_live", move |archive| {
+                                    archive.stage_managed_sync_live(scan_id, epoch, upper, &[])
+                                })?;
+                            } else {
+                                for slice in uids.chunks(STAGE_SLICE) {
+                                    check_cancel(&cancelled)?;
+                                    let slice = slice.to_vec();
+                                    store.write_low("sync_stage_live", move |archive| {
+                                        archive
+                                            .stage_managed_sync_live(scan_id, epoch, upper, &slice)
+                                    })?;
+                                }
+                            }
                         },
                         OwnedInventoryBatch::Flags(epoch, upper, flags) => {
-                            archive.stage_sync_flags(*epoch, *upper, flags)?;
+                            if flags.is_empty() {
+                                store.write_low("sync_stage_flags", move |archive| {
+                                    archive.stage_managed_sync_flags(scan_id, epoch, upper, &[])
+                                })?;
+                            } else {
+                                for slice in flags.chunks(STAGE_SLICE) {
+                                    check_cancel(&cancelled)?;
+                                    let slice = slice.to_vec();
+                                    store.write_low("sync_stage_flags", move |archive| {
+                                        archive
+                                            .stage_managed_sync_flags(scan_id, epoch, upper, &slice)
+                                    })?;
+                                }
+                            }
                         },
                         OwnedInventoryBatch::Vanished(epoch, upper, lo, hi) => {
-                            archive.stage_sync_vanished(*epoch, *upper, *lo, *hi)?;
+                            store.write_low("sync_stage_vanished", move |archive| {
+                                archive.stage_managed_sync_vanished(scan_id, epoch, upper, lo, hi)
+                            })?;
                         },
                     }
                 }
-                let epoch = archive.merge_sync_inventory(mailbox, kind)?;
-                let generation = archive.mailbox_inventory_generation(mailbox)?;
-                let mut all_missing = Vec::new();
-                let mut before = u64::from(u32::MAX) + 1;
-                loop {
-                    let page = archive.missing_sync_messages(before)?;
-                    let Some(last) = page.last() else { break };
-                    before = u64::from(last.uid);
-                    all_missing.extend(page);
-                }
-                Ok((epoch, modseq, generation, all_missing))
-            })?
+                check_cancel(&cancelled)?;
+                Ok(store.write_low("sync_merge_inventory", move |archive| {
+                    archive.merge_managed_sync_scan(scan_id, mailbox, kind, retire_drafts)
+                })?)
+            })();
+            let (epoch, generation) = match staged {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = store.write_low("sync_discard_scan", move |archive| {
+                        archive.discard_managed_sync_scan(scan_id)
+                    });
+                    return Err(error);
+                },
+            };
+            // Compute missing messages off the writer thread on the read-only handle.
+            let missing =
+                store
+                    .reader()
+                    .filter_missing_sync_messages(mailbox, epoch, &scanned_metadata)?;
+            (epoch, modseq, generation, missing)
         },
     };
     let required_uids: Vec<u32> = missing_messages.iter().map(|m| m.uid).collect();
@@ -393,7 +460,7 @@ fn sync_folder_managed<I: IncomingMail>(
         check_cancel(&cancelled)?;
         let chunk_owned = chunk.to_vec();
         let messages = store.write_low("sync_link_cached", move |archive| {
-            archive.link_cached_messages(mailbox, epoch, chunk_owned)
+            archive.link_cached_messages_for_generation(mailbox, epoch, generation, chunk_owned)
         })?;
         let mut remaining = messages.as_slice();
         while let Some(first) = remaining.first() {

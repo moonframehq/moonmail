@@ -422,7 +422,7 @@ impl Control {
                             account,
                             &mut store,
                             &moonmail_store::FileBlobs::new(root),
-                            &inbox,
+                            (&inbox, false),
                             |_| {},
                             || self.command() != NONE,
                         ) {

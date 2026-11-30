@@ -30,8 +30,8 @@ impl Mail {
         self.partition_selection = None;
         self.partition_after = None;
         self.partition_panel = false;
-        self.prepared_search = if self.background.is_none() {
-            Some(source.clone())
+        self.prepared_search = if self.background.is_none() && parsed.is_some() {
+            Some((source.clone(), self.saved_predicate.clone()))
         } else {
             None
         };

@@ -1,7 +1,10 @@
 use {
     moonmail_core::MailRepository,
     moonmail_mime::StalwartParser,
-    moonmail_store::{Archive, ArchiveWriter, FileBlobs, IncomingMessage, StoredMime},
+    moonmail_store::{
+        Archive, ArchiveWriter, Draft, FileBlobs, GmailMetadata, IncomingMessage, InventoryKind,
+        StoredMime, SyncMessage,
+    },
     std::{
         sync::{
             Arc, Mutex,
@@ -317,5 +320,185 @@ fn shutdown_fast_drops_queued_low_work_and_never_blocks_on_active_readers() -> R
         let _ = t.join();
     }
     drop(reader);
+    Ok(())
+}
+
+#[test]
+fn managed_sync_scans_isolate_interleaved_accounts_and_gmail_linking() -> Result {
+    let dir = tempfile::tempdir()?;
+    let writer = ArchiveWriter::start(dir.path())?;
+    let handle = writer.handle();
+    let gmail_inbox = handle.write_high(|archive| archive.mailbox("alice@gmail.com", "INBOX"))?;
+    let gmail_all =
+        handle.write_high(|archive| archive.mailbox("alice@gmail.com", "[Gmail]/All Mail"))?;
+    let bob_inbox = handle.write_high(|archive| archive.mailbox("bob@example.org", "INBOX"))?;
+    let bob_drafts = handle.write_high(|archive| archive.mailbox("bob@example.org", "Drafts"))?;
+
+    // Seed one Gmail message in All Mail with gm_msgid=777 so INBOX can link it
+    // via `link_cached_messages_for_generation` without re-downloading.
+    let parser = StalwartParser::default();
+    let blobs = FileBlobs::new(dir.path());
+    let stored = StoredMime::prepare(
+        &parser,
+        &blobs,
+        b"From: Sender <sender@example.org>\r\nTo: alice@gmail.com\r\nSubject: Cached Gmail\r\n\r\nCached body",
+    )?;
+    let gmail_meta = GmailMetadata {
+        msgid: 777,
+        thrid: 888,
+        labels: vec!["\\Inbox".into()],
+    };
+    let gm_seed = gmail_meta.clone();
+    handle.write_high(move |archive| {
+        let all_base = archive.mailbox_inventory_base(gmail_all)?.0;
+        let scan_all = archive.begin_managed_sync_scan(gmail_all, all_base)?;
+        archive.stage_managed_sync_inventory(
+            scan_all,
+            1,
+            10,
+            &[SyncMessage {
+                uid: 10,
+                seen: false,
+                starred: false,
+                size: 128,
+                received_at: 1_700_000_000,
+                keywords: Vec::new(),
+                gmail: Some(gm_seed.clone()),
+            }],
+        )?;
+        let (_, all_gen) =
+            archive.merge_managed_sync_scan(scan_all, gmail_all, InventoryKind::Full, false)?;
+        archive.ingest_stored_for_generation(
+            IncomingMessage {
+                account: "alice@gmail.com",
+                mailbox: gmail_all,
+                origin: "imap:gmail:777",
+                epoch: 1,
+                uid: Some(10),
+                seen: false,
+                starred: false,
+                received_at: 1_700_000_000,
+                raw: stored,
+            },
+            &[],
+            Some(&gm_seed),
+            all_gen,
+        )?;
+        Ok(())
+    })?;
+
+    // Seed two clean remote drafts for Bob (UID 1 stays on server, UID 2 vanished).
+    handle.write_high(move |archive| {
+        for (id, uid) in [("keep-draft", 1u32), ("gone-draft", 2u32)] {
+            let draft = Draft {
+                id: id.into(),
+                account: "bob@example.org".into(),
+                subject: id.into(),
+                ..Draft::default()
+            };
+            archive.import_remote_draft(&draft, "Drafts", 1, uid)?;
+        }
+        Ok(())
+    })?;
+
+    // Interleave Account A (Gmail INBOX) and Account B (Bob INBOX & Drafts) scans
+    // on the shared ArchiveWriter connection.
+    let reader = Archive::open_read_only(dir.path())?;
+    let (a_base_gen, _) = reader.mailbox_inventory_base(gmail_inbox)?;
+    let (b_base_gen, _) = reader.mailbox_inventory_base(bob_inbox)?;
+    let (d_base_gen, _) = reader.mailbox_inventory_base(bob_drafts)?;
+
+    let scan_a = handle.write_low(move |a| a.begin_managed_sync_scan(gmail_inbox, a_base_gen))?;
+    let scan_b = handle.write_low(move |a| a.begin_managed_sync_scan(bob_inbox, b_base_gen))?;
+    let scan_d = handle.write_low(move |a| a.begin_managed_sync_scan(bob_drafts, d_base_gen))?;
+
+    let msg_a1 = SyncMessage {
+        uid: 1,
+        seen: false,
+        starred: false,
+        size: 128,
+        received_at: 1_700_000_000,
+        keywords: Vec::new(),
+        gmail: Some(gmail_meta.clone()),
+    };
+    let msg_a2 = SyncMessage {
+        uid: 2,
+        seen: true,
+        starred: true,
+        size: 256,
+        received_at: 1_700_000_010,
+        keywords: Vec::new(),
+        gmail: None,
+    };
+    let msg_b1 = SyncMessage {
+        uid: 50,
+        seen: false,
+        starred: false,
+        size: 64,
+        received_at: 1_700_000_020,
+        keywords: Vec::new(),
+        gmail: None,
+    };
+    let draft_keep = SyncMessage {
+        uid: 1,
+        seen: true,
+        starred: false,
+        size: 64,
+        received_at: 1_700_000_030,
+        keywords: Vec::new(),
+        gmail: None,
+    };
+
+    // Stage A chunk 1, then B chunk + merge, then A chunk 2 + merge, then Bob Drafts + merge.
+    let a1_clone = msg_a1.clone();
+    handle.write_low(move |a| a.stage_managed_sync_inventory(scan_a, 1, 2, &[a1_clone]))?;
+    let b1_clone = msg_b1.clone();
+    handle.write_low(move |a| a.stage_managed_sync_inventory(scan_b, 1, 50, &[b1_clone]))?;
+    let (b_epoch, _b_gen) = handle.write_low(move |a| {
+        a.merge_managed_sync_scan(scan_b, bob_inbox, InventoryKind::Full, false)
+    })?;
+    assert_eq!(b_epoch, 1);
+
+    let a2_clone = msg_a2.clone();
+    handle.write_low(move |a| a.stage_managed_sync_inventory(scan_a, 1, 2, &[a2_clone]))?;
+    let (a_epoch, a_gen) = handle.write_low(move |a| {
+        a.merge_managed_sync_scan(scan_a, gmail_inbox, InventoryKind::Full, false)
+    })?;
+    assert_eq!(a_epoch, 1);
+
+    // Interleave Bob's Drafts scan & merge right before Alice links her cached Gmail messages.
+    handle.write_low(move |a| a.stage_managed_sync_inventory(scan_d, 1, 2, &[draft_keep]))?;
+    let (d_epoch, _) = handle.write_low(move |a| {
+        a.merge_managed_sync_scan(scan_d, bob_drafts, InventoryKind::Full, true)
+    })?;
+    assert_eq!(d_epoch, 1);
+
+    // Bob's missing remote draft (UID 2) was retired atomically while UID 1 survived.
+    let drafts = reader.drafts(None, 10)?;
+    assert_eq!(drafts.rows.len(), 1);
+    assert_eq!(drafts.rows[0].id, "keep-draft");
+
+    // Off-writer missing filter sees both UIDs in newest-first order.
+    let missing = reader.filter_missing_sync_messages(
+        gmail_inbox,
+        a_epoch,
+        &[msg_a1.clone(), msg_a2.clone()],
+    )?;
+    assert_eq!(
+        missing.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+
+    // Alice's Gmail cached-message linking succeeds despite Bob's intervening scans!
+    let remaining = handle.write_low(move |a| {
+        a.link_cached_messages_for_generation(gmail_inbox, a_epoch, a_gen, missing)
+    })?;
+    assert_eq!(
+        remaining.iter().map(|m| m.uid).collect::<Vec<_>>(),
+        vec![2],
+        "UID 1 must link to cached gm_msgid=777, leaving only UID 2 to fetch"
+    );
+
+    writer.shutdown();
     Ok(())
 }

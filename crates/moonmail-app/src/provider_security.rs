@@ -237,8 +237,8 @@ impl Mail {
                 // the selected one.
                 let id = message.get("message").and_then(Data::as_i64);
                 let detail = self
-                    .selected
-                    .clone()
+                    .loaded_selected()
+                    .ok()
                     .filter(|detail| id.is_none_or(|id| detail.summary.id.0 == id as u64))
                     .context("Select this message before decrypting it")?;
                 anyhow::ensure!(

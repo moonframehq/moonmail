@@ -122,7 +122,7 @@ pub struct Mail {
     partition_after: Option<String>,
     partition_panel: bool,
     people: Vec<moonmail_store::Correspondent>,
-    prepared_search: Option<String>,
+    prepared_search: Option<(String, Option<moonmail_core::MailPredicate>)>,
     page: MailPage,
     collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
@@ -312,6 +312,51 @@ impl Mail {
         self.archive.as_ref().context("Archive is starting")
     }
 
+    /// Return the fully loaded detail for the currently selected message.
+    ///
+    /// When `ReaderWorker` is active, `self.selected` initially holds a
+    /// lightweight placeholder (`blob.is_empty()`) so clicks never block on
+    /// blob/MIME/HTML work. Body-dependent actions (Reply, Forward, Raw/HTML
+    /// source, Zoom) call this helper so they always receive the real message
+    /// text, HTML, and blob instead of an empty placeholder.
+    pub(super) fn loaded_selected(&self) -> Result<MailDetail> {
+        let detail = self.selected.as_ref().context("Select a message")?;
+        if !detail.blob.is_empty() {
+            return Ok(detail.clone());
+        }
+        Ok(self.archive()?.detail(detail.summary.id)?)
+    }
+
+    /// Ensure `self.archive`'s connection-local `temp.search_matches` table is
+    /// populated for the active search/saved-search predicate.
+    ///
+    /// Interactive search pages run off-thread on `moonmail-search-reader`, but
+    /// secondary navigation queries (`previous_page`, `seek_message`, expanded
+    /// thread pages, and saved-search `partition_page`) read from `self.archive`
+    /// and call this helper on demand.
+    pub(super) fn ensure_prepared_search(&mut self) -> Result<()> {
+        if !self.query.search_matches || self.search.trim().is_empty() {
+            return Ok(());
+        }
+        let key = (self.search.clone(), self.saved_predicate.clone());
+        if self.prepared_search.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let predicate = match &self.saved_predicate {
+            Some(predicate) => predicate.clone(),
+            None => moonmail_search::parse_query(&self.search)?,
+        };
+        self.archive
+            .as_mut()
+            .context("Archive is starting")?
+            .prepare_predicate(
+                self.index.as_ref().context("Index is starting")?,
+                &predicate,
+            )?;
+        self.prepared_search = Some(key);
+        Ok(())
+    }
+
     pub(super) fn writer_handle(&self) -> Result<ArchiveWriterHandle> {
         self.writer_handle
             .clone()
@@ -381,25 +426,25 @@ impl Mail {
         }
         if self.search.trim().is_empty() {
             self.query.search_matches = false;
+            if let Some(worker) = &self.background {
+                self.search_generation = self.search_generation.wrapping_add(1);
+                worker.cancel_search(self.search_generation);
+            }
         } else {
             let predicate = match &self.saved_predicate {
                 Some(predicate) => predicate.clone(),
                 None => moonmail_search::parse_query(&self.search)?,
             };
             self.query.search_matches = true;
-            if self.background.is_some() {
+            let key = (self.search.clone(), self.saved_predicate.clone());
+            if self.background.is_some() && self.prepared_search.as_ref() != Some(&key) {
                 return self.dispatch_async_search(predicate, false);
             }
-            if self.prepared_search.as_deref() != Some(&self.search) {
-                self.archive
-                    .as_mut()
-                    .context("Archive is starting")?
-                    .prepare_predicate(
-                        self.index.as_ref().context("Index is starting")?,
-                        &predicate,
-                    )?;
-                self.prepared_search = Some(self.search.clone());
+            if let Some(worker) = &self.background {
+                self.search_generation = self.search_generation.wrapping_add(1);
+                worker.cancel_search(self.search_generation);
             }
+            self.ensure_prepared_search()?;
         }
         let start = std::time::Instant::now();
         self.page = self.archive()?.page(&self.query, 75)?;
@@ -415,6 +460,9 @@ impl Mail {
         predicate: moonmail_core::MailPredicate,
         retarget_reader: bool,
     ) -> Result<()> {
+        if !self.expanded.is_empty() || self.partition_panel {
+            self.ensure_prepared_search()?;
+        }
         if let Some(worker) = &self.background {
             self.search_generation = self.search_generation.wrapping_add(1);
             let request = background::SearchRequest {
@@ -540,6 +588,9 @@ impl Mail {
                             self.apply_search_scope(scope);
                             self.expanded
                                 .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
+                            if !self.expanded.is_empty() || self.partition_panel {
+                                self.ensure_prepared_search()?;
+                            }
                             if retarget_reader {
                                 self.retarget_reader();
                             }
@@ -577,9 +628,21 @@ impl Mail {
             }
             changed = true;
             match reply.result {
-                Ok(loaded) => {
+                Ok(mut loaded) => {
                     let id = loaded.detail.summary.id;
+                    // Refresh live summary before applying so a flag/unread
+                    // mutation made while ReaderWorker was decoding is never
+                    // overwritten by the earlier snapshot.
+                    let Some(fresh_summary) = self.archive()?.live_summary(id)? else {
+                        self.clear_reader();
+                        continue;
+                    };
+                    loaded.detail.summary = fresh_summary;
                     self.apply_inspection(id, loaded.inspection);
+                    // Re-read summary if `apply_inspection` recorded a legacy attachment flag.
+                    if let Some(fresh_summary) = self.archive()?.live_summary(id)? {
+                        loaded.detail.summary = fresh_summary;
+                    }
                     if self.security.view(&loaded.detail).is_none() {
                         self.security.reset();
                     }
@@ -611,6 +674,7 @@ impl Mail {
                         tracing::warn!(error = %error, "security check did not start");
                     }
                     self.selected = Some(loaded.detail);
+                    self.view.set_notice("");
                     self.reader_links = loaded.links;
                     self.auto_load_images();
                     self.reader_images.clear();
@@ -1552,6 +1616,7 @@ impl Mail {
                         .any(|row| row.id == id && row.thread_count > 1)
                         && self.expanded.remove(&id).is_none()
                     {
+                        self.ensure_prepared_search()?;
                         self.expanded.insert(id, None);
                     }
                 }

@@ -124,8 +124,7 @@ impl Mail {
                         }
                     } else {
                         let detail = self
-                            .selected
-                            .as_ref()
+                            .loaded_selected()
                             .context("Select a message to reply to")?;
                         let detail_id = detail.summary.id;
                         let headers = match self.archive()?.cached_reply_headers(detail_id)? {
@@ -157,10 +156,6 @@ impl Mail {
                                 }
                             },
                         };
-                        let detail = self
-                            .selected
-                            .as_ref()
-                            .context("Select a message to reply to")?;
                         let original = self.archive()?.message_account(detail.summary.id)?;
                         let account = if moonmail_network::validate_address(&original).is_ok() {
                             original
@@ -174,10 +169,10 @@ impl Mail {
                             Some(&headers),
                         );
                         let mut draft = if matches!(action, "forward" | "forward_text") {
-                            moonmail_network::compose_forward(detail, &headers, &account)?
+                            moonmail_network::compose_forward(&detail, &headers, &account)?
                         } else {
                             moonmail_network::compose_reply_with_identities(
-                                detail,
+                                &detail,
                                 headers,
                                 &account,
                                 if action == "reply_all" {
