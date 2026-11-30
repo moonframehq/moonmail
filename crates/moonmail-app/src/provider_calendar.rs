@@ -1232,7 +1232,7 @@ fn fetch_remote(
     let key = calendar_key(account.provider, &account.email);
     match account.provider {
         Provider::Google => {
-            let auth = Auth::new(Keychain);
+            let auth = Auth::new(Keychain).with_browser(crate::system_open::browser);
             if matches!(op, Operation::Connect(_)) {
                 auth.authorize_google_calendar(&account.email)?
             }

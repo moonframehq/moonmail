@@ -21,5 +21,15 @@ security-framework-sys.workspace = true
 [dev-dependencies]
 mail-builder.workspace = true
 
+[features]
+default = ["gpg"]
+# OpenPGP through the user's own `gpg --batch`, an external program. Without
+# it, OpenPGP calls report `GpgError::Unavailable`; S/MIME is unaffected.
+gpg = []
+
+[[test]]
+name              = "openpgp"
+required-features = ["gpg"]
+
 [lints]
 workspace = true

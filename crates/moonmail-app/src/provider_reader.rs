@@ -276,7 +276,7 @@ impl Mail {
                     .context("Missing link index")?,
             )?;
             let url = self.reader_link_target(id, index)?;
-            open::that_detached(url)?;
+            crate::system_open::url(&url)?;
         } else {
             let detail = self
                 .selected

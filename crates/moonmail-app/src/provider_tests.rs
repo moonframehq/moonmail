@@ -21,6 +21,21 @@ pub(super) fn data(value: Value) -> Data {
 }
 
 pub(super) fn ui_workspace() -> Result<Workspace> {
+    Ok(Workspace::open(
+        Roots::bundled(
+            toolbox()?,
+            Vec::new(),
+            AppLayer {
+                path: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/app")),
+                keep: vec!["feedback".into()],
+            },
+        ),
+        false,
+    ))
+}
+
+/// Moonframe's toolbox, the components under the app.
+pub(super) fn toolbox() -> Result<PathBuf> {
     // Use the same toolbox components as the running app, located from Cargo
     // metadata rather than a machine-specific checkout path or copied fixtures.
     let metadata = std::process::Command::new("cargo")
@@ -35,23 +50,12 @@ pub(super) fn ui_workspace() -> Result<Workspace> {
         .find(|p| p["name"] == "moonframe")
         .and_then(|p| p["manifest_path"].as_str())
         .context("No Moonframe package")?;
-    let toolbox = PathBuf::from(manifest)
+    Ok(PathBuf::from(manifest)
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
         .context("No toolbox root")?
-        .join("app");
-    Ok(Workspace::open(
-        Roots::bundled(
-            toolbox,
-            Vec::new(),
-            AppLayer {
-                path: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/app")),
-                keep: vec!["feedback".into()],
-            },
-        ),
-        false,
-    ))
+        .join("app"))
 }
 
 #[test]
@@ -149,6 +153,7 @@ fn assistant_sends_only_changed_mail_context() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "assistant")]
 #[test]
 fn assistant_follows_calendar_view_suggestions_and_context() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -1626,6 +1631,7 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "live-maildir")]
 #[test]
 fn connect_live_maildir_from_picker_and_resume_on_launch() -> Result<()> {
     let store = tempfile::tempdir()?;

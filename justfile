@@ -41,6 +41,12 @@ bundle google_client="" identity="-":
 check:
     cargo run --locked -p moonmail-app -- --check --no-user
 
+# The Mac App Store edition: a sandboxed Moonmail.app in target/mas, signed
+# ad hoc unless MAS_APP_IDENTITY is set, and Moonmail.pkg with
+# MAS_INSTALLER_IDENTITY. See docs/app-store.md and scripts/bundle-mas.sh.
+bundle-mas:
+    scripts/bundle-mas.sh
+
 mockup *args:
     cargo run --locked -p moonmail-app --features capture -- mockup {{args}}
 
@@ -101,6 +107,16 @@ format-check:
 ci: format-check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace
+    just ci-mas
+
+# Lint and test the App Store feature set, whose gated code would otherwise
+# never compile in CI, and run its UI check.
+ci-mas:
+    cargo clippy --locked -p moonmail-app --no-default-features --features mas --all-targets -- -D warnings
+    cargo clippy --locked -p moonmail-crypto --no-default-features --all-targets -- -D warnings
+    cargo test --locked -p moonmail-app --no-default-features --features mas
+    cargo test --locked -p moonmail-crypto --no-default-features
+    cargo run --locked -p moonmail-app --no-default-features --features mas -- --check --no-user
 
 bench *args:
     cargo bench --locked -p moonmail-bench --bench backends -- {{args}}

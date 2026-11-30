@@ -6,7 +6,7 @@ local function build(props)
 	local security, selected = props.mail.security or {}, props.selected
 	local label = security.label or ""
 	if security.decrypting then
-		label = "Decrypting… gpg or the keychain may ask for your passphrase"
+		label = if (props.mail.features or {}).openpgp == false then "Decrypting… the keychain may ask for your passphrase" else "Decrypting… gpg or the keychain may ask for your passphrase"
 	elseif security.checking then
 		label = "Checking signature…"
 	elseif security.error and security.error ~= "" then

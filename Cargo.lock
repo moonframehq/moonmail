@@ -1886,6 +1886,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -5207,7 +5208,7 @@ dependencies = [
 [[package]]
 name = "moonframe"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "anstream",
  "anstyle",
@@ -5250,7 +5251,7 @@ dependencies = [
 [[package]]
 name = "moonframe-acp"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "agent-client-protocol-schema",
  "libc",
@@ -5264,7 +5265,7 @@ dependencies = [
 [[package]]
 name = "moonframe-chat"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "moonframe-chat-view",
  "moonframe-core",
@@ -5278,7 +5279,7 @@ dependencies = [
 [[package]]
 name = "moonframe-chat-view"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "serde",
  "sheprd-chat-protocol",
@@ -5287,7 +5288,7 @@ dependencies = [
 [[package]]
 name = "moonframe-core"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -5308,7 +5309,7 @@ dependencies = [
 [[package]]
 name = "moonframe-history"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "tracing",
 ]
@@ -5316,7 +5317,7 @@ dependencies = [
 [[package]]
 name = "moonframe-packages"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "moonframe-core",
  "moonframe-providers",
@@ -5330,7 +5331,7 @@ dependencies = [
 [[package]]
 name = "moonframe-provider"
 version = "0.4.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5340,7 +5341,7 @@ dependencies = [
 [[package]]
 name = "moonframe-providers"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "libc",
  "moonframe-core",
@@ -5355,7 +5356,7 @@ dependencies = [
 [[package]]
 name = "moonframe-store"
 version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=27d7c3be7f13aed2cb51361921bb31fb7d1058d1#27d7c3be7f13aed2cb51361921bb31fb7d1058d1"
 dependencies = [
  "moonframe-core",
  "rusqlite",
@@ -5374,6 +5375,7 @@ dependencies = [
  "chrono",
  "core-text",
  "css-inline",
+ "dispatch2",
  "flate2",
  "fs2",
  "image",
@@ -5387,11 +5389,15 @@ dependencies = [
  "moonmail-network",
  "moonmail-search",
  "moonmail-store",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "open",
  "percent-encoding",
  "reqwest",
  "rpassword",
  "rusqlite",
+ "rust-embed",
  "rustix",
  "serde",
  "serde_json",

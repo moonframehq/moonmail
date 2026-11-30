@@ -59,10 +59,22 @@ local function tool(icon, tip, msg, disabled)
 	return ui.button { icon = icon, tooltip = tip, small = true, variant = "ghost", msg = msg, disabled = disabled }
 end
 
-local protocols = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
+local ALL_PROTOCOLS = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
+
+-- The protocols this build has: OpenPGP needs the user's gpg, which the Mac
+-- App Store build leaves out.
+local function available_protocols(mail)
+	local openpgp = (mail.features or {}).openpgp ~= false
+	local list = {}
+	for _, choice in ALL_PROTOCOLS do
+		if choice.value ~= "openpgp" or openpgp then table.insert(list, choice) end
+	end
+	return list
+end
 
 -- Sign and encrypt before freezing into the Outbox; choices last this session.
 local function security_controls(mail, draft)
+	local protocols = available_protocols(mail)
 	local protection = mail.draft_protection or {}
 	local current = protection.protocol or ""
 	local nextp = protocols[1]
@@ -77,7 +89,7 @@ local function security_controls(mail, draft)
 	end
 	return ui.row { align = "center", gap = "small", shrink = false,
 		ui.button { icon = "shield", label = label, small = true, variant = "ghost", disabled = protection.busy,
-			tooltip = "Switch to " .. nextp.label .. ". S/MIME uses your keychain; OpenPGP uses your gpg keys",
+			tooltip = "Switch to " .. nextp.label .. if #protocols > 2 then ". S/MIME uses your keychain; OpenPGP uses your gpg keys" else ". S/MIME uses your keychain",
 			msg = { action = "draft_protection", id = draft.id, field = "protocol", value = nextp.value }, to = "provider:mail" },
 		if current ~= "" then toggle("Sign", "square-pen", protection.sign, "Sign with your " .. label .. " key") else nil,
 		if current ~= "" then toggle("Encrypt", "lock", protection.encrypt, "Encrypt to every recipient and to you; fails if a key is missing") else nil,

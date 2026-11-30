@@ -20,6 +20,9 @@ use {
 mod account_settings;
 #[path = "provider_accounts.rs"]
 mod accounts;
+#[cfg(test)]
+#[path = "provider_app_store_tests.rs"]
+mod app_store_tests;
 #[path = "provider_attachments.rs"]
 mod attachments;
 #[path = "provider_background.rs"]
@@ -61,6 +64,7 @@ mod navigation_tests;
 mod outbox;
 #[path = "provider_outside.rs"]
 mod outside;
+#[cfg(feature = "assistant")]
 pub(crate) use outside::AGENT_ACTIONS;
 #[path = "provider_partitions.rs"]
 mod partitions;
@@ -166,7 +170,9 @@ pub struct Mail {
     last_calendar_mail_publish: Option<std::time::Instant>,
     deferred_mail_refresh: bool,
     workers: sync::Workers,
+    #[cfg(feature = "live-maildir")]
     maildir: Option<crate::live_maildir::Worker>,
+    #[cfg(feature = "msgvault")]
     msgvault: Option<crate::msgvault::Worker>,
     status: String,
     error: String,
@@ -267,7 +273,9 @@ impl Mail {
             last_calendar_mail_publish: None,
             deferred_mail_refresh: false,
             workers: sync::Workers::default(),
+            #[cfg(feature = "live-maildir")]
             maildir: None,
+            #[cfg(feature = "msgvault")]
             msgvault: None,
             status: "Local mail, at your pace".into(),
             error: String::new(),
@@ -963,6 +971,7 @@ impl Mail {
             "font_families":self.font_families,"font_preview_url":self.font_preview_url,
             "discovery":self.discovery,"discovering":self.discovery_job.is_some(),"discovery_error":self.discovery_error,
         });
+        snapshot["features"] = json!(crate::features::BUILD);
         if !self.calendar_slot.has_provider() {
             self.calendar_slot.with(|cal| {
                 snapshot["calendar"] = json!(cal.view);
@@ -1346,6 +1355,7 @@ impl Mail {
             "people" => self.people = self.archive()?.frequent_correspondents(30)?,
             "partition_open" | "partition_field" | "partition_first" | "partition_next"
             | "partition_choose" => self.handle_partition(&action, &message)?,
+            #[cfg(feature = "assistant")]
             "agent_request" => self.handle_agent_request(&message)?,
             "rule_preview" | "rule_save" | "rule_delete" | "rule_apply" | "rule_first"
             | "rule_next" => self.handle_rule(&action, &message)?,
@@ -2027,6 +2037,7 @@ impl Mail {
                     Ok(())
                 })?;
             },
+            #[cfg(feature = "live-maildir")]
             "maildir_attach" => {
                 let Some(Data::List(paths)) = message.get("paths") else {
                     bail!("Choose a Maildir folder")
@@ -2039,6 +2050,7 @@ impl Mail {
                 })?;
                 self.status = "Connecting live Maildir…".into();
             },
+            #[cfg(feature = "msgvault")]
             "msgvault_remove" => {
                 let account = text("account");
                 let writer = self.writer_handle()?;
@@ -2050,6 +2062,7 @@ impl Mail {
                 })?;
                 self.status = "Removing msgvault account…".into();
             },
+            #[cfg(feature = "msgvault")]
             "msgvault_restore" => {
                 let writer = self.writer_handle()?;
                 self.launch(move |_, _| {
@@ -2089,13 +2102,17 @@ impl Mail {
 }
 
 impl Mail {
+    /// The workers of local sources other programs keep writing, in builds
+    /// that have them.
     fn start_maildir(&mut self) -> Result<()> {
+        #[cfg(feature = "live-maildir")]
         if self.maildir.is_none() && !self.archive()?.maildir_accounts()?.is_empty() {
             self.maildir = Some(crate::live_maildir::Worker::start(
                 self.root.clone(),
                 self.writer_handle()?,
             )?);
         }
+        #[cfg(feature = "msgvault")]
         if self.msgvault.is_none() && !self.archive()?.msgvault_accounts()?.is_empty() {
             self.msgvault = Some(crate::msgvault::Worker::start(
                 self.root.clone(),
@@ -2155,8 +2172,14 @@ impl Drop for Mail {
     ///    WAL checkpoint on `ArchiveWriter`, bounded to 50 ms total.
     fn drop(&mut self) {
         self.workers.stop_and_detach();
-        self.maildir = None;
-        self.msgvault = None;
+        #[cfg(feature = "live-maildir")]
+        {
+            self.maildir = None;
+        }
+        #[cfg(feature = "msgvault")]
+        {
+            self.msgvault = None;
+        }
         self.job = None;
         self.discovery_job = None;
         if let Some(worker) = self.reader_worker.take() {
@@ -2184,6 +2207,9 @@ impl Native for Mail {
             .map_err(|error| format!("{error:#}"))
     }
     fn receive(&mut self, host: &Handle, from: &str, message: Data) {
+        #[cfg(not(feature = "assistant"))]
+        let _ = from;
+        #[cfg(feature = "assistant")]
         if message.as_str() == Some("agent_instructions") {
             host.send(
                 from,
@@ -2359,6 +2385,7 @@ impl Native for Mail {
             }
         }
         let mut maildir_changed = false;
+        #[cfg(feature = "live-maildir")]
         if let Some(worker) = &self.maildir {
             for event in worker.events.try_iter() {
                 mail_changed = true;
@@ -2379,6 +2406,7 @@ impl Native for Mail {
                 }
             }
         }
+        #[cfg(feature = "msgvault")]
         if let Some(worker) = &self.msgvault {
             for event in worker.events.try_iter() {
                 match event {

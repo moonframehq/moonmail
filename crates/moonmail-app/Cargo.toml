@@ -35,6 +35,7 @@ percent-encoding.workspace  = true
 reqwest.workspace           = true
 rpassword.workspace         = true
 rusqlite.workspace          = true
+rust-embed.workspace        = true
 rustix.workspace            = true
 serde.workspace             = true
 serde_json.workspace        = true
@@ -48,10 +49,38 @@ url.workspace               = true
 uuid.workspace              = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-text.workspace = true
+core-text.workspace        = true
+dispatch2.workspace        = true
+objc2.workspace            = true
+objc2-app-kit.workspace    = true
+objc2-foundation.workspace = true
 
 [lints]
 workspace = true
 
+# Each capability the Mac App Store build leaves out has its own feature, on
+# by default, so the direct-download build keeps everything. The App Store
+# build is `--no-default-features --features mas`; docs/app-store.md gives
+# the reason for each one, and `features.rs` tells the Luau UI.
 [features]
 capture = ["moonframe/capture"]
+default = ["assistant", "customize", "helper-tools", "live-maildir", "msgvault", "openpgp"]
+# The assistant panel, `moonmail agent`, `moonmail mcp` and the agent folder:
+# Sheprd's herdr-acp and coding agents are external programs.
+assistant = ["moonframe/chat"]
+# "Make it yours" (an ACP agent editing the app's own source), Developer Mode,
+# Inspect Element, Components, Reload Modules and live reload of app/.
+customize = ["moonframe/acp", "moonframe/studio"]
+# Helper programs in /usr/bin and /bin: the osascript password dialog,
+# launchctl, dig for MX discovery and qlmanage for Quick Look.
+helper-tools = []
+# A Maildir another program keeps writing, watched across launches.
+live-maildir = []
+# Mirroring msgvault's database from ~/.msgvault or $MSGVAULT_HOME.
+msgvault = []
+# OpenPGP through the user's gpg.
+openpgp = ["moonmail-crypto/gpg"]
+# The Mac App Store build: App Sandbox paths, in-process replacements for
+# the helper programs, and Moonframe's `fixed` (the user's folder brings its
+# stylesheet only). Use with --no-default-features.
+mas = ["moonframe/fixed"]
