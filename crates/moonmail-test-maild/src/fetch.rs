@@ -26,60 +26,75 @@ pub(crate) fn marks_seen(item: &MessageDataItemName<'_>) -> bool {
     )
 }
 
-/// Append one item (with its leading space) to `out`.
-pub(crate) fn item(
+/// Append all requested items (each with its leading space) to `out`.
+/// Parses the MIME tree lazily at most once per message, and skips MIME parsing
+/// completely when only metadata or raw whole-message bytes are requested.
+pub(crate) fn items(
     out: &mut Vec<u8>,
     message: &Message,
-    item: &MessageDataItemName<'_>,
+    items: &[MessageDataItemName<'_>],
 ) -> Result<()> {
     let raw = message.raw.as_slice();
-    let tree = mime::parse(raw);
-    match item {
-        MessageDataItemName::Uid => {},
-        MessageDataItemName::Flags => write!(
-            out,
-            " FLAGS ({})",
-            message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
-        )?,
-        MessageDataItemName::Rfc822Size => write!(out, " RFC822.SIZE {}", raw.len())?,
-        MessageDataItemName::InternalDate => {
-            out.extend_from_slice(b" INTERNALDATE \"01-Jan-2026 00:00:00 +0000\"")
-        },
-        MessageDataItemName::Envelope => {
-            out.extend_from_slice(b" ENVELOPE ");
-            mime::envelope(out, &raw[tree.header.clone()]);
-        },
-        MessageDataItemName::BodyStructure => {
-            out.extend_from_slice(b" BODYSTRUCTURE ");
-            mime::structure(out, raw, &tree, true);
-        },
-        MessageDataItemName::Body => {
-            out.extend_from_slice(b" BODY ");
-            mime::structure(out, raw, &tree, false);
-        },
-        MessageDataItemName::Rfc822 => literal(out, " RFC822", raw)?,
-        MessageDataItemName::Rfc822Header => {
-            literal(out, " RFC822.HEADER", &raw[tree.header.clone()])?
-        },
-        MessageDataItemName::Rfc822Text => literal(out, " RFC822.TEXT", &raw[tree.body.clone()])?,
-        MessageDataItemName::BodyExt {
-            section, partial, ..
-        } => {
-            let (name, bytes) = section_bytes(raw, &tree, section.as_ref())?;
-            let (label, bytes) = match partial {
-                None => (format!(" BODY[{name}]"), bytes),
-                Some((start, length)) => {
-                    let start = (*start as usize).min(bytes.len());
-                    let end = start.saturating_add(length.get() as usize).min(bytes.len());
-                    (
-                        format!(" BODY[{name}]<{start}>"),
-                        bytes[start..end].to_vec(),
-                    )
-                },
-            };
-            literal(out, &label, &bytes)?;
-        },
-        _ => return Err(Error::Invalid("Unsupported FETCH item")),
+    let mut tree: Option<mime::Part> = None;
+    for item in items {
+        match item {
+            // UID, FLAGS, and MODSEQ are emitted in imap.rs after any \Seen update
+            // so responses always reflect the post-FETCH flags and modseq.
+            MessageDataItemName::Uid | MessageDataItemName::Flags | MessageDataItemName::ModSeq => {
+            },
+            MessageDataItemName::Rfc822Size => write!(out, " RFC822.SIZE {}", raw.len())?,
+            MessageDataItemName::InternalDate => {
+                write!(out, " INTERNALDATE \"{}\"", message.internal_date)?;
+            },
+            MessageDataItemName::Envelope => {
+                let part = tree.get_or_insert_with(|| mime::parse(raw));
+                out.extend_from_slice(b" ENVELOPE ");
+                mime::envelope(out, &raw[part.header.clone()]);
+            },
+            MessageDataItemName::BodyStructure => {
+                let part = tree.get_or_insert_with(|| mime::parse(raw));
+                out.extend_from_slice(b" BODYSTRUCTURE ");
+                mime::structure(out, raw, part, true);
+            },
+            MessageDataItemName::Body => {
+                let part = tree.get_or_insert_with(|| mime::parse(raw));
+                out.extend_from_slice(b" BODY ");
+                mime::structure(out, raw, part, false);
+            },
+            MessageDataItemName::Rfc822 => literal(out, " RFC822", raw)?,
+            MessageDataItemName::Rfc822Header => {
+                let part = tree.get_or_insert_with(|| mime::parse(raw));
+                literal(out, " RFC822.HEADER", &raw[part.header.clone()])?;
+            },
+            MessageDataItemName::Rfc822Text => {
+                let part = tree.get_or_insert_with(|| mime::parse(raw));
+                literal(out, " RFC822.TEXT", &raw[part.body.clone()])?;
+            },
+            MessageDataItemName::BodyExt {
+                section, partial, ..
+            } => {
+                let (name, bytes) = match section.as_ref() {
+                    None => (String::new(), raw.to_vec()),
+                    Some(section) => {
+                        let part = tree.get_or_insert_with(|| mime::parse(raw));
+                        section_bytes(raw, part, Some(section))?
+                    },
+                };
+                let (label, bytes) = match partial {
+                    None => (format!(" BODY[{name}]"), bytes),
+                    Some((start, length)) => {
+                        let start = (*start as usize).min(bytes.len());
+                        let end = start.saturating_add(length.get() as usize).min(bytes.len());
+                        (
+                            format!(" BODY[{name}]<{start}>"),
+                            bytes[start..end].to_vec(),
+                        )
+                    },
+                };
+                literal(out, &label, &bytes)?;
+            },
+            _ => return Err(Error::Invalid("Unsupported FETCH item")),
+        }
     }
     Ok(())
 }
