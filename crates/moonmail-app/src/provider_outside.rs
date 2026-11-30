@@ -19,6 +19,10 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     // Moving around and selecting.
     "account",
     "attachments",
+    "calendar_folder",
+    "calendar_jump",
+    "calendar_load",
+    "calendar_open",
     "clear_selection",
     "columns_edit",
     "drafts_first",
@@ -337,6 +341,7 @@ impl Mail {
             "busy": self.job.is_some(),
             "status": self.status,
             "error": self.error,
+            "calendar": self.calendar_agent_state(),
         }))
     }
 
@@ -418,7 +423,13 @@ impl Mail {
                 .as_ref()
                 .is_some_and(|windows| windows.contains(&draft_id));
         let subject = draft.subject.clone();
-        self.queue_draft(draft, true, Some(request.id))?;
+        self.queue_draft(
+            draft,
+            true,
+            QueueSource::SavedDraft {
+                approval: Some(request.id),
+            },
+        )?;
         if open && !self.security.protecting() {
             self.outside.composer = Some("close");
             self.outside.composer_id = Some(draft_id);

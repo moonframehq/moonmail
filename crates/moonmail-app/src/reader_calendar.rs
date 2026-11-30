@@ -1,7 +1,7 @@
 //! A read-only summary of an iCalendar (RFC 5545) invitation. Only the first
 //! VEVENT is shown. Times are displayed as written: UTC values say UTC, values
 //! with a TZID name that zone, and floating times say so. Moonmail does not
-//! convert zones or send iMIP replies.
+//! convert zones in the reader card.
 use serde::Serialize;
 
 const MAX_CALENDAR: usize = 256 * 1024;

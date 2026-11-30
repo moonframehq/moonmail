@@ -44,7 +44,7 @@ mod sync;
 pub use {
     account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
     account_connection::check_account,
-    auth::{Auth, AuthError, LoginSecret, oauth_bearer},
+    auth::{Auth, AuthError, LoginSecret, calendar_key, oauth_bearer},
     certificate_probe::{CertificateDetails, probe_certificates},
     certificate_trust::{
         CertificateError, CertificatePin, certificate_refused, fingerprint,

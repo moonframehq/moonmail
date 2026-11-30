@@ -181,6 +181,9 @@ return mod {
 				local account = msg.account_details
 				if state.details_account == account.email then state.details_account = nil
 				else state.details_account = account.email; state.details_name = account.name or ""; state.details_label = account.label or "" end
+			elseif msg.calendar_endpoint then
+				state.calendar_endpoints = state.calendar_endpoints or {}
+				state.calendar_endpoints[msg.calendar_endpoint] = msg.value
 			elseif msg.details_field then
 				if msg.details_field == "name" then state.details_name = msg.value elseif msg.details_field == "label" then state.details_label = msg.value end
 			elseif msg.account_field and state.server_config then
@@ -241,7 +244,7 @@ return mod {
 		for _, entry in PAGES do if entry[1] == state.page then title = entry[2] end end
 		local content
 		if state.page == "fonts" then content = fonts { state = state, mail = mail }
-		elseif state.page == "account" then content = accounts { state = state, mail = mail }
+		elseif state.page == "account" then content = accounts { state = state, mail = mail, calendar = app.calendar }
 		elseif state.page == "appearance" then
 			local height = (mail.preferences or {}).folder_row_height or 20
 			local function font_row(field, title, size)

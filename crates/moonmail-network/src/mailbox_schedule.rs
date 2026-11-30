@@ -63,6 +63,12 @@ fn minutes(minutes: u16) -> Duration {
 #[derive(Default)]
 pub(crate) struct Refreshes(HashMap<String, Instant>);
 
+impl Refreshes {
+    pub(crate) fn mark(&mut self, folder: &str) {
+        self.0.insert(folder.to_owned(), Instant::now());
+    }
+}
+
 /// Why a worker runs a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trigger {

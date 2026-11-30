@@ -25,6 +25,7 @@ pub fn copy_attachments(
     for item in attachments {
         let bytes = parser.attachment(&raw, &item.id)?;
         draft.attachments.push(moonmail_store::DraftAttachment {
+            calendar_reply: false,
             id: uuid::Uuid::new_v4().to_string(),
             name: item.name,
             blob: blobs.put(&bytes)?,

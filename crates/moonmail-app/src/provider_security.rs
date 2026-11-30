@@ -56,7 +56,7 @@ struct ProtectJob {
     account: String,
     recipients: Vec<String>,
     send: bool,
-    agent_request: Option<i64>,
+    source: QueueSource,
     result: Receiver<std::result::Result<Vec<u8>, String>>,
 }
 
@@ -312,7 +312,7 @@ impl Mail {
         raw: Vec<u8>,
         recipients: Vec<String>,
         send: bool,
-        approval: Option<i64>,
+        source: QueueSource,
     ) -> Result<()> {
         let protection = self
             .security
@@ -321,7 +321,7 @@ impl Mail {
             .copied()
             .unwrap_or_default();
         if !protection.is_requested() {
-            return self.finish_queue(draft, account, &raw, &recipients, send, approval);
+            return self.finish_queue(draft, account, &raw, &recipients, send, source);
         }
         anyhow::ensure!(
             self.security.protect.is_none(),
@@ -350,7 +350,7 @@ impl Mail {
             account: account.to_owned(),
             recipients,
             send,
-            agent_request: approval,
+            source,
             result,
         });
         Ok(())
@@ -377,7 +377,7 @@ impl Mail {
                     &raw,
                     &job.recipients,
                     job.send,
-                    job.agent_request,
+                    job.source,
                 );
                 if queued.is_ok() {
                     self.security.drafts.remove(&draft_id);
@@ -392,7 +392,10 @@ impl Mail {
             let detail = format!("{error:#}");
             self.status = "Not queued".into();
             self.error = detail.clone();
-            if let Some(request_id) = job.agent_request {
+            if let QueueSource::SavedDraft {
+                approval: Some(request_id),
+            } = job.source
+            {
                 self.archive()?
                     .settle_request(request_id, "failed", &detail)?;
             }

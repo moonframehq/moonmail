@@ -16,6 +16,7 @@ fn draft(id: &str) -> Draft {
         reply_id: "parent@example.org".into(),
         references: vec!["root@example.org".into()],
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "file-one".into(),
             name: "notes.txt".into(),
             blob: "a".repeat(64),
@@ -152,5 +153,24 @@ fn all_outbox_records_are_pageable_and_old_ids_remain_addressable() -> Result {
     assert_eq!(seen.len(), 133);
     assert_eq!(archive.outbox_item(first)?.id, first);
     assert!(archive.claim_send(first)?);
+    Ok(())
+}
+
+#[test]
+fn cancelled_calendar_acceptance_gets_one_fresh_successor() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let message = moonmail_core::MessageId(42);
+    let original = draft(&archive.calendar_reply_draft_id(message)?);
+    let id = archive.queue(&original, &original.account, "original", &[])?;
+    archive.cancel_outbox(id)?;
+    let next = draft(&archive.calendar_reply_draft_id(message)?);
+    assert_ne!(original.id, next.id);
+    let successor = archive.queue(&next, &next.account, "successor", &[])?;
+    assert_eq!(archive.calendar_reply_draft_id(message)?, next.id);
+    assert!(archive.claim_send(successor)?);
+    archive.send_result(successor, "sent", "sent")?;
+    assert!(archive.calendar_reply_draft_id(message).is_err());
+    assert_eq!(archive.outbox_item(id)?.state, "cancelled");
     Ok(())
 }
