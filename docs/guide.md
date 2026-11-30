@@ -68,7 +68,7 @@ Development builds on a branch also show Moonframe’s checkout label below the 
 
 The MailMate-style layout has a full-height mailbox sidebar, a dense message table
 across the top, **Correspondence below-left**, and the message reader below-right.
-Choose **View → Message List on Top** or **Message List on Left** to set the reading direction independently of the toolbar and sidebar preset. **Settings → Appearance → Message list position** has the same choices. **Preset** restores the preset’s default. Moonmail remembers the choice when reopened.
+Use the **Left / Top layout switcher** in the toolbar, press **⇧⌘L**, or choose **View → Message List on Left** / **Message List on Top** to switch between the vertical list beside the reader (Mail.app style) and the horizontal table above the reader (MailMate style) independently of the toolbar and sidebar preset. **Settings → Appearance → Message list layout** (and **Reading & Lists**) have the same choices, with an option to follow the window layout’s default. Moonmail remembers the choice when reopened.
 Drag the dividers to resize the panes. Tables use compact, striped rows; the reader
 has a small From/Subject/Date/To header and follows the system light/dark appearance.
 Select a related message without losing the original correspondence anchor.

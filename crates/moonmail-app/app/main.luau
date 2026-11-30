@@ -273,20 +273,24 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 	}
 end
 
-local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
+local function mail_app_rows(messages, selected_id, key, threaded, outgoing, list_font_size)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
 			ui.text { "No messages", tone = "muted" },
 		}
 	end
+	local font_size = list_font_size or 12
+	local card_height = math.max(50, font_size * 4 + 2)
+	local sender_size = font_size + 1
+	local meta_size = math.max(10, font_size - 1)
 	return ui.list {
 		id = "mail-cards-" .. key,
-		count = #items, row_height = 50, grow = true,
+		count = #items, row_height = card_height, grow = true,
 		row = function(i)
 			local mail = items[i]
 			if mail.thread_pager then
-				return ui.row { height = 50, shrink = false, gap = "normal", align = "center", class = "mail-card-row",
+				return ui.row { height = card_height, shrink = false, gap = "normal", align = "center", class = "mail-card-row",
 					ui.text { "Replies", tone = "muted" },
 					ui.row { msg = { action = "thread_first", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "First", tone = "accent" } },
 					if mail.thread_more then ui.row { msg = { action = "thread_next", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "Next 100", tone = "accent" } } else ui.text { "End of thread", tone = "muted" },
@@ -295,22 +299,74 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 			local subject = mail.subject or ""
 			if threaded and (mail.thread_count or 1) > 1 then subject ..= "  (" .. tostring(mail.thread_count) .. ")" end
 			local date = if mail.date_fmt then mail.date_fmt.compact else string.sub(mail.date_label or "", 6, 16)
-			return ui.column { height = 50, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
+			local thread_width = if threaded then 20 + math.min(mail.depth or 0, 5) * 12 else 0
+			local subject_pad = 13 + (if threaded then thread_width + 6 else 0)
+			return ui.column { height = card_height, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
 				msg = { action = if outgoing then "outbox_select" else "select", id = mail.id },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
-					if threaded then ui.row { width = 20 + math.min(mail.depth or 0, 5) * 12, justify = "end", thread_disclosure(mail) } else nil,
-					if mail.unread then ui.row { width = 7, height = 7, shrink = false, style = { background = "accent", radius = 999 } } else ui.row { width = 7, shrink = false },
-					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = 13, weight = if mail.unread then "bold" else "semibold" } } },
-					if mail.attachments then ui.icon { name = "paperclip", style = { font_size = 11, color = "muted-foreground" } } else nil,
-					if mail.starred then ui.icon { name = "flag", style = { font_size = 11, color = "#f59e0b" } } else nil,
+					if threaded then ui.row { width = thread_width, shrink = false, justify = "end", align = "center", thread_disclosure(mail) } else nil,
+					if mail.checked then ui.row { width = 14, shrink = false, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Uncheck message", ui.text { "☑", tone = "accent", style = { font_size = meta_size } } }
+					elseif mail.unread then ui.row { width = 7, height = 7, shrink = false, style = { background = "accent", radius = 999 } }
+					else ui.row { width = 7, shrink = false },
+					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = sender_size, weight = if mail.unread then "bold" else "semibold" } } },
+					if mail.attachments then ui.icon { name = "paperclip", style = { font_size = meta_size, color = "muted-foreground" } } else nil,
+					if mail.starred then ui.icon { name = "flag", style = { font_size = meta_size, color = "#f59e0b" } } else nil,
 					if outgoing then ui.text { mail.delivery, size = "small", tone = "muted" } else nil,
-					ui.text { date, style = { font_size = 11, color = "muted-foreground" } },
+					ui.text { date, style = { font_size = meta_size, color = "muted-foreground" } },
 				},
-				ui.row { align = "center", shrink = false, style = { gap = 6, padding = { 0, 0, 0, 13 } },
-					ui.column { grow = true, ui.text { subject, truncate = true, style = { font_size = 12, color = if mail.unread then "foreground" else "muted-foreground" } } },
+				ui.row { align = "center", shrink = false, style = { gap = 6, padding = { 0, 0, 0, subject_pad } },
+					ui.column { grow = true, ui.text { subject, truncate = true, style = { font_size = font_size, color = if mail.unread then "foreground" else "muted-foreground" } } },
 				},
 			}
 		end,
+	}
+end
+
+local function left_list_header(mail, outgoing)
+	if outgoing then
+		return ui.row { height = 25, shrink = false, align = "center", class = "mail-list-header",
+			ui.text { "Queued & Sent", size = "small", weight = "semibold", tone = "muted" },
+		}
+	end
+	local sorted = mail.sort or "date"
+	local ascending = mail.ascending == true
+	local buttons = {}
+	for _, option in { { "date", "Date" }, { "sender", "From" }, { "subject", "Subject" } } do
+		local active = sorted == option[1]
+		table.insert(buttons, ui.row {
+			height = 19, shrink = false, align = "center", class = "mail-sort-pill", selected = active,
+			tooltip = "Sort by " .. option[2] .. (if active then " (click to reverse)" else ""),
+			msg = { action = "sort", field = option[1] },
+			ui.text { option[2], size = "small", weight = if active then "semibold" else "normal" },
+			if active then ui.icon { name = if ascending then "chevron-up" else "chevron-down", style = { font_size = 11 } } else nil,
+		})
+	end
+	return ui.row { height = 25, shrink = false, align = "center", class = "mail-list-header",
+		ui.text { "Sort", size = "small", tone = "muted" },
+		ui.row { shrink = false, align = "center", style = { gap = 3 }, table.unpack(buttons) },
+	}
+end
+
+local function list_layout_switch(layout, effective_position)
+	local track_class = if layout == "mailmate" then "mail-layout-switch-mailmate" elseif layout == "moonmail" then "mail-layout-switch-moonmail" else "mail-layout-switch-mail"
+	local btn_class = if layout == "mailmate" then "mail-layout-btn-mailmate" elseif layout == "moonmail" then "mail-layout-btn-moonmail" else "mail-layout-btn-mail"
+	local track_h = if layout == "mailmate" then 28 elseif layout == "moonmail" then 30 else 32
+	local btn_w = if layout == "mail" then 28 else 26
+	local btn_h = if layout == "mailmate" then 22 else 24
+	local icon_size = if layout == "mail" then 14 else 13
+	local function segment(value, icon, tip)
+		local active = effective_position == value
+		return ui.row {
+			width = btn_w, height = btn_h, shrink = false, align = "center", justify = "center",
+			class = btn_class, selected = active, tooltip = tip,
+			msg = { action = "list_position", value = value }, to = "provider:mail",
+			ui.icon { name = icon, style = { font_size = icon_size, color = if active then "foreground" else "muted-foreground" } },
+		}
+	end
+	return ui.row {
+		height = track_h, shrink = false, align = "center", class = track_class,
+		segment("left", "columns-2", "Message list on left (beside reader) · ⇧⌘L"),
+		segment("top", "rows-2", "Message list on top (MailMate-style) · ⇧⌘L"),
 	}
 end
 
@@ -682,9 +738,11 @@ return mod {
 			{ label = "Find…", msg = "focus-search", shortcut = "secondary-f" },
 		} },
 		{ title = "View", items = {
-			{ label = "Message List on Top", msg = { action = "list_position", value = "top" }, to = "provider:mail" },
 			{ label = "Message List on Left", msg = { action = "list_position", value = "left" }, to = "provider:mail" },
-			{ label = "Use Layout’s List Position", msg = { action = "list_position", value = "automatic" }, to = "provider:mail" },
+			{ label = "Message List on Top", msg = { action = "list_position", value = "top" }, to = "provider:mail" },
+			{ label = "Toggle Message List Layout", msg = { action = "list_position", value = "toggle" }, to = "provider:mail", shortcut = "secondary-shift-l" },
+			{ label = "Use Layout’s Default List Position", msg = { action = "list_position", value = "automatic" }, to = "provider:mail" },
+			"-",
 			{ label = "MailMate Layout", msg = { action = "layout", value = "mailmate" }, to = "provider:mail", shortcut = "secondary-1" },
 			{ label = "Mail.app Layout", msg = { action = "layout", value = "mail" }, to = "provider:mail", shortcut = "secondary-2" },
 			{ label = "Moonmail Layout", msg = { action = "layout", value = "moonmail" }, to = "provider:mail", shortcut = "secondary-3" },
@@ -1392,6 +1450,7 @@ return mod {
 		-- Panes own one inset border each. Split handles still resize, but
 		-- their overlay hairlines would double borders and disappear behind WebKit.
 		local position = (mail.preferences or {}).list_position or "automatic"
+		local effective_position = if position == "left" or (position == "automatic" and layout == "mail") then "left" else "top"
 		local mail_body
 		if state.pane ~= "mail" and not outgoing then
 			mail_body = reader
@@ -1455,11 +1514,12 @@ return mod {
 				},
 				table_header(true, state, mail),
 				rows(related, selected and selected.summary.id, true, (mail.related_key or "") .. (if mail.related_thread then "-thread" else "-pairs"), false, columns(mail, true, state), false, list_font_size),
-				ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
+				ui.row { height = 26, class = "mail-table-footer", shrink = false, align = "center", action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
 			}
-			if position == "left" or (position == "automatic" and layout == "mail") then
+			if effective_position == "left" then
 				local mail_app_list_pane = ui.column { grow = true, gap = "none",
-					(not outgoing and first_sync_prompt(mail, sync)) or mail_app_rows(items, anchor, key, threaded, outgoing),
+					left_list_header(mail, outgoing),
+					(not outgoing and first_sync_prompt(mail, sync)) or mail_app_rows(items, anchor, key, threaded, outgoing, list_font_size),
 					list_footer,
 				}
 				mail_body = ui.hsplit { id = "mail-app-columns-v1", divider = false,
@@ -1551,6 +1611,7 @@ return mod {
 					},
 					ui.spacer {},
 					if syncing then action("Stop Sync", "cancel_sync") else nil,
+					list_layout_switch("mailmate", effective_position),
 					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 					ui.mount "feedback",
@@ -1601,6 +1662,7 @@ return mod {
 								ui.spacer {},
 								if syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, sync = sync, layout = "moonmail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
+								list_layout_switch("moonmail", effective_position),
 								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail),
 								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 								ui.mount "feedback",
@@ -1641,6 +1703,7 @@ return mod {
 								ui.spacer {},
 								if syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, sync = sync, layout = "mail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
+								list_layout_switch("mail", effective_position),
 								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail),
 								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
 								ui.mount "feedback",

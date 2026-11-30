@@ -86,6 +86,92 @@ local function page(...)
 	return ui.column { class = "mm-settings-content", grow = true, scroll = true, ... }
 end
 local ICONS = { { "wax-seal", "Wax Seal" }, { "moon-at", "Moon @" }, { "orbit", "Orbit" } }
+local LAYOUT_LABELS = { mailmate = "MailMate", mail = "Mail.app", moonmail = "Moonmail" }
+local function list_position_preview(kind, active)
+	local bar_color = if active then "accent/45" else "foreground/16"
+	local row_color = if active then "accent/25" else "foreground/10"
+	local frame_border = if active then "accent" else "foreground/14"
+	local sidebar = ui.column { width = 18, shrink = false, style = { background = "foreground/6", border = "right", border_color = "foreground/10", padding = 4, gap = 3 },
+		ui.row { height = 3, shrink = false, style = { background = "foreground/18", radius = 2 } },
+		ui.row { height = 3, shrink = false, style = { background = "foreground/12", radius = 2 } },
+		ui.row { height = 3, shrink = false, style = { background = "foreground/12", radius = 2 } },
+	}
+	local body
+	if kind == "left" then
+		body = ui.row { grow = true, gap = "none",
+			ui.column { width = 46, shrink = false, style = { border = "right", border_color = "foreground/10" }, gap = "none",
+				ui.column { grow = true, style = { padding = 4, gap = 3, border = "bottom", border_color = "foreground/10", background = if active then "accent/10" else "foreground/3" },
+					ui.row { height = 4, shrink = false, style = { background = bar_color, radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = row_color, radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = row_color, radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = row_color, radius = 2 } },
+				},
+				ui.column { height = 16, shrink = false, style = { padding = 4, gap = 2 },
+					ui.row { height = 2, shrink = false, style = { background = "foreground/12", radius = 1 } },
+					ui.row { height = 2, shrink = false, style = { background = "foreground/10", radius = 1 } },
+				},
+			},
+			ui.column { grow = true, style = { padding = 6, gap = 4 },
+				ui.row { height = 4, width = 40, shrink = false, style = { background = "foreground/18", radius = 2 } },
+				ui.row { height = 3, shrink = false, style = { background = "foreground/10", radius = 2 } },
+				ui.row { height = 3, shrink = false, style = { background = "foreground/10", radius = 2 } },
+				ui.row { height = 3, width = 36, shrink = false, style = { background = "foreground/10", radius = 2 } },
+			},
+		}
+	else
+		body = ui.column { grow = true, gap = "none",
+			ui.column { height = 28, shrink = false, style = { padding = 4, gap = 3, border = "bottom", border_color = "foreground/10", background = if active then "accent/10" else "foreground/3" },
+				ui.row { height = 4, shrink = false, style = { background = bar_color, radius = 2 } },
+				ui.row { height = 3, shrink = false, style = { background = row_color, radius = 2 } },
+				ui.row { height = 3, shrink = false, style = { background = row_color, radius = 2 } },
+			},
+			ui.row { grow = true, gap = "none",
+				ui.column { width = 36, shrink = false, style = { padding = 4, gap = 3, border = "right", border_color = "foreground/10" },
+					ui.row { height = 3, shrink = false, style = { background = "foreground/14", radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = "foreground/10", radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = "foreground/10", radius = 2 } },
+				},
+				ui.column { grow = true, style = { padding = 5, gap = 3 },
+					ui.row { height = 4, width = 36, shrink = false, style = { background = "foreground/18", radius = 2 } },
+					ui.row { height = 3, shrink = false, style = { background = "foreground/10", radius = 2 } },
+					ui.row { height = 3, width = 30, shrink = false, style = { background = "foreground/10", radius = 2 } },
+				},
+			},
+		}
+	end
+	return ui.row {
+		width = 136, height = 74, shrink = false, gap = "none",
+		style = { background = "settings-window", border = "all", border_color = frame_border, radius = 7, clip = true },
+		sidebar, body,
+	}
+end
+local function list_layout_picker(position, layout)
+	local effective = if position == "left" or (position == "automatic" and layout == "mail") then "left" else "top"
+	local preset_name = LAYOUT_LABELS[layout] or "Mail.app"
+	local preset_pos = if layout == "mail" then "Left" else "Top"
+	local function card(kind, title, subtitle)
+		local active = effective == kind
+		return ui.column { class = "mm-layout-choice", align = "center", gap = "none", shrink = false, selected = active, msg = { list_position = kind },
+			list_position_preview(kind, active),
+			ui.text { title, weight = if active then "semibold" else "medium", class = "mm-layout-label" },
+			ui.text { subtitle, size = "small", tone = "muted" },
+		}
+	end
+	return ui.column { class = "mm-icon-picker", shrink = false,
+		ui.row { align = "center", shrink = false,
+			ui.column { grow = true, gap = "none",
+				ui.text { "Message list layout" },
+				ui.text { "Switch anytime from the toolbar or View menu (⇧⌘L).", tone = "muted", size = "small" },
+			},
+			if position == "automatic" then ui.text { "Following " .. preset_name .. " (" .. preset_pos .. ")", size = "small", tone = "muted" }
+			else ui.button { label = "Use " .. preset_name .. " default (" .. preset_pos .. ")", small = true, msg = { list_position = "automatic" } },
+		},
+		ui.row { class = "mm-layout-tiles", justify = "center", shrink = false,
+			card("left", "Left", "Beside reader · Mail.app style"),
+			card("top", "Top", "Above reader · MailMate style"),
+		},
+	}
+end
 local function icon_picker(current)
 	local tiles = {}
 	for _, icon in ICONS do
@@ -100,7 +186,7 @@ end
 -- their own Apply, so browsing them doesn't restyle the app under the user.
 local function save(state, also, reset)
 	local request = table.clone(state.values); request.action = "settings_save"
-	if reset then request.folder_row_height = 20 end
+	if reset then request.folder_row_height = 20; request.list_position = "automatic" end
 	state.dirty = true; state.saved = true
 	local effects = { { to = "provider:mail", msg = request } }
 	if also then table.insert(effects, also) end
@@ -248,6 +334,7 @@ return mod {
 		elseif state.page == "account" then content = accounts { state = state, mail = mail, sync = sync, calendar = app.calendar }
 		elseif state.page == "appearance" then
 			local height = (mail.preferences or {}).folder_row_height or 20
+			local list_position = (mail.preferences or {}).list_position or "automatic"
 			local function font_row(field, title, size)
 				return link_row(title, family(v[field]) .. " · " .. size .. " pt", { font_target = field })
 			end
@@ -255,9 +342,9 @@ return mod {
 				group(
 					row("Color scheme", nil, segmented({ { "system", "Auto" }, { "light", "Light" }, { "dark", "Dark" } }, mode, "app:appearance")),
 					hairline(),
-					row("Window layout", "Also switchable from the View menu (⌘1, ⌘2, ⌘3).", segmented({ { "mailmate", "MailMate" }, { "mail", "Mail.app" }, { "moonmail", "Moonmail" } }, v.layout, nil, 76)),
+					row("Window layout", "Toolbar and sidebar style. Also in the View menu (⌘1, ⌘2, ⌘3).", segmented({ { "mailmate", "MailMate" }, { "mail", "Mail.app" }, { "moonmail", "Moonmail" } }, v.layout, nil, 76)),
 					hairline(),
-					row("Message list position", nil, segmented({ { "automatic", "Preset" }, { "top", "Top" }, { "left", "Left" } }, ((app.mail or {}).preferences or {}).list_position or "automatic", nil, 62, "list_position")),
+					list_layout_picker(list_position, v.layout),
 					hairline(),
 					row("Folder row height", nil, ui.row { align = "center", gap = "small",
 						ui.button { label = "−", small = true, tooltip = "Decrease folder row height", disabled = height <= 20, msg = { action = "folder_spacing", step = -2 }, to = "provider:mail" },
@@ -272,8 +359,11 @@ return mod {
 				ui.row { align = "center", shrink = false, ui.spacer {}, ui.button { label = "Restore Defaults", msg = "defaults" } }
 			)
 		elseif state.page == "reading" then
+			local list_position = (mail.preferences or {}).list_position or "automatic"
 			content = page(
 				group(
+					row("Message list layout", "Left shows cards beside the reader; Top shows a MailMate-style table above the reader.", segmented({ { "left", "Left" }, { "top", "Top" }, { "automatic", "Preset" } }, list_position, nil, 62, "list_position")),
+					hairline(),
 					row("Message renderer", "Native uses GPUI. WebKit preserves more of the sender’s layout.", ui.row { gap = "small",
 						ui.button { label = "Native", small = true, variant = if v.reader_renderer == "native" then "primary" else nil, msg = { field = "reader_renderer", value = "native" } },
 						ui.button { label = "WebKit", small = true, variant = if v.reader_renderer == "webkit" then "primary" else nil, msg = { field = "reader_renderer", value = "webkit" } },
@@ -357,5 +447,10 @@ return mod {
 		[".mm-icon-choice:hover"] = { background = "foreground/4" },
 		[".mm-icon-choice:selected"] = { background = "accent/12", color = "accent" },
 		[".mm-icon-label"] = { padding = { 2, 0, 0, 0 } },
+		[".mm-layout-tiles"] = { gap = 20 },
+		[".mm-layout-choice"] = { padding = { 8, 12, 8, 12 }, radius = 12, gap = 2 },
+		[".mm-layout-choice:hover"] = { background = "foreground/4" },
+		[".mm-layout-choice:selected"] = { background = "accent/12", color = "accent" },
+		[".mm-layout-label"] = { padding = { 6, 0, 0, 0 } },
 	},
 }
