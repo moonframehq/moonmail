@@ -1944,6 +1944,37 @@ impl Mail {
     }
 }
 
+impl Drop for Mail {
+    /// Ensure Cmd-Q / provider teardown finishes immediately:
+    /// 1. Signal and detach all network/sync/indexing/background workers first so
+    ///    nothing blocks on IMAP IDLE, HTTP sockets, or 256-blob FTS5 batches.
+    /// 2. Close `provider:mail`'s own read-only SQLite handles before checkpointing.
+    /// 3. Drain any queued interactive `write_high` mutations and run a zero-wait
+    ///    WAL checkpoint on `ArchiveWriter`, bounded to 50 ms total.
+    fn drop(&mut self) {
+        self.workers.stop_and_detach();
+        self.maildir = None;
+        self.msgvault = None;
+        self.job = None;
+        self.discovery_job = None;
+        if let Some(worker) = self.reader_worker.take() {
+            worker.cancel(u64::MAX);
+        }
+        if let Some(worker) = self.background.take() {
+            worker.cancel_search(u64::MAX);
+        }
+        if let Some(mut indexer) = self.search_indexer.take() {
+            indexer.stop_and_detach();
+        }
+        self.archive = None;
+        self.index = None;
+        self.writer_handle = None;
+        if let Some(mut writer) = self.writer.take() {
+            writer.shutdown_fast(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 impl Native for Mail {
     fn start(&mut self, host: &Handle) -> std::result::Result<(), String> {
         self.initialize()

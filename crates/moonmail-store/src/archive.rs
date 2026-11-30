@@ -341,6 +341,21 @@ impl Archive {
         self.wal_checkpoint("TRUNCATE")
     }
 
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` without waiting on `busy_timeout`.
+    ///
+    /// If another reader is mid-query during app quit, returns immediately and
+    /// falls back to a non-blocking `PASSIVE` checkpoint so shutdown never
+    /// stalls for `busy_timeout`.
+    pub fn wal_checkpoint_truncate_nowait(&self) -> Result<WalCheckpoint> {
+        let _ = self.connection.busy_timeout(Duration::ZERO);
+        let result = self.wal_checkpoint("TRUNCATE");
+        let _ = self.connection.busy_timeout(Duration::from_secs(10));
+        match result {
+            Ok(cp) if cp.busy == 0 => Ok(cp),
+            Ok(_) | Err(_) => self.wal_checkpoint_passive(),
+        }
+    }
+
     fn wal_checkpoint(&self, mode: &str) -> Result<WalCheckpoint> {
         let sql = format!("PRAGMA wal_checkpoint({mode})");
         let checkpoint = self.connection.query_row(&sql, [], |row| {

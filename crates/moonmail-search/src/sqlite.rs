@@ -65,6 +65,22 @@ impl SqliteIndex {
         Ok(())
     }
 
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` without blocking on `busy_timeout`,
+    /// falling back to `PASSIVE` if a read-only handle is still exiting.
+    pub fn wal_checkpoint_truncate_nowait(&self) -> Result<()> {
+        let _ = self.connection.busy_timeout(Duration::ZERO);
+        let result: rusqlite::Result<(i64, i64, i64)> =
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                });
+        let _ = self.connection.busy_timeout(Duration::from_secs(5));
+        match result {
+            Ok((0, _, _)) => Ok(()),
+            Ok(_) | Err(_) => self.wal_checkpoint_passive(),
+        }
+    }
+
     fn initialize(mut connection: Connection) -> Result<Self> {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

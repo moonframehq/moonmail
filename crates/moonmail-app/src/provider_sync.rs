@@ -13,12 +13,34 @@ pub(super) struct Workers {
     paused: bool,
 }
 
+impl Workers {
+    /// Signal every live and retiring account worker to stop and detach them so
+    /// app quit (Cmd-Q) never blocks on in-flight IMAP/JMAP network I/O.
+    pub(super) fn stop_and_detach(&mut self) {
+        for c in self.accounts.values_mut() {
+            c.worker.stop_and_detach();
+        }
+        for (_, worker) in &mut self.retiring {
+            worker.stop_and_detach();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_test_worker(&mut self, account: Account, worker: LiveAccount) {
+        self.accounts.insert(
+            account.email.clone(),
+            Connection {
+                account,
+                worker,
+                status: LiveStatus::Syncing,
+            },
+        );
+    }
+}
+
 impl Drop for Workers {
     fn drop(&mut self) {
-        // Start shutdown on every account before joining any one worker.
-        for c in self.accounts.values() {
-            c.worker.stop();
-        }
+        self.stop_and_detach();
     }
 }
 

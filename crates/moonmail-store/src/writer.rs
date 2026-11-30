@@ -60,6 +60,7 @@ struct Queues {
     high: VecDeque<Task>,
     low: VecDeque<Task>,
     stopped: bool,
+    finished: bool,
 }
 
 type Subscriber = Arc<dyn Fn(u64) + Send + Sync>;
@@ -67,6 +68,7 @@ type Subscriber = Arc<dyn Fn(u64) + Send + Sync>;
 struct State {
     queues: Mutex<Queues>,
     wake: Condvar,
+    done: Condvar,
     generation: AtomicU64,
     subscribers: Mutex<Vec<(u64, Subscriber)>>,
     next_subscriber: AtomicU64,
@@ -103,8 +105,10 @@ impl ArchiveWriter {
                 high: VecDeque::new(),
                 low: VecDeque::new(),
                 stopped: false,
+                finished: false,
             }),
             wake: Condvar::new(),
+            done: Condvar::new(),
             generation: AtomicU64::new(0),
             subscribers: Mutex::new(Vec::new()),
             next_subscriber: AtomicU64::new(1),
@@ -132,9 +136,47 @@ impl ArchiveWriter {
         self.state.generation.load(Ordering::Acquire)
     }
 
-    /// Explicitly drain queued writes, truncate the WAL, and stop the worker.
+    /// Explicitly drain high-priority writes, checkpoint the WAL, and stop the worker.
     pub fn shutdown(mut self) {
         self.stop_and_join();
+    }
+
+    /// Bounded non-blocking-friendly shutdown for interactive app quit (Cmd-Q).
+    ///
+    /// Drops any queued `write_low` background work immediately, lets queued
+    /// `write_high` user mutations and a zero-wait WAL checkpoint finish up to
+    /// `timeout`, and then detaches so quitting never hangs on slow I/O.
+    pub fn shutdown_fast(&mut self, timeout: Duration) {
+        let mut queues = self
+            .state
+            .queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queues.stopped = true;
+        queues.low.clear();
+        self.state.wake.notify_all();
+        let deadline = Instant::now() + timeout;
+        while !queues.finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait) = self
+                .state
+                .done
+                .wait_timeout(queues, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queues = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
+        let finished = queues.finished;
+        drop(queues);
+        if let Some(worker) = self.worker.take()
+            && finished
+        {
+            let _ = worker.join();
+        }
     }
 
     fn stop_and_join(&mut self) {
@@ -145,6 +187,7 @@ impl ArchiveWriter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queues.stopped = true;
+            queues.low.clear();
         }
         self.state.wake.notify_all();
         if let Some(worker) = self.worker.take() {
@@ -302,11 +345,12 @@ fn run_writer(mut archive: Archive, state: &State) {
                 if let Some(task) = queues.high.pop_front() {
                     break Some((Priority::High, task));
                 }
+                if queues.stopped {
+                    queues.low.clear();
+                    break None;
+                }
                 if let Some(task) = queues.low.pop_front() {
                     break Some((Priority::Low, task));
-                }
-                if queues.stopped {
-                    break None;
                 }
                 if dirty_commits > 0 {
                     let (guard, timeout) = state
@@ -404,9 +448,17 @@ fn run_writer(mut archive: Archive, state: &State) {
         }
     }
 
-    if let Err(error) = archive.wal_checkpoint_truncate() {
+    if let Err(error) = archive.wal_checkpoint_truncate_nowait() {
         tracing::warn!(%error, "archive writer shutdown WAL truncate checkpoint failed");
     }
+    {
+        let mut queues = state
+            .queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queues.finished = true;
+    }
+    state.done.notify_all();
 }
 
 fn run_passive_checkpoint(archive: &Archive) -> Option<WalCheckpoint> {

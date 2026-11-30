@@ -125,6 +125,13 @@ impl LiveAccount {
     pub fn stop(&self) {
         self.signal(STOP);
     }
+
+    /// Signal the worker to stop and detach its thread so interactive app quit
+    /// (Cmd-Q) never blocks waiting on an in-flight IMAP IDLE or HTTP socket.
+    pub fn stop_and_detach(&mut self) {
+        self.signal(STOP);
+        let _ = self.worker.take();
+    }
     pub fn finished(&self) -> bool {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }

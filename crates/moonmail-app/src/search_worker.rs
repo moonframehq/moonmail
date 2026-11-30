@@ -54,14 +54,18 @@ impl SearchIndexer {
     pub fn wake(&self) {
         let _ = self.commands.send(Command::Wake);
     }
+
+    /// Signal stop and detach the indexer thread so interactive app quit
+    /// (Cmd-Q) never waits for an in-flight 256-blob FTS5 batch.
+    pub fn stop_and_detach(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        let _ = self.worker.take();
+    }
 }
 
 impl Drop for SearchIndexer {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop_and_detach();
     }
 }
 
@@ -88,10 +92,14 @@ fn index_one_batch(
     writer: &ArchiveWriterHandle,
     blobs: &FileBlobs,
     index: &mut SqliteIndex,
+    inbox: &mpsc::Receiver<Command>,
 ) -> anyhow::Result<bool> {
     let start = Instant::now();
     let mut work = reader.index_work(BATCH_LIMIT)?;
     for entry in &mut work {
+        if should_stop(inbox) {
+            return Ok(false);
+        }
         let raw = blobs.get(&entry.blob)?;
         match moonmail_mime::attachment_filenames(&raw) {
             Ok(names) => entry.document.filenames = names.join("\n"),
@@ -99,6 +107,9 @@ fn index_one_batch(
                 tracing::warn!(message_id = entry.id.0, %error, "Attachment names unavailable");
             },
         }
+    }
+    if should_stop(inbox) {
+        return Ok(false);
     }
     let Some(last) = work.last() else {
         return Ok(false);
@@ -154,7 +165,7 @@ fn run(
         if should_stop(inbox) {
             break;
         }
-        match index_one_batch(&reader, &writer, &blobs, &mut index) {
+        match index_one_batch(&reader, &writer, &blobs, &mut index, inbox) {
             Ok(true) => {
                 dirty = true;
                 // Keep draining bounded batches while work remains.
@@ -189,7 +200,7 @@ fn run(
         }
     }
 
-    if let Err(error) = index.wal_checkpoint_truncate() {
+    if let Err(error) = index.wal_checkpoint_truncate_nowait() {
         tracing::warn!(%error, "search index shutdown WAL checkpoint failed");
     }
 }

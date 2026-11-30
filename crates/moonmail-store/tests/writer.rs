@@ -264,3 +264,58 @@ fn external_archive_open_interoperates_with_archive_writer_under_wal() -> Result
     writer.shutdown();
     Ok(())
 }
+
+#[test]
+fn shutdown_fast_drops_queued_low_work_and_never_blocks_on_active_readers() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut writer = ArchiveWriter::start(dir.path())?;
+    let handle = writer.handle();
+    let _inbox = handle.write_high(|archive| archive.mailbox("me@example.org", "INBOX"))?;
+
+    // Hold an open read-only connection to ensure `wal_checkpoint_truncate_nowait`
+    // does not block for `busy_timeout` during interactive app quit.
+    let reader = Archive::open_read_only(dir.path())?;
+    let _ = reader.mailboxes()?;
+
+    // Queue a burst of background `write_low` tasks on separate threads while
+    // one low task briefly holds the writer.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let h_block = handle.clone();
+    let blocker = std::thread::spawn(move || {
+        let _ = h_block.write_low(move |_| {
+            let _ = entered_tx.send(());
+            let _ = gate_rx.recv_timeout(Duration::from_secs(2));
+            Ok(())
+        });
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2))?;
+
+    let mut queued_low = Vec::new();
+    for _ in 0..8 {
+        let h = handle.clone();
+        queued_low.push(std::thread::spawn(move || {
+            let _ = h.write_low(|_| {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            });
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    let _ = gate_tx.send(());
+
+    let start = Instant::now();
+    writer.shutdown_fast(Duration::from_millis(50));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "shutdown_fast took {elapsed:?}; Cmd-Q must never wait on queued low writes or busy_timeout"
+    );
+
+    let _ = blocker.join();
+    for t in queued_low {
+        let _ = t.join();
+    }
+    drop(reader);
+    Ok(())
+}

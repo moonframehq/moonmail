@@ -417,6 +417,50 @@ fn interactive_navigation_stays_responsive_under_background_ingest_and_indexing(
     Ok(())
 }
 
+#[test]
+fn drop_mail_quits_instantly_with_blocked_network_and_background_workers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    for n in 1..=10u32 {
+        add(&mut archive, dir.path(), inbox, n, "\r\nQuit test body")?;
+    }
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+
+    // Simulate a live IMAP/JMAP account blocked inside a slow network socket read.
+    let (net_tx, net_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let account = Account::fastmail("you@example.com")?;
+    let blocked_live = moonmail_network::LiveAccount::start_with(
+        dir.path().to_owned(),
+        account.clone(),
+        1,
+        move |_| {
+            let _ = entered_tx.send(());
+            let _ = net_rx.recv_timeout(Duration::from_secs(30));
+            Err(moonmail_network::Error::Invalid("Simulated network exit"))
+        },
+    )?;
+    mail.workers.attach_test_worker(account, blocked_live);
+    let _ = entered_rx.recv_timeout(Duration::from_secs(2));
+
+    // Drop `Mail` as Moonframe does on Cmd-Q; must finish instantly without
+    // waiting on the blocked network worker or background FTS5/backfill threads.
+    let start = Instant::now();
+    drop(mail);
+    let elapsed = start.elapsed();
+    let _ = net_tx.send(());
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "dropping Mail on Cmd-Q took {elapsed:?} (budget < 100 ms)"
+    );
+    Ok(())
+}
+
 /// Times clicks on a copy of a real archive. Never point it at the live
 /// archive: selecting marks messages read.
 /// `MOONMAIL_MSGVAULT=0 MOONMAIL_PERF_ROOT=/path/to/copy cargo test --release
