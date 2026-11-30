@@ -1,4 +1,20 @@
 local scramble_view = use "scramble-view"
+-- What this binary was built with: the Mac App Store build leaves out the
+-- assistant, Make it yours, live Maildir, msgvault, OpenPGP and helper
+-- programs (docs/app-store.md). Menus load before provider data, so they
+-- read this generated table; views also get `mail.features`.
+local BUILD = (use "moonmail-build")()
+-- A menu's items without the ones this build leaves out (given as nil).
+local function menu_items(...)
+	local packed, items = table.pack(...), {}
+	for i = 1, packed.n do
+		if packed[i] ~= nil then table.insert(items, packed[i]) end
+	end
+	return items
+end
+-- Quick Look is a helper program; without helper programs the attachment
+-- opens in the app the system picks.
+local PREVIEW_LABEL = if BUILD.helper_tools then "Quick Look" else "Open"
 local function action(label, name, extra)
 	local msg = extra or {}
 	msg.action = name
@@ -332,7 +348,7 @@ local function reader_strip(mail)
 			ui.icon { name = "paperclip", size = "small" },
 			ui.text { item.name, truncate = true, size = "small", weight = "semibold" },
 			ui.text { file_size(item.bytes), size = "small", tone = "muted" },
-			ui.button { label = "Quick Look", small = true, variant = "ghost", msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
+			ui.button { label = PREVIEW_LABEL, small = true, variant = "ghost", msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
 			ui.button { label = "Save…", small = true, variant = "ghost", msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } },
 		})
 	end
@@ -404,22 +420,22 @@ return mod {
 	-- Moonframe adds the standard Edit items and its View items; macOS lists
 	-- the open windows in Window.
 	menus = {
-		{ title = "File", items = {
+		{ title = "File", items = menu_items(
 			{ label = "New Message", msg = "compose", shortcut = "secondary-n" },
 			{ label = "Drafts", msg = "drafts" },
 			"-",
 			{ label = "Import Mail File…", msg = "import-file" },
 			{ label = "Import Mail Folder…", msg = "import-folder" },
-			{ label = "Connect Live Maildir…", msg = "connect-maildir" },
+			if BUILD.live_maildir then { label = "Connect Live Maildir…", msg = "connect-maildir" } else nil,
 			{ label = "Export Selected Originals…", msg = "export-selected" },
 			"-",
 			{ label = "Identities & Signatures…", msg = "identities" },
-			{ label = "Settings…", msg = "open", to = "settings", shortcut = "secondary-," },
-		} },
+			{ label = "Settings…", msg = "open", to = "settings", shortcut = "secondary-," }
+		) },
 		{ title = "Edit", items = {
 			{ label = "Find…", msg = "focus-search", shortcut = "secondary-f" },
 		} },
-		{ title = "View", items = {
+		{ title = "View", items = menu_items(
 			{ label = "Message List on Top", msg = { action = "list_position", value = "top" }, to = "provider:mail" },
 			{ label = "Message List on Left", msg = { action = "list_position", value = "left" }, to = "provider:mail" },
 			{ label = "Use Layout’s List Position", msg = { action = "list_position", value = "automatic" }, to = "provider:mail" },
@@ -433,7 +449,7 @@ return mod {
 			"-",
 			{ label = "Toggle Scramble Mode", msg = { action = "toggle_scramble" }, to = "provider:mail" },
 			{ label = "Toggle Sidebar", msg = "toggle-sidebar", shortcut = "secondary-alt-s" },
-			{ label = "Toggle Assistant", msg = "toggle-agent", shortcut = "secondary-j" },
+			if BUILD.assistant then { label = "Toggle Assistant", msg = "toggle-agent", shortcut = "secondary-j" } else nil,
 			"-",
 			{ label = "Actual Size", msg = { action = "reader_zoom", value = "actual" }, to = "provider:mail", shortcut = "secondary-0" },
 			{ label = "Zoom In", msg = { action = "reader_zoom", value = "in" }, to = "provider:mail", shortcut = "secondary-=" },
@@ -443,8 +459,8 @@ return mod {
 			"-",
 			{ label = "Back", msg = { action = "history_back" }, shortcut = "secondary-[" },
 			{ label = "Forward", msg = { action = "history_forward" }, shortcut = "secondary-]" },
-			{ label = "Customize Toolbar…", msg = "customize-toolbar" },
-		} },
+			{ label = "Customize Toolbar…", msg = "customize-toolbar" }
+		) },
 		{ title = "Mailbox", items = {
 			{ label = "Go to Mailbox…", msg = "mailbox-chooser", shortcut = "secondary-l" },
 			{ label = "Mark All as Read", msg = { action = "mark_mailbox_read" }, to = "provider:mail" },
@@ -518,7 +534,7 @@ return mod {
 		elseif msg == "settings" then return state, { { to = "settings", msg = "open" } }
 		elseif msg == "connect-first-account" then return state, { { to = "settings", msg = "connect-first-account" } }
 		elseif msg == "toggle-sidebar" then state.sidebar_hidden = not state.sidebar_hidden
-		elseif msg == "toggle-agent" then state.agent_open = not state.agent_open
+		elseif msg == "toggle-agent" then state.agent_open = BUILD.assistant and not state.agent_open
 		elseif msg == "outbox" then
 			state.pane = "outbox"
 			return state, { { to = "provider:mail", msg = { action = "outbox_open" } } }
@@ -539,7 +555,7 @@ return mod {
 		elseif msg == "mailbox-chooser" or msg == "move-chooser" or msg == "copy-chooser" then
 			state.chooser_return = state.pane; state.pane = msg; state.chooser_query = ""; state.chooser_index = 1; state.chooser_generation = (state.chooser_generation or 0) + 1
 		elseif msg == "chooser-cancel" then state.pane = state.chooser_return or "mail"
-		elseif msg == "connect-maildir" then
+		elseif msg == "connect-maildir" and BUILD.live_maildir then
 			return state, { { to = "app:pick", msg = { kind = "folder", prompt = "Connect a shared Maildir", reply = { action = "maildir_attach" } } } }
 		elseif msg == "import-file" or msg == "import-folder" then
 			return state, { { to = "app:pick", msg = { kind = if msg == "import-folder" then "folder" else "open", prompt = if msg == "import-folder" then "Import Maildir or message folder" else "Import mbox or EML file", reply = { action = "mail_import" } } } }
@@ -864,7 +880,7 @@ return mod {
 			for _, item in mail.attachments or {} do
 				table.insert(items, ui.row { padding = "normal", align = "center", shrink = false,
 					ui.column { grow = true, gap = "small", ui.text { item.name, weight = "semibold", truncate = true }, ui.text { item.media_type .. " · " .. file_size(item.bytes) .. (if item.inline then " · inline" else ""), tone = "muted", truncate = true } },
-					ui.button { label = "Quick Look", small = true, msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
+					ui.button { label = PREVIEW_LABEL, small = true, msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
 					ui.button { label = "Save As…", small = true, msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } },
 				})
 			end
@@ -1065,7 +1081,7 @@ return mod {
 		-- The assistant (mods/mail-agent) beside the mail, ⌘J; it opens by
 		-- itself while a send the agent asked for waits for the user.
 		local waiting = mail.agent and mail.agent.approvals and #mail.agent.approvals > 0
-		if state.agent_open or waiting then
+		if BUILD.assistant and (state.agent_open or waiting) then
 			mail_body = ui.hsplit { id = "mail-agent-split-v1", divider = false,
 				ui.pane { min = 480, class = "mail-pane-right", mail_body },
 				ui.pane { size = 380, min = 300, max = 640, fixed = true, ui.mount "mail-agent" },
@@ -1096,8 +1112,8 @@ return mod {
 					ui.spacer {},
 					if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
 					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail),
-					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
-					ui.mount "feedback",
+					if BUILD.assistant then flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground") else nil,
+					if BUILD.customize then ui.mount "feedback" else nil,
 				},
 				alerts,
 				ui.row { grow = true, gap = "none",
@@ -1145,8 +1161,8 @@ return mod {
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, layout = "moonmail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail),
-								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
-								ui.mount "feedback",
+								if BUILD.assistant then sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground") else nil,
+								if BUILD.customize then ui.mount "feedback" else nil,
 							},
 							alerts,
 							mail_body,
@@ -1198,8 +1214,8 @@ return mod {
 								if mail.syncing then action("Stop Sync", "cancel_sync") else nil,
 								mail_toolbar { mail = mail, layout = "mail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing },
 								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail),
-								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
-								ui.mount "feedback",
+								if BUILD.assistant then circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open) else nil,
+								if BUILD.customize then ui.mount "feedback" else nil,
 							},
 							alerts,
 							mail_body,

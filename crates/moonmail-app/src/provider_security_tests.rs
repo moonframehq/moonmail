@@ -148,11 +148,18 @@ fn protection_happens_before_freezing_and_failures_queue_nothing() -> Result<()>
     mail.handle(data(
         json!({"action":"draft","id":id,"field":"recipients","value":"peer@example.org"}),
     ))?;
+    // Either protocol goes through the same path; a build without gpg has
+    // only S/MIME.
+    let protocol = if cfg!(feature = "openpgp") {
+        "openpgp"
+    } else {
+        "smime"
+    };
     mail.handle(data(
-        json!({"action":"draft_protection","id":id,"field":"protocol","value":"openpgp"}),
+        json!({"action":"draft_protection","id":id,"field":"protocol","value":protocol}),
     ))?;
     let choice = mail.security.draft_snapshot(mail.draft.as_ref());
-    assert_eq!(choice["protocol"], json!("openpgp"));
+    assert_eq!(choice["protocol"], json!(protocol));
     assert_eq!(choice["sign"], json!(true));
 
     // Encryption fails: nothing is queued and the draft stays open.

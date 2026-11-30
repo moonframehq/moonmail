@@ -234,7 +234,8 @@ impl Mail {
                     "protocol" => {
                         protection.protocol = match text("value") {
                             "smime" => Some(Protocol::Smime),
-                            "openpgp" => Some(Protocol::OpenPgp),
+                            "openpgp" if cfg!(feature = "openpgp") => Some(Protocol::OpenPgp),
+                            "openpgp" => bail!("This build of Moonmail does not include OpenPGP"),
                             _ => None,
                         };
                         if protection.protocol.is_some() && !protection.sign && !protection.encrypt

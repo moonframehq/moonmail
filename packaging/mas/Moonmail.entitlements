@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Mac App Store build's entitlements; docs/app-store.md gives the reason
+  for each. scripts/bundle-mas.sh adds the application and team identifiers
+  when it signs with a provisioning profile.
+-->
+<plist version="1.0">
+<dict>
+    <!-- Required for the Mac App Store. -->
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <!-- IMAP, SMTP, JMAP, OAuth token exchange, remote images and one-click unsubscribe. -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!-- The OAuth redirect: a listener on 127.0.0.1 only, for the length of one sign-in (RFC 8252). -->
+    <key>com.apple.security.network.server</key>
+    <true/>
+    <!-- Import, export, Save Attachment and attaching files: only what the person picks in an open or save panel. -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+</dict>
+</plist>

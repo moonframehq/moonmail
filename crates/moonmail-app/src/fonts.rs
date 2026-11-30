@@ -175,8 +175,12 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The user stylesheet Moonmail manages. Inside the App Sandbox, `HOME` is
+/// the app's container, so this stays in it; the App Store build ignores
+/// `XDG_CONFIG_HOME`, which could name a folder the sandbox refuses.
 pub fn path(demo: bool) -> PathBuf {
     let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|_| !cfg!(feature = "mas"))
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")

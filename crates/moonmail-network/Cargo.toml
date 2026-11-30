@@ -44,7 +44,7 @@ x509-parser.workspace              = true
 security-framework.workspace = true
 
 [dev-dependencies]
-moonmail-crypto.workspace     = true
+moonmail-crypto               = { features = ["gpg"], workspace = true }
 moonmail-test-maild.workspace = true
 rusqlite.workspace            = true
 

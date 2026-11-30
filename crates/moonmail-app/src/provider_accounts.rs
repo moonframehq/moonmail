@@ -86,7 +86,7 @@ impl Mail {
         let password_login = action == "account_password";
         self.launch(move |root, progress| {
             account.check_registration(&root)?;
-            let auth = Auth::new(Keychain);
+            let auth = Auth::new(Keychain).with_browser(crate::system_open::browser);
             let secret = if password_login {
                 moonmail_network::LoginSecret {
                     bearer: crate::account_setup::bearer(&account),

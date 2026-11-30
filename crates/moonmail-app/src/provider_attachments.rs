@@ -96,20 +96,41 @@ impl Mail {
                         .iter()
                         .find(|item| item.id == text("part"))
                         .context("Attachment disappeared")?;
-                    let directory = tempfile::tempdir()?;
-                    let path = directory
-                        .path()
-                        .join(moonmail_mime::attachment_name(&item.name));
-                    crate::file_export::save_new(&path, &bytes)?;
-                    let mut preview = std::process::Command::new("/usr/bin/qlmanage")
-                        .arg("-p")
-                        .arg(path)
-                        .spawn()
-                        .context("Could not open Quick Look")?;
-                    std::thread::spawn(move || {
-                        let _ = preview.wait();
-                        drop(directory);
-                    });
+                    let name = moonmail_mime::attachment_name(&item.name);
+                    #[cfg(feature = "helper-tools")]
+                    {
+                        let directory = tempfile::tempdir()?;
+                        let path = directory.path().join(name);
+                        crate::file_export::save_new(&path, &bytes)?;
+                        let mut preview = std::process::Command::new("/usr/bin/qlmanage")
+                            .arg("-p")
+                            .arg(path)
+                            .spawn()
+                            .context("Could not open Quick Look")?;
+                        std::thread::spawn(move || {
+                            let _ = preview.wait();
+                            drop(directory);
+                        });
+                    }
+                    // No helper programs: the attachment opens in the app
+                    // the system picks, from a folder that keeps only the
+                    // latest one, since nothing reports when it closes.
+                    #[cfg(not(feature = "helper-tools"))]
+                    {
+                        let directory = self.root.join("previews");
+                        match std::fs::remove_dir_all(&directory) {
+                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                return Err(error.into());
+                            },
+                            _ => {},
+                        }
+                        let path = directory.join(uuid::Uuid::new_v4().to_string()).join(name);
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        crate::file_export::save_new(&path, &bytes)?;
+                        crate::system_open::file(&path)?;
+                    }
                     return Ok(());
                 }
                 let path = PathBuf::from(text("path"));

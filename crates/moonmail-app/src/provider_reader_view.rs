@@ -269,7 +269,7 @@ impl Mail {
                         let url = unsubscribe
                             .web
                             .context("This message offers no unsubscribe page")?;
-                        open::that_detached(url)?;
+                        crate::system_open::url(&url)?;
                     },
                     Some("mail") => {
                         let mailto = unsubscribe

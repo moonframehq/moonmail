@@ -226,7 +226,7 @@ impl<C: CredentialStore> Auth<C> {
             url.query_pairs_mut().append_pair("access_type", "offline");
         }
         tracing::debug!(provider = config.key, %redirect, "opening the browser for OAuth");
-        open::that(url.as_str())?;
+        (self.browser)(url.as_str())?;
         let code = receive_code(&listener, state.secret(), &redirect, provider)?;
         tracing::debug!(provider = config.key, "OAuth code received; exchanging it");
         let mut form = vec![

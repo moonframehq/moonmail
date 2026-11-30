@@ -95,13 +95,28 @@ struct Tokens {
     scope: Option<String>,
 }
 
+/// Shows a sign-in page in the user's browser.
+pub type Browser = fn(&str) -> std::io::Result<()>;
+
 pub struct Auth<C> {
     store: C,
+    pub(crate) browser: Browser,
 }
 
 impl<C: CredentialStore> Auth<C> {
     pub fn new(store: C) -> Self {
-        Self { store }
+        Self {
+            store,
+            browser: |url| open::that(url),
+        }
+    }
+
+    /// Opens sign-in pages with `browser` instead of the `open` crate, which
+    /// runs `/usr/bin/open` on macOS: an app in the App Sandbox hands them
+    /// to NSWorkspace in its own process.
+    pub fn with_browser(mut self, browser: Browser) -> Self {
+        self.browser = browser;
+        self
     }
 
     fn client(&self) -> Result<Client, AuthError<C::Error>> {
@@ -284,7 +299,7 @@ impl<C: CredentialStore> Auth<C> {
             url.query_pairs_mut().append_pair("resource", resource);
         }
         tracing::debug!("opening browser for Fastmail sign-in");
-        open::that(url.as_str())?;
+        (self.browser)(url.as_str())?;
         let code = receive_code(&listener, state.secret(), &redirect, Provider::Fastmail)?;
         tracing::debug!("Fastmail callback accepted, exchanging authorization code");
         let tokens: Tokens = client

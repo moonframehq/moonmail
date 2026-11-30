@@ -1,23 +1,30 @@
 mod account_setup;
+#[cfg(feature = "assistant")]
 mod agent;
+mod app_files;
 mod app_icon;
 mod archive_backup;
 mod cli;
 mod columns;
 mod composer_windows;
+mod features;
 mod file_export;
 mod fonts;
 mod forward;
 mod history;
 mod layout;
+#[cfg(feature = "live-maildir")]
 mod live_maildir;
 mod local;
 mod mail_import;
 mod mailbox_styles;
+#[cfg(feature = "msgvault")]
 mod msgvault;
 mod native_reader;
 mod navigation;
 mod page;
+#[cfg(all(target_os = "macos", not(feature = "helper-tools")))]
+mod password_sheet;
 mod provider;
 mod reader_backend;
 mod reader_calendar;
@@ -26,6 +33,7 @@ mod reader_message;
 mod reader_resources;
 mod reader_unsubscribe;
 mod remote_images;
+mod system_open;
 mod toolbar;
 mod unread_badges;
 
@@ -38,11 +46,6 @@ use {
     },
     std::{borrow::Cow, fs::OpenOptions, process::ExitCode},
 };
-
-#[derive(moonframe::rust_embed::RustEmbed)]
-#[crate_path = "moonframe::rust_embed"]
-#[folder = "app"]
-struct AppFiles;
 
 #[derive(moonframe::rust_embed::RustEmbed)]
 #[crate_path = "moonframe::rust_embed"]
@@ -111,7 +114,9 @@ fn run() -> Result<ExitCode> {
             );
             return Ok(ExitCode::SUCCESS);
         },
+        #[cfg(feature = "assistant")]
         Some("agent") => return Ok(agent::cli::run(&root, &args[1..])),
+        #[cfg(feature = "assistant")]
         Some("mcp") => {
             let stdin = std::io::stdin();
             agent::mcp::serve(&root, stdin.lock(), std::io::stdout().lock())?;
@@ -143,7 +148,9 @@ fn run() -> Result<ExitCode> {
     archive.recover_interrupted_moves()?;
     archive.recover_interrupted_folders()?;
     drop(archive);
+    #[cfg(feature = "msgvault")]
     let first = args.first().map(String::as_str);
+    #[cfg(feature = "msgvault")]
     if !check
         && !packaging
         && std::env::var_os("MOONMAIL_DEMO").is_none()
@@ -179,13 +186,16 @@ fn run() -> Result<ExitCode> {
         .app_id("dev.moonmail.app")
         .version(env!("CARGO_PKG_VERSION"))
         .icon(icon.png())
-        .keep(["feedback"])
         .assets(AppAssets)
-        .embedded_app::<AppFiles>()
+        .embedded_app::<app_files::AppFiles>()
         .project_dir(env!("CARGO_MANIFEST_DIR"));
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/app");
-    if cfg!(debug_assertions) {
-        app = app.app_dir(source);
+    // Make it yours (Moonframe's feedback mod) and live reload of the source
+    // folder change the app itself; other builds run only what they embed.
+    if cfg!(feature = "customize") {
+        app = app.keep(["feedback"]);
+        if cfg!(debug_assertions) {
+            app = app.app_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/app"));
+        }
     }
     let font_config = args
         .windows(2)

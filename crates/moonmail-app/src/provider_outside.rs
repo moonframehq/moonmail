@@ -159,6 +159,7 @@ impl Mail {
         self.outside.version = version;
         self.outside.seen = seen;
         self.outside.recent = recent;
+        #[cfg(feature = "assistant")]
         match crate::agent::workspace::prepare(&self.root, self.demo) {
             Ok(dir) => self.outside.agent_dir = Some(dir),
             Err(error) => tracing::warn!("agent workspace unavailable: {error:#}"),
@@ -362,6 +363,7 @@ impl Mail {
     }
 
     /// `agent_request`: the user's Send or Deny on a send request.
+    #[cfg(feature = "assistant")]
     pub(super) fn handle_agent_request(&mut self, message: &Data) -> Result<()> {
         let id = message
             .get("id")
@@ -394,6 +396,7 @@ impl Mail {
         result.map(|detail| self.status = detail)
     }
 
+    #[cfg(feature = "assistant")]
     fn approve(
         &mut self,
         request: &moonmail_store::AgentRequest,
@@ -463,7 +466,7 @@ pub(super) fn data_from_json(value: serde_json::Value) -> Data {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "assistant"))]
 mod tests {
     use super::{super::tests::data, *};
 

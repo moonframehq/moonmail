@@ -1,5 +1,6 @@
 //! Email-first provider discovery. Unknown/custom domains use the system DNS
-//! resolver's MX records; recognition never implies that sign-in is supported.
+//! resolver's MX records (through `dig`, in builds with helper tools);
+//! recognition never implies that sign-in is supported.
 use {
     anyhow::{Context, Result},
     serde::Serialize,
@@ -55,7 +56,7 @@ pub fn bearer(account: &moonmail_network::Account) -> bool {
 
 /// Use a native secure-entry dialog, rather than routing a password through the
 /// Luau workspace, view snapshots, input events, or persisted app state.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "helper-tools"))]
 pub fn prompt_password(email: &str) -> Result<moonmail_network::SecretString> {
     let output = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", "on run argv\nset answer to display dialog (\"Enter the account credential for \" & item 1 of argv) with title \"Connect to Moonmail\" default answer \"\" with hidden answer buttons {\"Cancel\", \"Connect\"} default button \"Connect\" cancel button \"Cancel\"\nreturn text returned of answer\nend run", email])
@@ -71,13 +72,34 @@ pub fn prompt_password(email: &str) -> Result<moonmail_network::SecretString> {
     Ok(entered.into())
 }
 
+/// The same secure entry without a helper program: an AppKit alert with a
+/// secure text field, run on the main thread. The App Sandbox does not let
+/// osascript's dialog reach the window server for this app.
+#[cfg(all(target_os = "macos", not(feature = "helper-tools")))]
+pub fn prompt_password(email: &str) -> Result<moonmail_network::SecretString> {
+    let email = email.to_owned();
+    let entered = dispatch2::run_on_main(move |mtm| crate::password_sheet::ask(mtm, &email))
+        .context("Account connection cancelled")?;
+    use moonmail_network::ExposeSecret;
+    anyhow::ensure!(!entered.expose_secret().is_empty(), "Enter an app password");
+    Ok(entered)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn prompt_password(_email: &str) -> Result<moonmail_network::SecretString> {
     anyhow::bail!("Native password entry currently requires macOS")
 }
 
 /// The macOS session this process runs in, for logs: only `Aqua`, the login
-/// session, can reach the Keychain and show its prompts.
+/// session, can reach the Keychain and show its prompts. A build without
+/// helper programs runs only as an app the user opened, in their session.
+#[cfg(not(feature = "helper-tools"))]
+pub fn session() -> String {
+    "app".to_owned()
+}
+
+/// See the other `session`.
+#[cfg(feature = "helper-tools")]
 pub fn session() -> String {
     std::process::Command::new("/bin/launchctl")
         .arg("managername")
@@ -151,7 +173,7 @@ pub fn discover(email: &str, lookup_mx: bool) -> Result<Discovery> {
     );
     let (provider, source) = if let Some(provider) = domain_provider(domain) {
         (Some(provider), "email domain")
-    } else if lookup_mx {
+    } else if lookup_mx && cfg!(feature = "helper-tools") {
         // Fixed executable/options, validated DNS name, bounded resolver timeout.
         let output = std::process::Command::new("/usr/bin/dig")
             .args(["+short", "+time=2", "+tries=1", "MX", domain])
@@ -161,6 +183,9 @@ pub fn discover(email: &str, lookup_mx: bool) -> Result<Discovery> {
             .filter(|out| out.status.success())
             .and_then(|out| mx_provider(&String::from_utf8_lossy(&out.stdout)));
         (provider, "mail server records")
+    } else if lookup_mx {
+        // No helper programs: the person picks the provider.
+        (None, "email domain")
     } else {
         (None, "offline demo")
     };

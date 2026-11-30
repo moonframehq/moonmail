@@ -6,6 +6,125 @@ use {
     std::path::Path,
 };
 
+/// `--help`: each command and note, and whether this build has it.
+const HELP: &[(bool, &str)] = &[
+    (true, "  (no arguments)                Open the mail client"),
+    (
+        true,
+        "  login EMAIL [PROVIDER]         Browser OAuth + PKCE; provider inferred from domain",
+    ),
+    (
+        true,
+        "  password EMAIL [PROVIDER]      Verify IMAP/SMTP and store an app password",
+    ),
+    (
+        true,
+        "  connect ACCOUNT.json           Connect custom IMAP/SMTP using a hidden password prompt",
+    ),
+    (
+        true,
+        "  oauth-client PROVIDER FILE     Import Google/Microsoft desktop client JSON into Keychain",
+    ),
+    (
+        true,
+        "  sync                          Sync all accounts and finish pending Sent copies",
+    ),
+    (
+        true,
+        "  verify-sent OUTBOX_ID          Check and file an accepted message in IMAP Sent",
+    ),
+    (
+        true,
+        "  import PATH                   Read Maildir, mboxrd, or .eml files",
+    ),
+    (
+        true,
+        "  backup DIRECTORY              Create a verified archive backup in a new directory",
+    ),
+    (
+        true,
+        "  restore BACKUP DIRECTORY      Restore a verified backup into a new archive directory",
+    ),
+    (
+        cfg!(feature = "msgvault"),
+        "  msgvault                      Mirror the detected msgvault archive now",
+    ),
+    (
+        cfg!(feature = "msgvault"),
+        "  msgvault remove ACCOUNT       Hide a msgvault account and stop detecting it",
+    ),
+    (
+        cfg!(feature = "msgvault"),
+        "  msgvault restore              Detect msgvault accounts removed earlier",
+    ),
+    (
+        true,
+        "  export ID PATH                Save original bytes as a new .eml file",
+    ),
+    (
+        true,
+        "  export-many DIR IDs            Export up to 100 originals into a new folder",
+    ),
+    (
+        true,
+        "  reindex                       Replay the search journal",
+    ),
+    (
+        true,
+        "  status                        Show local archive counts",
+    ),
+    (
+        cfg!(feature = "assistant"),
+        "  agent [TOOL --param value]    JSON tools for agents; works while the app is open",
+    ),
+    (
+        cfg!(feature = "assistant"),
+        "  mcp                           Serve the agent tools over MCP (stdio)",
+    ),
+    (
+        true,
+        "  disconnect [EMAIL]            Disconnect one account; retain local mail",
+    ),
+    (
+        true,
+        "  --check                       Isolated Moonframe UI validation",
+    ),
+];
+
+const NOTES: &[(bool, &str)] = &[
+    (
+        true,
+        "Providers: fastmail, google, microsoft, icloud, yahoo, aol, other.",
+    ),
+    (
+        true,
+        "Google browser login uses an imported or packaged desktop OAuth client. Microsoft requires an imported client.",
+    ),
+    (
+        cfg!(feature = "msgvault"),
+        "msgvault is found through $MSGVAULT_HOME or ~/.msgvault and mirrored read-only; MOONMAIL_MSGVAULT=0 turns detection off.",
+    ),
+    (
+        true,
+        "MOONMAIL_DATA_DIR overrides the archive directory. MOONMAIL_DEMO=1 selects synthetic demo mail.",
+    ),
+];
+
+fn lines(rows: &[(bool, &'static str)]) -> Vec<&'static str> {
+    rows.iter()
+        .filter(|(built, _)| *built)
+        .map(|(_, line)| *line)
+        .collect()
+}
+
+pub fn help_text() -> String {
+    format!(
+        "Moonmail\n\n{}\n\n{}",
+        lines(HELP).join("\n"),
+        lines(NOTES).join("\n")
+    )
+}
+
 pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
     let Some(command) = args.first().map(String::as_str) else {
         return Ok(false);
@@ -109,6 +228,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             moonmail_network::sync_account(root, |status| println!("{status}"))?;
             crate::local::index_all(root)?;
         },
+        #[cfg(feature = "msgvault")]
         "msgvault" if args.get(1).is_some_and(|arg| arg == "remove") => {
             let account = args
                 .get(2)
@@ -116,6 +236,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             Archive::open(root)?.remove_msgvault(account)?;
             println!("Removed {account}. Run `moonmail msgvault restore` to add it again.");
         },
+        #[cfg(feature = "msgvault")]
         "msgvault" if args.get(1).is_some_and(|arg| arg == "restore") => {
             Archive::open(root)?.forget_removed_msgvault()?;
             let database = crate::msgvault::locate()
@@ -124,6 +245,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
                 println!("Connected {account}.");
             }
         },
+        #[cfg(feature = "msgvault")]
         "msgvault" => {
             let mut archive = Archive::open(root)?;
             anyhow::ensure!(
@@ -236,9 +358,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             );
             println!("Demo archive, search journal, pagination, reader and Correspondence passed.");
         },
-        "--help" | "help" => println!(
-            "Moonmail\n\n  (no arguments)                Open the mail client\n  login EMAIL [PROVIDER]         Browser OAuth + PKCE; provider inferred from domain\n  password EMAIL [PROVIDER]      Verify IMAP/SMTP and store an app password\n  connect ACCOUNT.json           Connect custom IMAP/SMTP using a hidden password prompt\n  oauth-client PROVIDER FILE     Import Google/Microsoft desktop client JSON into Keychain\n  sync                          Sync all accounts and finish pending Sent copies\n  verify-sent OUTBOX_ID          Check and file an accepted message in IMAP Sent\n  import PATH                   Read Maildir, mboxrd, or .eml files\n  backup DIRECTORY              Create a verified archive backup in a new directory\n  restore BACKUP DIRECTORY      Restore a verified backup into a new archive directory\n  msgvault                      Mirror the detected msgvault archive now\n  msgvault remove ACCOUNT       Hide a msgvault account and stop detecting it\n  msgvault restore              Detect msgvault accounts removed earlier\n  export ID PATH                Save original bytes as a new .eml file\n  export-many DIR IDs            Export up to 100 originals into a new folder\n  reindex                       Replay the search journal\n  status                        Show local archive counts\n  agent [TOOL --param value]    JSON tools for agents; works while the app is open\n  mcp                           Serve the agent tools over MCP (stdio)\n  disconnect [EMAIL]            Disconnect one account; retain local mail\n  --check                       Isolated Moonframe UI validation\n\nProviders: fastmail, google, microsoft, icloud, yahoo, aol, other.\nGoogle browser login uses an imported or packaged desktop OAuth client. Microsoft requires an imported client.\nmsgvault is found through $MSGVAULT_HOME or ~/.msgvault and mirrored read-only; MOONMAIL_MSGVAULT=0 turns detection off.\nMOONMAIL_DATA_DIR overrides the archive directory. MOONMAIL_DEMO=1 selects synthetic demo mail."
-        ),
+        "--help" | "help" => println!("{}", help_text()),
         value if value.starts_with('-') || matches!(value, "bundle" | "mockup" | "mockups") => {
             return Ok(false);
         },

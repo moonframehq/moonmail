@@ -8,6 +8,13 @@ demo, persistent mail, search, multi-provider authentication, IMAP sync, and SMT
 
 ## Start here
 
+> **Mac App Store edition.** The App Store build runs in the App Sandbox and
+> leaves out the assistant and agent CLI/MCP, Make it yours and Developer
+> Mode, OpenPGP, msgvault and live Maildir. It opens attachments in their own
+> app instead of Quick Look, asks for passwords in a native sheet, and does
+> not look up MX records. Sections below note where it differs;
+> [app-store.md](app-store.md) has the reasons and the build steps.
+
 Install Rust through rustup, Xcode Command Line Tools, and [Just](https://just.systems).
 The repository pins Rust **1.99.0**. The first build compiles Moonframe/GPUI and can
 take several minutes.
@@ -359,7 +366,7 @@ recognize. A `mailto:` method opens a draft addressed to the list; it is never
 sent automatically. An HTTP(S) page opens in your browser.
 
 Use **Attachments…** above the reader to inspect every file, including inline
-images and attached messages. **Quick Look** previews a temporary copy on macOS. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
+images and attached messages. **Quick Look** previews a temporary copy on macOS; in the Mac App Store edition the button is **Open** and opens a copy in the app macOS picks for that file. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
 the transfer-decoded bytes unchanged. Suggested filenames are reduced to safe
 basenames. Choose a new destination: existing files are never overwritten.
 
@@ -373,6 +380,7 @@ preparation without queuing a partial message.
 The sparkle button at the top right opens Moonframe's **Make it yours** dialog:
 describe a change or inspect an element, then use an installed ACP coding agent
 to edit the app. Development UI changes reload in the running window.
+Make it yours is not in the [Mac App Store edition](app-store.md).
 
 <a id="keyboard-shortcuts"></a>
 
@@ -412,7 +420,8 @@ application menu. Moonframe's developer tools (View → Components…, Reload
 Modules, Undo Last Change, Inspect Element, Developer Tools, Slow Animations)
 are hidden in a bundled app: turn on **Moonmail → Developer Mode** to show
 them; the choice is kept. A `just run` build from source starts with them on,
-and `--release` or `--dev` overrides the choice for one run.
+and `--release` or `--dev` overrides the choice for one run. Developer Mode
+and its tools are not in the [Mac App Store edition](app-store.md).
 
 ### Junk, muting, history, and the toolbar
 
@@ -470,6 +479,11 @@ your keychains. OpenPGP runs your own `gpg --batch`. Moonmail looks for it on
 `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`, and
 `/usr/local/MacGPG2/bin`. Keys and passphrases stay in the keychain and
 gpg-agent: Moonmail holds no key material.
+
+The [Mac App Store edition](app-store.md) has S/MIME only: the sandbox cannot
+run `gpg`. PGP/MIME messages still show that they are signed or encrypted,
+with a note that this build cannot check them, and the composer offers S/MIME
+alone.
 
 **Reading.** When you select a signed message, a row under the reader header
 shows one of these results:
@@ -546,7 +560,8 @@ Current limits:
 Use **Settings → Internet Accounts → Add Account…** (or **Connect an account…** in
 the sidebar before any account exists), enter an email address,
 then **Continue**. Moonmail recognizes common provider domains and checks DNS MX
-records for custom domains using the system resolver. You can also **choose from
+records for custom domains using the system resolver (`dig`; the Mac App Store
+edition skips this, so choose the provider for a custom domain). You can also **choose from
 a list** for custom domains; **Other Mail Account** stays below the scrolling list. Presets cover Fastmail, Gmail/Google Workspace,
 Microsoft 365/Outlook, iCloud, Yahoo, and AOL. **Other Mail Account** accepts your
 IMAP/SMTP hosts, ports, separate login usernames, and implicit TLS or required
@@ -979,6 +994,8 @@ MOONMAIL_LIVE_GMAIL=1 cargo test --locked -p moonmail-network --test gmail_live 
 
 ## Assistant, agent CLI, and MCP
 
+Not in the [Mac App Store edition](app-store.md): the assistant runs external coding agents.
+
 Agents can do anything you can do in Moonmail: read and search, file, tag and
 flag, write rules and saved searches, manage folders and accounts, write and
 send email, and drive the window itself. Tools that change mail or the app ask
@@ -1117,6 +1134,8 @@ they fail after 10 seconds.
 
 ## See a msgvault archive
 
+Not in the [Mac App Store edition](app-store.md): it reads a database outside the app's container.
+
 Moonmail finds a [msgvault](https://github.com/wesm/msgvault) archive the way
 msgvault does: `$MSGVAULT_HOME`, else `~/.msgvault`, with `[data] data_dir` in
 its `config.toml`. When you open Moonmail, each msgvault source that holds
@@ -1158,6 +1177,9 @@ restore`, adds removed accounts again. Set `MOONMAIL_MSGVAULT=0` to turn
 detection off entirely.
 
 ## Share a live Maildir with Mutt and mbsync
+
+Not in the [Mac App Store edition](app-store.md), which cannot reopen the folder after a relaunch
+yet. One-off **File → Import Mail Folder…** works there.
 
 1. Run your existing mbsync channel to populate its local Maildir. For example, if the channel is named `work`, run `mbsync work`. Use a local filesystem with stable inode numbers and atomic exclusive rename support.
 2. In Moonmail, choose **File → Connect Live Maildir…** and select the Maildir or the directory containing that account’s Maildirs. Its folders appear in the sidebar under **Maildir** followed by the selected path. Moonmail remembers the connection across launches.
