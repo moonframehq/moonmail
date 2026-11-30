@@ -79,6 +79,31 @@ impl Mail {
     }
 
     pub(super) fn next_page(&mut self) -> Result<bool> {
+        if self.is_date_ascending() {
+            // In tail-first ascending mode, "next" moves downward toward newer messages.
+            if self.query.before.is_none() {
+                return Ok(false);
+            }
+            self.ensure_prepared_search()?;
+            let mut forward = self.query.clone();
+            forward.ascending = true;
+            forward.before = self.page.last.clone().or(self.query.before.clone());
+            let step = self.page_size.saturating_add(1);
+            let newer = self.archive()?.page(&forward, step)?;
+            if newer.rows.is_empty() {
+                self.query.before = None;
+            } else if newer.rows.len() == step {
+                self.query.before = newer.last;
+            } else {
+                self.query.before = None;
+            }
+            self.collapsed_branches.clear();
+            self.expanded.clear();
+            self.checked.clear();
+            self.refresh()?;
+            self.scroll_to_row_index(Some(1));
+            return Ok(true);
+        }
         let Some(next) = self.page.next.clone() else {
             return Ok(false);
         };
@@ -87,10 +112,25 @@ impl Mail {
         self.expanded.clear();
         self.checked.clear();
         self.refresh()?;
+        self.scroll_to_row_index(Some(1));
         Ok(true)
     }
 
     pub(super) fn previous_page(&mut self) -> Result<bool> {
+        if self.is_date_ascending() {
+            // In tail-first ascending mode, "previous" moves upward toward older messages.
+            let Some(older) = self.page.next.clone() else {
+                return Ok(false);
+            };
+            self.query.before = Some(older);
+            self.collapsed_branches.clear();
+            self.expanded.clear();
+            self.checked.clear();
+            self.refresh()?;
+            let bottom = self.page.rows.len();
+            self.scroll_to_row_index((bottom > 0).then_some(bottom));
+            return Ok(true);
+        }
         if self.query.before.is_none() {
             return Ok(false);
         }
@@ -98,13 +138,14 @@ impl Mail {
         let mut reverse = self.query.clone();
         reverse.ascending = !reverse.ascending;
         reverse.before = self.page.first.clone().or(self.query.before.clone());
-        // One extra row supplies the exclusive start of the preceding 75 rows.
+        // One extra row supplies the exclusive start of the preceding page.
         // Bounds retain group activity and collation keys even on the final page.
-        let previous = self.archive()?.page(&reverse, 76)?;
+        let step = self.page_size.saturating_add(1);
+        let previous = self.archive()?.page(&reverse, step)?;
         if previous.rows.is_empty() {
             return Ok(false);
         }
-        self.query.before = if previous.rows.len() == 76 {
+        self.query.before = if previous.rows.len() == step {
             previous.last
         } else {
             None
@@ -113,16 +154,13 @@ impl Mail {
         self.expanded.clear();
         self.checked.clear();
         self.refresh()?;
+        let bottom = self.page.rows.len();
+        self.scroll_to_row_index((bottom > 0).then_some(bottom));
         Ok(true)
     }
 
     pub(super) fn navigate_message(&mut self, up: bool) -> Result<()> {
-        let visible: Vec<_> = self
-            .listing()?
-            .into_iter()
-            .filter(|row| row["thread_pager"] != true)
-            .filter_map(|row| row["id"].as_u64().map(MessageId))
-            .collect();
+        let visible = self.visible_message_ids()?;
         let current = self
             .selected
             .as_ref()
@@ -146,6 +184,7 @@ impl Mail {
         };
         if let Some(id) = next {
             self.select(id, true)?;
+            self.scroll_to_message(id);
         }
         Ok(())
     }

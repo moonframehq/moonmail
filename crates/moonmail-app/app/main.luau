@@ -111,8 +111,15 @@ local function date_cell(mail, width, font_size, related)
 end
 
 local function heading(label, width, field, related, state, mail, extra_class)
-	local sorted = if related then mail.related_sort else mail.sort or "date"
-	local ascending = if related then mail.related_ascending else mail.ascending
+	local opt = state and state.optimistic
+	local mail_seq = mail.snapshot_seq or 0
+	local sort_pending = opt ~= nil and (if related then mail_seq <= (opt.related_sort_seq or -1) else mail_seq <= (opt.sort_seq or -1))
+	local sorted = if sort_pending then (if related then opt.related_sort_field else opt.sort_field)
+		elseif related then mail.related_sort
+		else mail.sort or "date"
+	local ascending = if sort_pending then (if related then opt.related_sort_ascending else opt.sort_ascending)
+		elseif related then mail.related_ascending
+		else mail.ascending
 	local cls = "mail-table-heading-cell"
 	if extra_class then cls ..= " " .. extra_class end
 	return ui.row {
@@ -123,7 +130,7 @@ local function heading(label, width, field, related, state, mail, extra_class)
 		gap = "none",
 		class = cls,
 		msg = if related then { action = "related_sort", field = field, anchor = mail.anchor } else { action = "sort", field = field },
-		ui.column { grow = true, shrink = true, ui.text { label, truncate = true, weight = "semibold" } },
+		ui.column { grow = true, shrink = true, ui.text { if sort_pending and sorted == field then label .. " · Sorting…" else label, truncate = true, weight = "semibold" } },
 		if sorted == field then ui.icon { name = if ascending then "chevron-up" else "chevron-down", size = "small" } else nil,
 	}
 end
@@ -210,20 +217,22 @@ local function thread_disclosure(mail)
 		ui.icon { name = if mail.expanded then "chevron-down" else "chevron-right", size = "small" } }
 end
 
-local function rows(messages, selected_id, related, key, threaded, layout, outgoing, font_size)
+local function rows(messages, selected_id, related, key, threaded, layout, outgoing, font_size, scroll_to, track_range, loading)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
-			ui.text { if related then "No related messages" else "No messages", tone = "muted" },
+			ui.text { if loading then "Loading…" elseif related then "No related messages" else "No messages", tone = "muted" },
 		}
 	end
 	return ui.list {
 		id = (if related then "related-" else "messages-") .. key,
 		count = #items, row_height = ROW, grow = true,
+		scroll_to = scroll_to,
+		range = if track_range then { list_range = true } else nil,
 		row = function(i)
 			local mail = items[i]
 			if mail.thread_pager then
-				return ui.row { height = ROW, shrink = false, gap = "normal", align = "center", padding = "none", class = "mail-table-row",
+				return ui.row { key = "pager-" .. tostring(mail.id), height = ROW, shrink = false, gap = "normal", align = "center", padding = "none", class = "mail-table-row",
 					ui.column { width = 74 }, ui.text { "Replies", tone = "muted" },
 					ui.row { height = ROW, msg = { action = "thread_first", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "First", tone = "accent" } },
 					if mail.thread_more then ui.row { height = ROW, msg = { action = "thread_next", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "Next 100", tone = "accent" } } else ui.text { "End of thread", tone = "muted" },
@@ -259,6 +268,7 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 				end
 			end
 			return ui.row {
+				key = tostring(mail.id),
 				height = ROW, shrink = false, gap = "none", padding = "none",
 				class = if i % 2 == 0 then "mail-table-row mail-table-row-even" else "mail-table-row",
 				selected = selected_id == mail.id,
@@ -273,7 +283,7 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 	}
 end
 
-local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
+local function mail_app_rows(messages, selected_id, key, threaded, outgoing, scroll_to, track_range)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -283,10 +293,12 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 	return ui.list {
 		id = "mail-cards-" .. key,
 		count = #items, row_height = 50, grow = true,
+		scroll_to = scroll_to,
+		range = if track_range then { list_range = true } else nil,
 		row = function(i)
 			local mail = items[i]
 			if mail.thread_pager then
-				return ui.row { height = 50, shrink = false, gap = "normal", align = "center", class = "mail-card-row",
+				return ui.row { key = "pager-" .. tostring(mail.id), height = 50, shrink = false, gap = "normal", align = "center", class = "mail-card-row",
 					ui.text { "Replies", tone = "muted" },
 					ui.row { msg = { action = "thread_first", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "First", tone = "accent" } },
 					if mail.thread_more then ui.row { msg = { action = "thread_next", id = mail.id, cursor = mail.thread_cursor }, to = "provider:mail", ui.text { "Next 100", tone = "accent" } } else ui.text { "End of thread", tone = "muted" },
@@ -295,7 +307,7 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing)
 			local subject = mail.subject or ""
 			if threaded and (mail.thread_count or 1) > 1 then subject ..= "  (" .. tostring(mail.thread_count) .. ")" end
 			local date = if mail.date_fmt then mail.date_fmt.compact else string.sub(mail.date_label or "", 6, 16)
-			return ui.column { height = 50, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
+			return ui.column { key = tostring(mail.id), height = 50, shrink = false, justify = "center", class = "mail-card-row", selected = selected_id == mail.id,
 				msg = { action = if outgoing then "outbox_select" else "select", id = mail.id },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
 					if threaded then ui.row { width = 20 + math.min(mail.depth or 0, 5) * 12, justify = "end", thread_disclosure(mail) } else nil,
@@ -399,11 +411,28 @@ local observed = {
 	in_trash = false,
 }
 
+-- Viewport tracker for the main virtualized message list (kept module-local so
+-- scrolling never mutates persisted shell state).
+local list_viewport = {
+	key = "",
+	count = 0,
+	last = 0,
+	at_bottom = true,
+	auto_seq = 0,
+	last_provider_seq = 0,
+}
+
 local function new_optimistic()
 	return {
 		nav_seq = -1,
 		selected_id = nil,
 		scope = nil,
+		sort_seq = -1,
+		sort_field = nil,
+		sort_ascending = false,
+		related_sort_seq = -1,
+		related_sort_field = nil,
+		related_sort_ascending = false,
 		mut_seq = -1,
 		mut_write_gen = -1,
 		unread = {},
@@ -440,6 +469,18 @@ local function apply_optimistic_action(state, msg)
 		opt.scope = { kind = act, id = msg.id, account = msg.account }
 		opt.selected_id = nil
 		opt.nav_seq = observed.seq
+	elseif act == "sort" and msg.field then
+		local cur_field = if observed.seq <= (opt.sort_seq or -1) and opt.sort_field then opt.sort_field else (observed.sort or "date")
+		local cur_asc = if observed.seq <= (opt.sort_seq or -1) and opt.sort_field then opt.sort_ascending else (observed.ascending == true)
+		opt.sort_field = msg.field
+		opt.sort_ascending = if msg.field == cur_field then not cur_asc else msg.field ~= "date"
+		opt.sort_seq = observed.seq
+	elseif act == "related_sort" and msg.field then
+		local cur_field = if observed.seq <= (opt.related_sort_seq or -1) and opt.related_sort_field then opt.related_sort_field else (observed.related_sort or "date")
+		local cur_asc = if observed.seq <= (opt.related_sort_seq or -1) and opt.related_sort_field then opt.related_sort_ascending else (observed.related_ascending == true)
+		opt.related_sort_field = msg.field
+		opt.related_sort_ascending = if msg.field == cur_field then not cur_asc else msg.field ~= "date"
+		opt.related_sort_seq = observed.seq
 	elseif act == "star" and observed.selected_id then
 		reset_stale_mutations(opt)
 		local key = tostring(observed.selected_id)
@@ -824,6 +865,10 @@ return mod {
 		elseif msg == "rules" then state.pane = "rules"
 		elseif type(msg) == "table" then
 			if msg.cancelled then return state
+			elseif msg.list_range then
+				list_viewport.last = msg.last or 0
+				list_viewport.at_bottom = list_viewport.count == 0 or list_viewport.last >= list_viewport.count - 2
+				return state
 			elseif msg.col_resize then
 				local phase = msg.phase
 				if phase == "down" then
@@ -1011,6 +1056,10 @@ return mod {
 		observed.mark_read = (mail.preferences or {}).mark_read ~= false
 		observed.in_folder_or_inbox = mail.unified_inbox == true or mail.mailbox ~= nil
 		observed.in_trash = in_trash
+		observed.sort = mail.sort or "date"
+		observed.ascending = mail.ascending == true
+		observed.related_sort = mail.related_sort or "date"
+		observed.related_ascending = mail.related_ascending == true
 
 		local nav_mail = mail
 		if nav_active and opt.scope then
@@ -1396,13 +1445,21 @@ return mod {
 		if state.pane ~= "mail" and not outgoing then
 			mail_body = reader
 		else
+			local related_asc = (mail.related_sort == "date" or mail.related_sort == nil) and mail.related_ascending == true
 			local related = table.clone((mail.related or {}).rows or {})
-			if mail.related and mail.related.anchor then table.insert(related, 1, mail.related.anchor) end
-			local items, anchor, key, threaded = mail.rows, mail.anchor, mail.list_key or "initial", mail.threaded
+			if mail.related and mail.related.anchor then
+				if related_asc then table.insert(related, mail.related.anchor) else table.insert(related, 1, mail.related.anchor) end
+			end
+			local use_native_list = mail.native_list == true and not outgoing and not mail.scrambled
+			local items = if use_native_list then {} else mail.rows
+			local anchor = mail.anchor
+			local key = mail.list_key or "initial"
+			local threaded = mail.threaded
+			local date_asc = (mail.sort == "date" or mail.sort == nil) and mail.ascending == true
 			if not outgoing and nav_active and opt.selected_id then
 				anchor = opt.selected_id
 			end
-			if not outgoing and mut_active and items then
+			if not outgoing and not use_native_list and mut_active and items then
 				local projected = {}
 				for _, row in items do
 					local row_key = tostring(row.id)
@@ -1421,7 +1478,45 @@ return mod {
 				end
 				items = projected
 			end
+			local item_count = #(items or {})
+			local p_row = mail.scroll_to_row
+			local p_seq = mail.scroll_seq or 0
+			local list_scroll_to = nil
+			if not outgoing and not use_native_list then
+				if key ~= list_viewport.key then
+					list_viewport.key = key
+					list_viewport.count = item_count
+					list_viewport.at_bottom = date_asc
+					list_viewport.last_provider_seq = p_seq
+					if p_row and item_count > 0 then
+						list_scroll_to = { row = math.clamp(p_row, 1, item_count), seq = p_seq * 10000 + list_viewport.auto_seq }
+					elseif date_asc and item_count > 0 then
+						list_scroll_to = { row = item_count, seq = p_seq * 10000 + list_viewport.auto_seq + 1 }
+					end
+				else
+					local auto_row = nil
+					if date_asc and item_count > list_viewport.count and list_viewport.at_bottom then
+						list_viewport.auto_seq += 1
+						auto_row = item_count
+					end
+					list_viewport.count = item_count
+					if p_seq ~= list_viewport.last_provider_seq then
+						list_viewport.last_provider_seq = p_seq
+						if p_row then
+							list_viewport.at_bottom = date_asc and p_row >= math.max(1, item_count - 2)
+						end
+					end
+					if auto_row then
+						list_scroll_to = { row = auto_row, seq = p_seq * 10000 + list_viewport.auto_seq }
+					elseif p_row and p_seq > 0 and item_count > 0 then
+						list_scroll_to = { row = math.clamp(p_row, 1, item_count), seq = p_seq * 10000 + list_viewport.auto_seq }
+					elseif date_asc and item_count > 0 and list_viewport.auto_seq == 0 then
+						list_scroll_to = { row = item_count, seq = 1 }
+					end
+				end
+			end
 			local list_font_size = (mail.preferences or {}).font_size or 12
+			local list_font_family = (mail.preferences or {}).list_family or "JetBrains Mono"
 			local list_columns = columns(mail, false, state)
 			local list_header = table_header(false, state, mail)
 			if outgoing then
@@ -1437,29 +1532,64 @@ return mod {
 				list_header = ui.row { height = 25, shrink = false, gap = "none", class = "mail-table-heading",
 					cell("Recipients", 200, true), cell("Subject", nil, true), cell("Delivery", 145, true), cell("Queued", 156, true, nil, true) }
 			end
-			local shown = if outgoing then #items else mail.page_count or 0
+			local function native_list_view(mode)
+				return ui.view {
+					name = "mail-list",
+					id = "message-list-native",
+					props = {
+						revision = mail.list_version or 0,
+						selected = anchor or 0,
+						mode = mode,
+						font_family = list_font_family,
+						font_size = list_font_size,
+						columns = list_columns,
+						opt_unread = if mut_active then opt.unread else {},
+						opt_starred = if mut_active then opt.starred else {},
+						opt_hidden = if mut_active then opt.hidden else {},
+					},
+				}
+			end
+			local shown = if outgoing then #items else mail.page_count or item_count
+			local has_pages = outgoing or mail.previous or mail.more
 			local list_footer = ui.row { height = 26, class = "mail-table-footer", shrink = false, align = "center",
 				-- The Outbox footer trades the shown count for its history toggle.
 				if outgoing then action(if mail.outbox_show_history then "Hide sent history" else "Show sent history", "outbox_history")
 				else ui.text { tostring(shown) .. (if threaded then " threads" elseif shown == 1 then " message" else " messages") .. " shown", class = "muted" },
 				ui.spacer {},
-				action("First", if outgoing then "outbox_first" else "first"),
-				ui.button { label = "Previous", small = true, disabled = not (if outgoing then mail.outbox_previous else mail.previous), msg = { action = if outgoing then "outbox_previous" else "previous" }, to = "provider:mail" },
-				ui.button { label = "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_more" else "next" }, to = "provider:mail" },
+				if has_pages then action(if not outgoing and date_asc then "Latest" else "First", if outgoing then "outbox_first" else "first") else nil,
+				if has_pages then ui.button { label = if not outgoing and date_asc then "Older" else "Previous", small = true, disabled = not (if outgoing then mail.outbox_previous else mail.previous), msg = { action = if outgoing then "outbox_previous" else "previous" }, to = "provider:mail" } else nil,
+				if has_pages then ui.button { label = if not outgoing and date_asc then "Newer" else "Next", small = true, disabled = not (if outgoing then mail.outbox_more else mail.more), msg = { action = if outgoing then "outbox_more" else "next" }, to = "provider:mail" } else nil,
 			}
+			local use_native_related = mail.native_related == true and not outgoing and not mail.scrambled
+			local related_count = if mail.related_count ~= nil then mail.related_count else #related
+			local related_loading = if mail.related_loading ~= nil then mail.related_loading == true else (mail.related == nil and mail.anchor ~= nil)
+			local related_more = if mail.related_more ~= nil then mail.related_more == true else (mail.related ~= nil and mail.related.next ~= nil)
+			local related_scroll = if related_asc and #related > 0 then { row = #related, seq = 1 } else nil
 			local correspondence_pane = if outgoing then nil else ui.column { grow = true, gap = "none",
 				ui.row { height = 27, class = "correspondence-title", shrink = false, align = "center",
 					ui.text { if mail.related_thread then "Reply Thread" else "Correspondence", weight = "medium" },
-					ui.spacer {}, ui.text { tostring(#related) .. " · anchor pinned", class = "muted" },
+					ui.spacer {}, ui.text { tostring(related_count) .. " · anchor pinned", class = "muted" },
 					ui.button { icon = "list", small = true, variant = "ghost", tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" },
 				},
 				table_header(true, state, mail),
-				rows(related, selected and selected.summary.id, true, (mail.related_key or "") .. (if mail.related_thread then "-thread" else "-pairs"), false, columns(mail, true, state), false, list_font_size),
-				ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not mail.related or not mail.related.next, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } },
+				if use_native_related then ui.view {
+					name = "mail-related-list",
+					id = "correspondence-list-native",
+					props = {
+						revision = mail.related_version or 0,
+						selected = (selected and selected.summary.id) or 0,
+						related = true,
+						loading = related_loading,
+						font_family = list_font_family,
+						font_size = list_font_size,
+						columns = columns(mail, true, state),
+					},
+				} else rows(related, selected and selected.summary.id, true, (mail.related_key or "") .. (if mail.related_thread then "-thread" else "-pairs"), false, columns(mail, true, state), false, list_font_size, related_scroll, false, related_loading),
+				if related_more or mail.related_previous then ui.row { height = 26, shrink = false, action("First", "related_first", { anchor = mail.anchor }), ui.button { label = "Next", small = true, disabled = not related_more, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" } } else nil,
 			}
 			if position == "left" or (position == "automatic" and layout == "mail") then
 				local mail_app_list_pane = ui.column { grow = true, gap = "none",
-					(not outgoing and first_sync_prompt(mail, sync)) or mail_app_rows(items, anchor, key, threaded, outgoing),
+					(not outgoing and first_sync_prompt(mail, sync)) or (if use_native_list then native_list_view("cards") else mail_app_rows(items, anchor, key, threaded, outgoing, list_scroll_to, not outgoing)),
 					list_footer,
 				}
 				mail_body = ui.hsplit { id = "mail-app-columns-v1", divider = false,
@@ -1474,7 +1604,7 @@ return mod {
 			else
 				local message_list_pane = ui.column { grow = true, gap = "none",
 					list_header,
-					(not outgoing and first_sync_prompt(mail, sync)) or rows(items, anchor, false, key, threaded, list_columns, outgoing, list_font_size),
+					(not outgoing and first_sync_prompt(mail, sync)) or (if use_native_list then native_list_view("table") else rows(items, anchor, false, key, threaded, list_columns, outgoing, list_font_size, list_scroll_to, not outgoing, false)),
 					list_footer,
 				}
 				mail_body = ui.vsplit { id = "message-table-and-preview", divider = false,
