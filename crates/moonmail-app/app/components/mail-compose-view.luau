@@ -61,7 +61,7 @@ end
 
 local protocols = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
 
--- Sign and encrypt before freezing into the Outbox; choices last this session.
+-- Sign and encrypt before freezing into the Outbox; choices travel with the saved draft.
 local function security_controls(mail, draft)
 	local protection = mail.draft_protection or {}
 	local current = protection.protocol or ""
@@ -79,6 +79,7 @@ local function security_controls(mail, draft)
 		ui.button { icon = "shield", label = label, small = true, variant = "ghost", disabled = protection.busy,
 			tooltip = "Switch to " .. nextp.label .. ". S/MIME uses your keychain; OpenPGP uses your gpg keys",
 			msg = { action = "draft_protection", id = draft.id, field = "protocol", value = nextp.value }, to = "provider:mail" },
+        if draft.quote_blob then ui.button { label = "Remove encrypted quote", small = true, tooltip = "The original text is quoted when this encrypted reply is queued", msg = { action = "draft_protection", id = draft.id, field = "remove_quote" }, to = "provider:mail" } else nil,
 		if current ~= "" then toggle("Sign", "square-pen", protection.sign, "Sign with your " .. label .. " key") else nil,
 		if current ~= "" then toggle("Encrypt", "lock", protection.encrypt, "Encrypt to every recipient and to you; fails if a key is missing") else nil,
 	}

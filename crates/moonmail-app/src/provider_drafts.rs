@@ -60,7 +60,9 @@ impl Mail {
             return Ok(());
         };
         let choices = self.sender_choices(&self.sending_accounts()?, Some(&draft))?;
-        let protection = self.security.draft_snapshot(Some(&draft));
+        let protection = self
+            .security
+            .draft_snapshot(Some(&draft), &self.preferences.security);
         let data = outside::data_from_json(
             json!({"window_name":name,"bound_draft":draft,"choices":choices,"protection":protection,"raise":open,"can_send":!self.demo && self.job.is_none()}),
         );
@@ -187,6 +189,17 @@ impl Mail {
                         draft.identity = identity;
                         draft
                     };
+                if matches!(action, "reply" | "reply_all" | "reply_list")
+                    && let Some((protocol, original)) = self.security.encrypted_original()
+                {
+                    draft.body.clear();
+                    draft.quote_blob = Some(original);
+                    draft.protection = Some(moonmail_core::Protection {
+                        protocol: Some(protocol),
+                        sign: self.preferences.security.protection(&draft).sign,
+                        encrypt: true,
+                    });
+                }
                 if draft.redirect.is_none() {
                     moonmail_network::insert_signature(&mut draft);
                 }
@@ -292,7 +305,6 @@ impl Mail {
                     archive.expire_requests("send", &id_for_write, "The draft was discarded")?;
                     Ok(())
                 })?;
-                self.security.forget_draft(&id);
                 if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
                     self.draft = None;
                 }

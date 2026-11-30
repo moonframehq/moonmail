@@ -25,6 +25,8 @@ fn draft(id: &str) -> Draft {
         identity: None,
         markdown: false,
         redirect: None,
+        protection: None,
+        quote_blob: None,
     }
 }
 

@@ -30,6 +30,7 @@ mod reader_unsubscribe;
 mod reader_worker;
 mod remote_images;
 mod search_worker;
+mod security_settings;
 mod sync_slice;
 mod toolbar;
 mod unread_badges;

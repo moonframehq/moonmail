@@ -65,6 +65,16 @@ fn decode((mut item, recipients): (OutboxItem, String)) -> Result<OutboxItem> {
     Ok(item)
 }
 
+pub struct FrozenDelivery {
+    pub draft_id: String,
+    pub protection: moonmail_core::Protection,
+    /// None keeps original recipients. A split copy restores only its own targets.
+    pub split_bcc: Option<String>,
+    pub blob: String,
+    pub recipients: Vec<String>,
+    pub message_id: Option<String>,
+}
+
 impl Archive {
     pub fn queue(
         &mut self,
@@ -108,7 +118,63 @@ impl Archive {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if Self::read_draft(&transaction, &draft.id)?.as_ref() != Some(draft) {
+        Self::approve_saved_draft(&transaction, draft, approval)?;
+        let id = Self::insert_queued(&transaction, draft, account, blob, recipients, message_id)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    pub fn queue_protected_deliveries(
+        &mut self,
+        draft: &Draft,
+        account: &str,
+        deliveries: &[FrozenDelivery],
+        saved: bool,
+        approval: Option<i64>,
+    ) -> Result<Vec<i64>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if saved {
+            Self::approve_saved_draft(&tx, draft, approval)?;
+        }
+        if deliveries.first().is_none_or(|d| d.draft_id != draft.id) {
+            return Err(Error::Invalid("Missing primary delivery"));
+        }
+        let mut ids = Vec::new();
+        for (index, delivery) in deliveries.iter().enumerate() {
+            let mut snapshot = draft.clone();
+            snapshot.id.clone_from(&delivery.draft_id);
+            snapshot.protection = Some(delivery.protection);
+            if let Some(bcc) = &delivery.split_bcc {
+                snapshot.bcc.clone_from(bcc);
+                if !bcc.is_empty() {
+                    snapshot.recipients.clear();
+                    snapshot.cc.clear();
+                }
+            }
+            if index > 0 && tx.query_row("SELECT EXISTS(SELECT 1 FROM drafts WHERE id=?1 UNION ALL SELECT 1 FROM outbox WHERE draft_id=?1)",[&snapshot.id],|r|r.get::<_,bool>(0))? {
+                return Err(Error::Invalid("Duplicate encrypted delivery ID"));
+            }
+            ids.push(Self::insert_queued(
+                &tx,
+                &snapshot,
+                account,
+                &delivery.blob,
+                &delivery.recipients,
+                delivery.message_id.as_deref(),
+            )?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn approve_saved_draft(
+        transaction: &rusqlite::Transaction<'_>,
+        draft: &Draft,
+        approval: Option<i64>,
+    ) -> Result<()> {
+        if Self::read_draft(transaction, &draft.id)?.as_ref() != Some(draft) {
             return Err(Error::Invalid(
                 "Draft changed or was discarded before queueing",
             ));
@@ -126,9 +192,7 @@ impl Archive {
             "UPDATE agent_requests SET state='expired',detail='The draft was queued' WHERE kind='send' AND target=?1 AND state='pending'",
             [&draft.id],
         )?;
-        let id = Self::insert_queued(&transaction, draft, account, blob, recipients, message_id)?;
-        transaction.commit()?;
-        Ok(id)
+        Ok(())
     }
 
     fn insert_queued(
@@ -303,6 +367,17 @@ impl Archive {
     /// under a fresh ID. The original tombstone and frozen bytes remain immutable.
     /// Duplicate edit requests fail without making duplicate drafts.
     pub fn restore_outbox_draft(&mut self, id: i64, new_id: &str) -> Result<Draft> {
+        self.restore_outbox_with_protection(id, new_id, None)
+    }
+
+    /// A legacy snapshot may lack protection metadata. Use the frozen MIME
+    /// envelope supplied by the composer when restoring that snapshot.
+    pub fn restore_outbox_with_protection(
+        &mut self,
+        id: i64,
+        new_id: &str,
+        legacy: Option<moonmail_core::Protection>,
+    ) -> Result<Draft> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -324,6 +399,9 @@ impl Archive {
         let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM drafts WHERE id=?1 UNION ALL SELECT 1 FROM outbox WHERE draft_id=?1)", [new_id], |row|row.get(0))?;
         if new_id.is_empty() || exists {
             return Err(Error::Invalid("Choose a fresh draft ID"));
+        }
+        if draft.redirect.is_none() && draft.protection.is_none() {
+            draft.protection = legacy;
         }
         draft.id = new_id.to_owned();
         Self::persist_draft(&transaction, &draft)?;

@@ -77,6 +77,16 @@ impl Archive {
         predicate: &MailPredicate,
         cap: u64,
     ) -> std::result::Result<ScopeCount, SearchError<I::Error>> {
+        self.count_predicate_with_session(index, None, predicate, cap)
+    }
+
+    pub fn count_predicate_with_session<I: SearchIndex>(
+        &mut self,
+        index: &I,
+        session: Option<&I>,
+        predicate: &MailPredicate,
+        cap: u64,
+    ) -> std::result::Result<ScopeCount, SearchError<I::Error>> {
         let compiled = crate::predicates::compile(predicate)?;
         let Some(mut scope) = self.scope(&MailQuery::default())? else {
             return Ok(ScopeCount::default());
@@ -92,26 +102,31 @@ impl Archive {
         let mut failure = None;
         {
             let mut insert = transaction
-                .prepare_cached("INSERT INTO count_terms VALUES (?1,?2)")
+                .prepare_cached("INSERT OR IGNORE INTO count_terms VALUES (?1,?2)")
                 .map_err(Error::from)?;
-            index
-                .visit_terms(&compiled.terms, |term, id| {
-                    let result = i64::try_from(id.0)
-                        .map_err(|_| Error::Invalid("Invalid search ID"))
-                        .and_then(|id| {
-                            insert
-                                .execute(params![term as i64, id])
-                                .map_err(Error::from)
-                        });
-                    match result {
-                        Ok(_) => true,
-                        Err(error) => {
-                            failure = Some(error);
-                            false
-                        },
-                    }
-                })
-                .map_err(SearchError::Index)?;
+            for index in std::iter::once(index).chain(session) {
+                index
+                    .visit_terms(&compiled.terms, |term, id| {
+                        let result = i64::try_from(id.0)
+                            .map_err(|_| Error::Invalid("Invalid search ID"))
+                            .and_then(|id| {
+                                insert
+                                    .execute(params![term as i64, id])
+                                    .map_err(Error::from)
+                            });
+                        match result {
+                            Ok(_) => true,
+                            Err(error) => {
+                                failure = Some(error);
+                                false
+                            },
+                        }
+                    })
+                    .map_err(SearchError::Index)?;
+                if failure.is_some() {
+                    break;
+                }
+            }
         }
         if let Some(error) = failure {
             return Err(error.into());

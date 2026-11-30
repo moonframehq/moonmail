@@ -2,6 +2,8 @@
 //! through the user's `gpg`, behind narrow per-operation traits. Nothing here
 //! stores keys, decrypted content, or changes the original message bytes.
 mod analyze;
+#[cfg(target_os = "macos")]
+mod certificate_policy;
 mod cms;
 mod engine;
 pub mod gpg;
@@ -16,8 +18,9 @@ pub mod structure;
 
 pub use {
     analyze::{Analysis, AnalyzeError, analyze},
-    engine::{DetachedSignature, Encryptor, Opened, Opener, Signer, Verifier},
+    engine::{DetachedSignature, Encryptor, InlineVerifier, Opened, Opener, Signer, Verifier},
     gpg::{Gpg, GpgError},
-    outgoing::{ProtectError, Protection, protect},
-    status::{Protocol, SecurityReport, SignatureReport, SignatureStatus, Verdict, Verification},
+    moonmail_core::{Protection, Protocol},
+    outgoing::{ProtectError, hidden_recipients, protect},
+    status::{SecurityReport, SignatureReport, SignatureStatus, Verdict, Verification},
 };

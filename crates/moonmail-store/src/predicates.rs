@@ -151,6 +151,15 @@ impl Archive {
         index: &I,
         predicate: &MailPredicate,
     ) -> std::result::Result<(), SearchError<I::Error>> {
+        self.prepare_predicate_with_session(index, None, predicate)
+    }
+
+    pub fn prepare_predicate_with_session<I: SearchIndex>(
+        &mut self,
+        index: &I,
+        session: Option<&I>,
+        predicate: &MailPredicate,
+    ) -> std::result::Result<(), SearchError<I::Error>> {
         let compiled = compile(predicate)?;
         // Only the connection's TEMP database is written: never acquire a main write lock.
         let transaction =
@@ -159,26 +168,31 @@ impl Archive {
         let mut failure = None;
         {
             let mut insert = transaction
-                .prepare("INSERT INTO search_terms VALUES (?1,?2)")
+                .prepare("INSERT OR IGNORE INTO search_terms VALUES (?1,?2)")
                 .map_err(Error::from)?;
-            index
-                .visit_terms(&compiled.terms, |term, id| {
-                    let result = i64::try_from(id.0)
-                        .map_err(|_| Error::Invalid("Invalid search ID"))
-                        .and_then(|id| {
-                            insert
-                                .execute(params![term as i64, id])
-                                .map_err(Error::from)
-                        });
-                    match result {
-                        Ok(_) => true,
-                        Err(error) => {
-                            failure = Some(error);
-                            false
-                        },
-                    }
-                })
-                .map_err(SearchError::Index)?;
+            for index in std::iter::once(index).chain(session) {
+                index
+                    .visit_terms(&compiled.terms, |term, id| {
+                        let result = i64::try_from(id.0)
+                            .map_err(|_| Error::Invalid("Invalid search ID"))
+                            .and_then(|id| {
+                                insert
+                                    .execute(params![term as i64, id])
+                                    .map_err(Error::from)
+                            });
+                        match result {
+                            Ok(_) => true,
+                            Err(error) => {
+                                failure = Some(error);
+                                false
+                            },
+                        }
+                    })
+                    .map_err(SearchError::Index)?;
+                if failure.is_some() {
+                    break;
+                }
+            }
         }
         if let Some(error) = failure {
             return Err(error.into());

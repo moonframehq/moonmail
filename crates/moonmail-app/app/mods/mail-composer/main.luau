@@ -67,6 +67,7 @@ return mod {
 				if state.window_name then
 					state.can_send = not mail.busy and not mail.demo
 					if not draft or draft.id ~= state.draft_id then return state end
+					state.draft_protection = mail.draft_protection
 					bound_draft = draft
 				end
 				if not draft or draft.id ~= state.draft_id then
@@ -97,10 +98,11 @@ return mod {
 			mail = table.clone(mail)
 			mail.draft = bound_draft
 			mail.from_accounts = state.from_choices
-			local per_draft = mail.draft_protections and state.draft_id and mail.draft_protections[state.draft_id]
+			local per_draft = bound_draft and bound_draft.protection
 			local busy = (mail.draft_protection and mail.draft_protection.busy) or false
 			if per_draft then
-				mail.draft_protection = per_draft
+				mail.draft_protection = table.clone(per_draft)
+				mail.draft_protection.busy = busy
 			elseif state.draft_protection then
 				local copy = table.clone(state.draft_protection)
 				copy.busy = busy

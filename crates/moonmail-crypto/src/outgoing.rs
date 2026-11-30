@@ -6,29 +6,12 @@
 //! Sign-and-encrypt nests: the `multipart/signed` entity is encrypted, as
 //! RFC 8551 §3.7 and RFC 3156 §6.1 describe, for both protocols.
 //!
-//! Encryption refuses Bcc recipients. Each recipient's key ID (OpenPGP) or
-//! certificate issuer and serial (S/MIME) is readable in the one encrypted
-//! part every recipient gets, which would reveal them. GnuPG can hide key IDs
-//! but the Security framework cannot, and separate per-Bcc copies would need
-//! several Outbox entries for one draft.
+//! A hidden recipient must receive a separate delivery. The compose worker
+//! splits those copies before submitting any of them to the Outbox.
 use {
-    crate::{Encryptor, Protocol, Signer, structure::canonical},
+    crate::{Encryptor, Protection, Protocol, Signer, structure::canonical},
     base64::Engine,
-    serde::{Deserialize, Serialize},
 };
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Protection {
-    pub protocol: Option<Protocol>,
-    pub sign: bool,
-    pub encrypt: bool,
-}
-
-impl Protection {
-    pub fn is_requested(&self) -> bool {
-        self.protocol.is_some() && (self.sign || self.encrypt)
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtectError<S: std::error::Error + 'static, E: std::error::Error + 'static> {
@@ -70,8 +53,9 @@ pub fn protect<S: Signer, E: Encryptor>(
         .position(|window| window == b"\r\n\r\n")
         .ok_or(ProtectError::Malformed)?;
     if protection.encrypt {
-        let bcc = hidden_recipients(&raw[..split + 2], sender, recipients);
-        if !bcc.is_empty() {
+        let mut bcc = hidden_recipients(&raw[..split + 2], recipients);
+        bcc.retain(|a| !same_mailbox(a, sender));
+        if !bcc.is_empty() && recipients.len() != 1 {
             return Err(ProtectError::Bcc(bcc));
         }
     }
@@ -88,10 +72,7 @@ pub fn protect<S: Signer, E: Encryptor>(
     if protection.encrypt {
         let mut targets: Vec<String> = Vec::with_capacity(recipients.len() + 1);
         for address in recipients.iter().map(String::as_str).chain([sender]) {
-            if !targets
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(address))
-            {
+            if !targets.iter().any(|known| same_mailbox(known, address)) {
                 targets.push(address.to_owned());
             }
         }
@@ -106,8 +87,15 @@ pub fn protect<S: Signer, E: Encryptor>(
     Ok(message)
 }
 
-/// Envelope recipients that no To or Cc header names, other than the sender.
-fn hidden_recipients(headers: &[u8], sender: &str, recipients: &[String]) -> Vec<String> {
+fn same_mailbox(a: &str, b: &str) -> bool {
+    match (a.rsplit_once('@'), b.rsplit_once('@')) {
+        (Some((al, ad)), Some((bl, bd))) => al == bl && ad.eq_ignore_ascii_case(bd),
+        _ => a == b,
+    }
+}
+
+/// Envelope recipients that no To or Cc header names.
+pub fn hidden_recipients(headers: &[u8], recipients: &[String]) -> Vec<String> {
     let mut visible: Vec<String> = Vec::new();
     if let Ok((fields, _)) = mailparse::parse_headers(headers) {
         for field in fields.iter().filter(|field| {
@@ -129,10 +117,9 @@ fn hidden_recipients(headers: &[u8], sender: &str, recipients: &[String]) -> Vec
     recipients
         .iter()
         .filter(|address| {
-            !address.eq_ignore_ascii_case(sender)
-                && !visible
-                    .iter()
-                    .any(|known| known.trim().eq_ignore_ascii_case(address.trim()))
+            !visible
+                .iter()
+                .any(|known| same_mailbox(known.trim(), address.trim()))
         })
         .cloned()
         .collect()
@@ -149,7 +136,7 @@ fn headers_split(headers: &[u8], body: &[u8]) -> (Vec<u8>, Vec<u8>) {
         if !matches!(line.first(), Some(b' ' | b'\t')) {
             let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
             let name = String::from_utf8_lossy(name).trim().to_ascii_lowercase();
-            skip = name == "mime-version";
+            skip = matches!(name.as_str(), "mime-version" | "bcc");
             into_inner = name.starts_with("content-");
         }
         if skip {
@@ -293,7 +280,7 @@ mod tests {
 
     #[test]
     fn encryption_refuses_bcc_recipients_before_encrypting() {
-        let (result, encrypted) = run(&["b@example.test", "hidden@example.test", "C@example.test"]);
+        let (result, encrypted) = run(&["b@example.test", "hidden@example.test", "c@EXAMPLE.test"]);
         assert!(!encrypted);
         assert!(
             matches!(result, Err(ProtectError::Bcc(ref bcc)) if bcc == &["hidden@example.test"])

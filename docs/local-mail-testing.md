@@ -58,6 +58,24 @@ Supplying this variable requires valid readiness/CA files and a reachable daemon
 a failure does not fall back to an in-process fixture. Use a fresh daemon for each
 test campaign to avoid filling its small quotas.
 
+## Signed and encrypted messages
+
+Run `just test-crypto` with GnuPG installed. On macOS this also exercises
+Apple CMS with OpenSSL as an independent sender and recipient. The exchange
+tests generate new Alice and Bob identities each run. GnuPG uses separate
+temporary homes and exchanges public keys. S/MIME uses a temporary sender
+Keychain, temporary OpenSSL files, and a test CA passed directly to verification.
+The assertions compare the complete MIME body, including a binary attachment,
+after signing alone, encryption alone, and signing followed by encryption.
+
+Run `just test-smime-vm` inside a dedicated disposable macOS VM to also
+exercise Apple's native **receive** path. The runner temporarily selects an
+empty test Keychain for the guest account. It checks decryption with the
+recipient key missing, imports the one-time recipient identity there, and
+repeats the exchange. On exit it restores the guest's original search list
+and removes the temporary Keychain. The macOS job in the local-mail workflow
+runs both suites.
+
 ## Docker
 
 ```sh

@@ -40,6 +40,8 @@ pub enum GpgError {
 pub struct Gpg {
     program: PathBuf,
     home: Option<PathBuf>,
+    retrieve: bool,
+    keys: std::collections::BTreeMap<String, String>,
 }
 
 /// Apps opened from Finder do not inherit a shell PATH, so look in the usual
@@ -57,6 +59,8 @@ impl Gpg {
         Self {
             program: program.into(),
             home: None,
+            retrieve: false,
+            keys: Default::default(),
         }
     }
 
@@ -87,6 +91,21 @@ impl Gpg {
         self
     }
 
+    pub fn with_key_lookup(mut self) -> Self {
+        self.retrieve = true;
+        self
+    }
+    pub fn with_keys(mut self, keys: std::collections::BTreeMap<String, String>) -> Self {
+        self.keys = keys;
+        self
+    }
+    fn selector(&self, address: &str) -> String {
+        self.keys
+            .get(&address.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| format!("<{address}>"))
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         if let Some(home) = &self.home {
@@ -95,10 +114,19 @@ impl Gpg {
         command.args([
             "--batch",
             "--no-tty",
-            "--no-auto-key-retrieve",
+            if self.retrieve {
+                "--auto-key-retrieve"
+            } else {
+                "--no-auto-key-retrieve"
+            },
             "--max-output",
             "67108864",
         ]);
+        if self.retrieve {
+            command.args(["--auto-key-locate", "local,wkd"]);
+        } else {
+            command.args(["--auto-key-locate", "clear,local"]);
+        }
         command
     }
 
@@ -183,6 +211,34 @@ impl Gpg {
             None => email(&signature.signer).into_iter().collect(),
         };
         Ok(Some(Verification {
+            certificate: None,
+            details: status
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        keyword_of(s),
+                        "VALIDSIG"
+                            | "GOODSIG"
+                            | "BADSIG"
+                            | "ERRSIG"
+                            | "NO_PUBKEY"
+                            | "TRUST_FULLY"
+                            | "TRUST_MARGINAL"
+                            | "TRUST_UNDEFINED"
+                            | "TRUST_ULTIMATE"
+                            | "EXPKEYSIG"
+                            | "REVKEYSIG"
+                    )
+                })
+                .map(|s| {
+                    s.chars()
+                        .filter(|c| !c.is_control())
+                        .take(512)
+                        .collect::<String>()
+                })
+                .take(16)
+                .collect::<Vec<_>>()
+                .join("\n"),
             status: signature.status,
             signer: signature.signer,
             addresses,
@@ -398,12 +454,28 @@ impl Verifier for Gpg {
         let run = self.run(command, content)?;
         if !is_detached(&run.status) {
             return Ok(Verification {
+                certificate: None,
+                details: String::new(),
                 status: SignatureStatus::Invalid,
                 signer: String::new(),
                 addresses: Vec::new(),
             });
         }
         self.verification(&run.status)?.ok_or(GpgError::NoResult)
+    }
+}
+
+impl crate::InlineVerifier for Gpg {
+    fn verify_inline(&self, payload: &[u8]) -> Result<Opened, GpgError> {
+        let mut command = self.command();
+        command.args(["--output", "-", "--verify"]);
+        let run = self.run(command, payload)?;
+        let signature = self.verification(&run.status)?.ok_or(GpgError::NoResult)?;
+        Ok(Opened {
+            signature: Some(signature),
+            content: run.stdout,
+            encrypted: false,
+        })
     }
 }
 
@@ -442,7 +514,7 @@ impl Signer for Gpg {
                 "SHA256",
                 "--local-user",
             ])
-            .arg(format!("<{sender}>"));
+            .arg(self.selector(sender));
         let run = self.run(command, content)?;
         let created = run
             .status
@@ -476,7 +548,7 @@ impl Encryptor for Gpg {
         let mut command = self.command();
         command.args(["--armor", "--encrypt"]);
         for recipient in recipients {
-            command.arg("--recipient").arg(format!("<{recipient}>"));
+            command.arg("--recipient").arg(self.selector(recipient));
         }
         let run = self.run(command, content)?;
         if let Some(line) = run

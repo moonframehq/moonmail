@@ -42,12 +42,12 @@ local function port_for_mode(kind, old_mode, new_mode, port)
 	return port
 end
 
-local DEFAULTS = { interface_family = ".AppleSystemUIFont", list_family = "JetBrains Mono", font_size = "12", reader_family = "Helvetica", reader_size = "12", reader_renderer = "webkit", load_remote_images = false, threaded = false, mark_read = true, sync_minutes = "15", app_icon = "wax-seal", layout = "mail" }
+local DEFAULTS = { interface_family = ".AppleSystemUIFont", list_family = "JetBrains Mono", font_size = "12", reader_family = "Helvetica", reader_size = "12", reader_renderer = "webkit", lookup_keys = false, collect_certificates = false, load_remote_images = false, threaded = false, mark_read = true, sync_minutes = "15", app_icon = "wax-seal", layout = "mail" }
 local PAGES = { { "appearance", "Appearance", "palette", "#8b5cf6" }, { "fonts", "Fonts", "case-sensitive", "#f28b35" }, { "reading", "Reading & Lists", "list-tree", "#3894ef" }, { "sync", "Synchronization", "refresh-cw", "#3894ef" }, { "account", "Internet Accounts", "at-sign", "#3478f6" }, { "storage", "Storage", "archive", "#8b929b" } }
 local function values(p)
 	p = p or {}
 	return { interface_family = p.interface_family or DEFAULTS.interface_family, list_family = p.list_family or DEFAULTS.list_family,
-		font_size = tostring(p.font_size or 12), reader_family = (p.reader or {}).family or "Helvetica", reader_size = tostring((p.reader or {}).size or 12), reader_renderer = p.reader_renderer or DEFAULTS.reader_renderer, load_remote_images = p.load_remote_images == true, threaded = p.threaded == true, mark_read = p.mark_read ~= false, sync_minutes = tostring(p.sync_minutes or 15), app_icon = p.app_icon or DEFAULTS.app_icon, layout = p.layout or DEFAULTS.layout }
+		font_size = tostring(p.font_size or 12), reader_family = (p.reader or {}).family or "Helvetica", reader_size = tostring((p.reader or {}).size or 12), reader_renderer = p.reader_renderer or DEFAULTS.reader_renderer, lookup_keys = (p.security or {}).lookup_keys == true, collect_certificates = (p.security or {}).collect_certificates == true, load_remote_images = p.load_remote_images == true, threaded = p.threaded == true, mark_read = p.mark_read ~= false, sync_minutes = tostring(p.sync_minutes or 15), app_icon = p.app_icon or DEFAULTS.app_icon, layout = p.layout or DEFAULTS.layout }
 end
 local function preview(state)
 	local size = if state.font_target == "reader_family" then state.values.reader_size else state.values.font_size
@@ -280,6 +280,12 @@ return mod {
 					}),
 					hairline(),
 					row("Automatically load remote images", "For every email you open. Senders can learn when you read a message and see your IP address.", switch(v.load_remote_images, { toggle = "load_remote_images" })),
+					hairline(),
+					row("Collect S/MIME certificates", "Save a signer’s public certificate to Keychain after its signature, trust and sender address verify.", switch(v.collect_certificates, { toggle = "collect_certificates" })),
+					hairline(),
+					row("Look up OpenPGP keys", "Allow GnuPG to contact key services for missing signer and recipient keys.", switch(v.lookup_keys, { toggle = "lookup_keys" })),
+					hairline(),
+					row("Encrypted message search", "Unlock the messages you included in search. Their decrypted text stays in memory until you quit.", ui.row {gap = "small", action("Unlock search", "security_unlock_search"), action("Clear list", "security_clear_search")}),
 					hairline(),
 					row("Group messages into threads", "Expand a conversation using its disclosure arrow.", switch(v.threaded, { toggle = "threaded" })),
 					hairline(),

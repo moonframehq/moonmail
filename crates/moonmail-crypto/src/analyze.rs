@@ -15,7 +15,7 @@ pub enum AnalyzeError<S: std::error::Error + 'static, P: std::error::Error + 'st
 
 /// The reader's view of one message. `content` is the recovered inner MIME
 /// entity when the body was opaque (decrypted, or S/MIME signed-data); it is
-/// for display from memory only and must not be written to disk or indexed.
+/// kept in memory for display and optional session search.
 #[derive(Debug, Default)]
 pub struct Analysis {
     pub report: SecurityReport,
@@ -37,7 +37,7 @@ pub fn analyze<S, P>(
 ) -> Result<Analysis, AnalyzeError<<S as Verifier>::Error, <P as Verifier>::Error>>
 where
     S: Verifier + Opener<Error = <S as Verifier>::Error>,
-    P: Verifier + Opener<Error = <P as Verifier>::Error>,
+    P: crate::InlineVerifier + Verifier + Opener<Error = <P as Verifier>::Error>,
 {
     analyze_at(raw, from, smime, pgp, decrypt, 0)
 }
@@ -52,10 +52,98 @@ fn analyze_at<S, P>(
 ) -> Result<Analysis, AnalyzeError<<S as Verifier>::Error, <P as Verifier>::Error>>
 where
     S: Verifier + Opener<Error = <S as Verifier>::Error>,
-    P: Verifier + Opener<Error = <P as Verifier>::Error>,
+    P: crate::InlineVerifier + Verifier + Opener<Error = <P as Verifier>::Error>,
+{
+    analyze_envelope(raw, envelope(raw)?, from, smime, pgp, decrypt, depth)
+}
+
+fn analyze_envelope<S, P>(
+    raw: &[u8],
+    envelope: Envelope,
+    from: &[String],
+    smime: &S,
+    pgp: &P,
+    decrypt: bool,
+    depth: usize,
+) -> Result<Analysis, AnalyzeError<<S as Verifier>::Error, <P as Verifier>::Error>>
+where
+    S: Verifier + Opener<Error = <S as Verifier>::Error>,
+    P: crate::InlineVerifier + Opener<Error = <P as Verifier>::Error>,
 {
     let mut report = SecurityReport::default();
-    match envelope(raw)? {
+    match envelope {
+        Envelope::Mixed(parts) => {
+            let mut content = Vec::new();
+            let mut copied = 0;
+            let mut pending_decryption = false;
+            for part in parts {
+                let inner = analyze_envelope(
+                    &raw[part.range.clone()],
+                    part.envelope,
+                    from,
+                    smime,
+                    pgp,
+                    decrypt,
+                    depth,
+                )?;
+                report.part_labels.push(format!(
+                    "MIME part {} only · {}",
+                    part.number,
+                    inner.report.label()
+                ));
+                report.protocol = report.protocol.or(inner.report.protocol);
+                report.encrypted |= inner.report.encrypted;
+                pending_decryption |= inner.report.encrypted && !inner.report.decrypted;
+                if let Some(signature) = inner.report.signature
+                    && report
+                        .signature
+                        .as_ref()
+                        .is_none_or(|s| signature.verdict < s.verdict)
+                {
+                    report.signature = Some(signature);
+                }
+                if let Some(bytes) = inner.content {
+                    content.extend_from_slice(&raw[copied..part.range.start]);
+                    content.extend_from_slice(&bytes);
+                    copied = part.range.end;
+                }
+            }
+            report.decrypted = report.encrypted && !pending_decryption;
+            let content = if copied == 0 {
+                None
+            } else {
+                content.extend_from_slice(&raw[copied..]);
+                Some(content)
+            };
+            Ok(Analysis { report, content })
+        },
+        Envelope::Inline { payload, encrypted } => {
+            report.protocol = Some(crate::Protocol::OpenPgp);
+            report.encrypted = encrypted;
+            if encrypted && !decrypt {
+                return Ok(Analysis {
+                    report,
+                    content: None,
+                });
+            }
+            let opened = if encrypted {
+                pgp.open(&payload)
+            } else {
+                pgp.verify_inline(&payload)
+            }
+            .map_err(AnalyzeError::OpenPgp)?;
+            report.decrypted = opened.encrypted;
+            report.signature = opened
+                .signature
+                .map(|v| SignatureReport::new(v, from, crate::Protocol::OpenPgp));
+            // Inline plaintext may itself begin with MIME-looking headers.
+            let mut content = b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+            content.extend_from_slice(&opened.content);
+            Ok(Analysis {
+                report,
+                content: Some(content),
+            })
+        },
         Envelope::Plain => Ok(Analysis::default()),
         Envelope::Unsupported(protocol) => {
             report.unsupported = Some(if protocol.is_empty() {
@@ -82,10 +170,27 @@ where
                     .map_err(AnalyzeError::OpenPgp)?,
             };
             report.protocol = Some(protocol);
-            report.signature = Some(SignatureReport::new(verification, from));
+            report.signature = Some(SignatureReport::new(verification, from, protocol));
+            let mut opened = None;
+            if depth + 1 < MAX_DEPTH {
+                let inner = analyze_at(&content, from, smime, pgp, decrypt, depth + 1)?;
+                report.encrypted = inner.report.encrypted;
+                report.decrypted = inner.report.decrypted;
+                report.part_labels = inner.report.part_labels;
+                report.unsupported = inner.report.unsupported;
+                if let Some(signature) = inner.report.signature
+                    && report
+                        .signature
+                        .as_ref()
+                        .is_none_or(|s| signature.verdict < s.verdict)
+                {
+                    report.signature = Some(signature);
+                }
+                opened = inner.content;
+            }
             Ok(Analysis {
                 report,
-                content: None,
+                content: opened,
             })
         },
         Envelope::Opaque {
@@ -109,23 +214,17 @@ where
             report.decrypted = opened.encrypted;
             report.signature = opened
                 .signature
-                .map(|verification| SignatureReport::new(verification, from));
+                .map(|verification| SignatureReport::new(verification, from, protocol));
             let outer_encrypted = report.encrypted;
             let mut content = opened.content;
             if depth + 1 < MAX_DEPTH {
                 let inner = analyze_at(&content, from, smime, pgp, decrypt, depth + 1)?;
+                report.part_labels.extend(inner.report.part_labels);
                 if let Some(inner_sig) = inner.report.signature {
-                    let rank = |verdict: crate::Verdict| match verdict {
-                        crate::Verdict::Invalid => 0,
-                        crate::Verdict::SignerMismatch => 1,
-                        crate::Verdict::UnknownKey => 2,
-                        crate::Verdict::Untrusted => 3,
-                        crate::Verdict::Valid => 4,
-                    };
                     let replace = report
                         .signature
                         .as_ref()
-                        .is_none_or(|outer_sig| rank(inner_sig.verdict) < rank(outer_sig.verdict));
+                        .is_none_or(|s| inner_sig.verdict < s.verdict);
                     if replace {
                         report.signature = Some(inner_sig);
                     }

@@ -6,6 +6,8 @@ mod correspondents;
 mod counts;
 mod demo;
 mod drafts;
+mod encrypted_search;
+pub use encrypted_search::MAX_ENCRYPTED_SEARCH_MESSAGES;
 mod error;
 mod expunge;
 mod external_blobs;
@@ -45,7 +47,10 @@ mod writer;
 
 pub use {
     activity::{Activity, Call},
-    archive::{Archive, IncomingMessage, IndexWork, SCHEMA_VERSION, StoredMime, WalCheckpoint},
+    archive::{
+        Archive, IncomingMessage, IndexWork, SCHEMA_VERSION, StoredMime, WalCheckpoint,
+        display_text,
+    },
     blobs::{BlobError, FileBlobs, content_digest},
     correspondents::Correspondent,
     counts::ScopeCount,
@@ -68,7 +73,7 @@ pub use {
     msgvault::{MsgvaultAccount, MsgvaultChange, MsgvaultState},
     mute::MuteOutcome,
     operations::PendingFlag,
-    outbox::{OutboxItem, OutboxPage},
+    outbox::{FrozenDelivery, OutboxItem, OutboxPage},
     partitions::{PartitionBucket, PartitionField, PartitionPage},
     recipient_suggestions::{RecipientSuggestion, SUGGESTION_WINDOW},
     remote_drafts::RemoteDraftSource,

@@ -1,10 +1,8 @@
 //! S/MIME through the macOS Security framework (CMS). Identities and
 //! certificates come from the user's keychains; private keys never leave them.
 //!
-//! Limits: trust uses the basic X.509 policy (chain to a trusted anchor, dates,
-//! key usage) because the safe bindings do not expose Apple's S/MIME policy;
-//! the From comparison in [`crate::SignatureReport`] covers the address
-//! binding. Decryption searches the default keychain list, as Mail.app does.
+//! Signature trust also requires the system email certificate policy.
+//! CMS decryption searches the default Keychain list.
 use {
     crate::{
         DetachedSignature, Encryptor, Opened, Opener, SignatureStatus, Signer, Verification,
@@ -23,6 +21,8 @@ use {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SmimeError {
+    #[error("could not evaluate the email certificate policy")]
+    Policy(#[from] std::io::Error),
     #[error("the Security framework rejected the S/MIME data")]
     Security(#[from] security_framework::base::Error),
     #[error(
@@ -45,6 +45,7 @@ const MISSING_KEY: [i32; 2] = [-25300, -25257];
 pub struct AppleSmime {
     keychains: Vec<SecKeychain>,
     anchors: Vec<SecCertificate>,
+    serials: std::collections::BTreeMap<String, String>,
 }
 
 impl AppleSmime {
@@ -66,6 +67,17 @@ impl AppleSmime {
         self
     }
 
+    pub fn with_serials(mut self, serials: std::collections::BTreeMap<String, String>) -> Self {
+        self.serials = serials;
+        self
+    }
+    fn matches(&self, cert: &SecCertificate, address: &str) -> bool {
+        binds(cert, address)
+            && self
+                .serials
+                .get(&address.to_ascii_lowercase())
+                .is_none_or(|s| serial(cert).eq_ignore_ascii_case(s))
+    }
     fn search(&self, class: ItemClass) -> Result<Vec<Reference>, SmimeError> {
         let mut options = ItemSearchOptions::new();
         options.class(class).load_refs(true).limit(Limit::All);
@@ -91,7 +103,7 @@ impl AppleSmime {
             .find_map(|reference| match reference {
                 Reference::Identity(identity) => identity
                     .certificate()
-                    .is_ok_and(|certificate| binds(&certificate, sender))
+                    .is_ok_and(|certificate| self.matches(&certificate, sender))
                     .then_some(identity),
                 _ => None,
             })
@@ -102,13 +114,13 @@ impl AppleSmime {
         self.search(ItemClass::certificate())?
             .into_iter()
             .find_map(|reference| match reference {
-                Reference::Certificate(certificate) if binds(&certificate, address) => {
+                Reference::Certificate(certificate) if self.matches(&certificate, address) => {
                     Some(certificate)
                 },
                 Reference::Identity(identity) => identity
                     .certificate()
                     .ok()
-                    .filter(|certificate| binds(certificate, address)),
+                    .filter(|certificate| self.matches(certificate, address)),
                 _ => None,
             })
             .ok_or_else(|| SmimeError::NoCertificate(address.to_owned()))
@@ -184,7 +196,19 @@ impl AppleSmime {
                     unique.push(address);
                 }
             }
+            let status = if status == SignatureStatus::Valid
+                && !crate::certificate_policy::trusted(&trust.chain(), &self.anchors)?
+            {
+                SignatureStatus::Untrusted
+            } else {
+                status
+            };
             let verification = Verification {
+                details: certificate
+                    .as_ref()
+                    .map(|c| crate::certificate_policy::describe(c, &trust.chain()))
+                    .unwrap_or_default(),
+                certificate: certificate.as_ref().map(SecCertificate::to_der),
                 status,
                 signer: certificate
                     .map(|certificate| certificate.subject_summary())
@@ -199,6 +223,23 @@ impl AppleSmime {
             }
         }
         worst.ok_or(SmimeError::Unsigned)
+    }
+}
+
+fn serial(certificate: &SecCertificate) -> String {
+    certificate
+        .serial_number_bytes()
+        .unwrap_or_default()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+
+/// Add a public signer certificate without changing its trust settings.
+pub fn remember_certificate(bytes: &[u8]) -> Result<(), SmimeError> {
+    match SecCertificate::from_der(bytes)?.add_to_keychain(None) {
+        Err(e) if e.code() == -25299 => Ok(()),
+        result => Ok(result?),
     }
 }
 
@@ -223,6 +264,8 @@ impl Verifier for AppleSmime {
         // eContent (which would verify embedded text instead of `content`).
         if !crate::cms::is_detached_signed_data(signature) {
             return Ok(Verification {
+                certificate: None,
+                details: String::new(),
                 status: SignatureStatus::Invalid,
                 signer: String::new(),
                 addresses: Vec::new(),

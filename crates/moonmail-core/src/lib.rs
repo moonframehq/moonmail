@@ -5,6 +5,8 @@ mod keywords;
 mod mail;
 mod mime;
 mod predicate;
+mod protection;
+pub use protection::{Protection, Protocol};
 mod search;
 
 pub use {

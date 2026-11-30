@@ -19,7 +19,7 @@ impl Archive {
             .query_row(
                 "SELECT id,updated
                  FROM drafts
-                 WHERE account=?1 AND dirty AND redirect_json IS NULL
+                 WHERE account=?1 AND dirty AND redirect_json IS NULL AND quote_blob IS NULL
                  AND updated>?2
                  AND NOT EXISTS(SELECT 1
                  FROM draft_uploads

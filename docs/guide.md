@@ -587,61 +587,80 @@ shows one of these results:
   valid (fully, marginally or ultimately) bind an address: a user ID anyone
   added to their own key without certification does not.
 
-Checks run on a worker thread. The stored original is never changed. An LF-only
-archive copy is checked with CRLF line endings restored. Moonmail looks only at
-the outer envelope, so a signed part nested inside `multipart/mixed` (for
-example, after a mailing list footer) shows no status. Inline (non-MIME) PGP is
-not recognized. An OpenPGP signature part that carries its own signed text (an
-attached rather than detached signature) is **Invalid**, because it does not
-cover the part you read.
+Selecting a signed message verifies it on a worker. **Show details** displays
+the S/MIME signer, issuer, validity dates, serial number, certificate chain
+and SHA-256 fingerprint, or the GnuPG signature and
+trust records. S/MIME requires Apple's email certificate policy and a matching
+From address. **Save certificate** adds a verified sender's public certificate
+to Keychain. For an unknown OpenPGP signing key, **Look up key** retries using
+your GnuPG configuration. GnuPG still evaluates the retrieved key's trust.
 
-**Decrypting.** Encrypted mail shows **Encrypted with S/MIME** or **Encrypted
-with OpenPGP** and a **Decrypt** button (also **Message → Decrypt Message**). Nothing is decrypted until you click
-it. gpg or the keychain may then ask for your passphrase. Whether an S/MIME
-message is encrypted comes from its CMS structure, not the sender's
-`smime-type` label. Only a signature over plain data opens without
-**Decrypt**: a message labelled signed-data that is really encrypted, a
-signature wrapped around an encrypted layer, or data Moonmail cannot parse
-exactly all wait for **Decrypt**. A signature inside
-the encrypted part is checked too. The decrypted text and HTML stay in memory.
-They are never written to the archive, the search index, a blob, or a reader
-file: decrypted messages always use the native in-memory reader, even when
-WebKit is the chosen renderer. Moonmail has no setting to save decrypted
-content. Search, list previews, and replies still see only the stored
-encrypted body. Selecting another message discards the decrypted copy. An
-S/MIME message without a matching identity in your default keychain list, or
-with damaged data, reports both possibilities, because the Security framework
-returns one error code for both.
+The reader handles detached and opaque S/MIME signatures, OpenPGP/MIME,
+and whole-body ASCII-armored encrypted or clear-signed PGP in a text/plain
+part. Under multipart/mixed the notice identifies the MIME part a signature
+covers. A mailing-list footer remains outside that signature. Attached messages
+and files are separate from the displayed body.
 
-**Sending.** In the composer footer, the **No security** button cycles through
-S/MIME and OpenPGP. Choosing a protocol turns on **Sign**. **Encrypt**
-encrypts to every To and Cc recipient and to you, so the Sent copy stays
-readable. Encrypted mail cannot have Bcc recipients: every recipient gets the
-same encrypted part, and it names each recipient's key ID (OpenPGP) or
-certificate (S/MIME), which would reveal them. GnuPG can hide key IDs but the
-Security framework cannot, so Moonmail refuses the send instead and asks you
-to send Bcc recipients a separate message.
-Signing and encryption happen on a worker thread before the message is frozen
-into the Outbox. Delivery and the Sent copy use exactly those protected bytes.
-A missing signing identity, a missing recipient certificate or key, or an
-untrusted OpenPGP recipient key fails the send, and nothing is queued. Moonmail
-never silently sends without protection. Sign-and-encrypt nests: the
-`multipart/signed` entity is encrypted. From, To, Cc, Subject, Date, and
-Message-ID stay outside the protection and are visible to servers.
+**Decrypting and replying.** Click **Decrypt** or choose **Message → Decrypt
+Message**. GnuPG or Keychain may prompt for access. Moonmail displays the
+recovered body in the native reader and verifies signatures inside it. The
+original bytes stay in the archive. **Include in search** makes the first
+65,536 characters of that body searchable for this session. Moonmail remembers
+the selected message IDs on disk. The in-memory index holds the 128 most
+recently included messages and closes at app exit. After restarting, choose
+**Settings → Reading & Lists → Unlock search** to reopen those originals and
+rebuild the index in RAM. **Clear list** removes the selection.
 
-Current limits:
+Reply, Reply All, and Reply to List on an opened encrypted message create an
+encrypted reply. Its saved draft carries a reference to the original ciphertext.
+At queue time Moonmail opens that original, appends the quoted text, then
+encrypts the outgoing message. Keychain or GnuPG can prompt again after a
+restart. **Remove encrypted quote** drops the reference and allows you to
+disable encryption. Drafts with encrypted quote references stay local.
 
-- The security choice lasts for the app session. Reopening a draft after a
-  restart, or editing a queued message from the Outbox, clears it.
-- S/MIME trust uses the basic X.509 policy (chain, dates, key usage) and the
-  sender-address check above, not Apple's S/MIME policy. S/MIME encryption
-  uses the Security framework's default content cipher.
-- Recipient certificates must already be in your keychain. Moonmail does not
-  collect them from signed mail it receives.
-- OpenPGP uses your GnuPG trust model. Moonmail never looks keys up on a
-  keyserver (`--no-auto-key-retrieve`).
-- Messages must be 7-bit clean to be signed. Moonmail's own composer always
-  produces 7-bit MIME.
+**Sending.** Choose **S/MIME** or **OpenPGP** in the composer footer, then
+select **Sign**, **Encrypt**, or both. Sign-and-encrypt signs the MIME entity
+before encrypting it. The subject and routing headers remain visible. To and
+Cc recipients share one encrypted delivery. Each hidden Bcc recipient receives
+a separate encrypted delivery with the visible To/Cc headers and a distinct
+Message-ID. The sender can decrypt every copy. All copies enter the Outbox
+in one transaction once all keys are usable. Each copy has its own delivery,
+retry and cancellation state. Editing a copy restores only its intended
+envelope recipients. A transport failure leaves later copies queued.
+
+An explicit draft choice survives restart and Outbox editing. Older saved
+drafts use your current defaults. When restoring an older encrypted Outbox
+message without saved choices, Moonmail selects signing and encryption because
+the outer envelope hides whether the original was signed.
+
+**Security defaults.** In the Moonmail data directory, the `security` object
+in `preferences.json` configures ordered rules and identity mappings. Restart
+Moonmail after editing the file. The first matching rule selects the protocol,
+signing and encryption. Sender and recipient conditions both apply when
+present. Recipient matching includes To, Cc and Bcc. Patterns accept a mailbox,
+`*@domain`, or `*`. Changing a draft's controls overrides its rule.
+
+```json
+{
+  "security": {
+    "rules": [
+      {"sender": "alice@example.org", "recipient": "*@example.net", "protocol": "openpgp", "sign": true, "encrypt": true}
+    ],
+    "pgp_keys": {"alice@example.org": "0123456789ABCDEF0123456789ABCDEF01234567"},
+    "smime_serials": {"alice@example.org": "01234567"},
+    "collect_certificates": false,
+    "lookup_keys": false
+  }
+}
+```
+
+Replace example identifiers with your full GnuPG fingerprint or certificate
+serial number in hexadecimal. Use lowercase addresses for map keys. Enabling
+`collect_certificates` saves verified signers' public certificates to Keychain.
+Enabling `lookup_keys` permits GnuPG signature-key retrieval and WKD recipient
+discovery. Manual lookup is available with both options off. Moonmail's
+composer produces 7-bit MIME for signing. S/MIME uses the Security framework's
+default content cipher.
 
 ## Connect email accounts
 

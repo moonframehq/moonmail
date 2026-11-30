@@ -28,6 +28,11 @@ pub struct Opened {
     pub signature: Option<Verification>,
 }
 
+pub trait InlineVerifier: Verifier {
+    /// Verify clearsigned input and return exactly the text that was checked.
+    fn verify_inline(&self, payload: &[u8]) -> Result<Opened, Self::Error>;
+}
+
 pub trait Opener {
     type Error: std::error::Error + Send + Sync + 'static;
 

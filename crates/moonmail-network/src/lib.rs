@@ -32,6 +32,7 @@ mod live;
 mod mailbox_schedule;
 mod markdown;
 mod message_id;
+pub use message_id::message_id;
 mod moves;
 mod recipients;
 mod redirect;
@@ -51,7 +52,9 @@ pub use {
         CertificateError, CertificatePin, certificate_refused, fingerprint,
         smtp_certificate_refused,
     },
-    composition::{ReplyMode, compose_list_reply, compose_reply, compose_reply_with_identities},
+    composition::{
+        ReplyMode, append_quote, compose_list_reply, compose_reply, compose_reply_with_identities,
+    },
     credentials::{CredentialStore, Keychain, KeychainError},
     delivery::{
         DeliveryError, DeliveryResult, send_queued, send_queued_with, send_queued_with_writer,
@@ -68,7 +71,7 @@ pub use {
     jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},
     mailbox_schedule::MAX_MINUTES as MAX_SCHEDULE_MINUTES,
-    recipients::editable as editable_recipients,
+    recipients::{editable as editable_recipients, parse_recipients},
     redirect::prepare_redirect,
     secrecy::{ExposeSecret, SecretString},
     sent_copy::{SentCopyError, save_sent_copy},

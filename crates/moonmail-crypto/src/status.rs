@@ -1,20 +1,4 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    Smime,
-    OpenPgp,
-}
-
-impl Protocol {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Smime => "S/MIME",
-            Self::OpenPgp => "OpenPGP",
-        }
-    }
-}
+use {crate::Protocol, serde::Serialize};
 
 /// What the engine concluded about one signature, before Moonmail compares
 /// the signer with the From header.
@@ -34,6 +18,8 @@ pub enum SignatureStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Verification {
+    pub details: String,
+    pub certificate: Option<Vec<u8>>,
     pub status: SignatureStatus,
     /// Certificate subject or OpenPGP user ID, for display only.
     pub signer: String,
@@ -42,19 +28,22 @@ pub struct Verification {
 }
 
 /// The reader's verdict, including the From comparison.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    Valid,
     Invalid,
+    SignerMismatch,
     UnknownKey,
     Untrusted,
-    /// A good signature from a signer whose addresses exclude every From address.
-    SignerMismatch,
+    Valid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SignatureReport {
+    pub protocol: Protocol,
+    pub details: String,
+    #[serde(skip)]
+    pub certificate: Option<Vec<u8>>,
     pub verdict: Verdict,
     pub signer: String,
     pub addresses: Vec<String>,
@@ -63,7 +52,7 @@ pub struct SignatureReport {
 impl SignatureReport {
     /// An invalid signature stays invalid; otherwise a signer that does not
     /// cover any From address is a mismatch, even when trusted.
-    pub fn new(verification: Verification, from: &[String]) -> Self {
+    pub fn new(verification: Verification, from: &[String], protocol: Protocol) -> Self {
         let covered = verification.addresses.iter().any(|signer| {
             from.iter()
                 .any(|address| address.trim().eq_ignore_ascii_case(signer.trim()))
@@ -77,6 +66,9 @@ impl SignatureReport {
         };
         Self {
             verdict,
+            protocol,
+            details: verification.details,
+            certificate: verification.certificate,
             signer: verification.signer,
             addresses: verification.addresses,
         }
@@ -90,6 +82,7 @@ pub struct SecurityReport {
     pub protocol: Option<Protocol>,
     pub encrypted: bool,
     pub decrypted: bool,
+    pub part_labels: Vec<String>,
     pub signature: Option<SignatureReport>,
     /// A protocol Moonmail cannot check, such as an unknown `multipart/signed`.
     pub unsupported: Option<String>,
@@ -97,11 +90,14 @@ pub struct SecurityReport {
 
 impl SecurityReport {
     pub fn is_protected(&self) -> bool {
-        self.protocol.is_some() || self.unsupported.is_some()
+        self.protocol.is_some() || self.unsupported.is_some() || !self.part_labels.is_empty()
     }
 
     /// One line for the reader notice.
     pub fn label(&self) -> String {
+        if !self.part_labels.is_empty() {
+            return self.part_labels.join(" · ");
+        }
         if let Some(protocol) = &self.unsupported {
             return format!("Unsupported protection ({protocol}); not checked");
         }
@@ -124,6 +120,7 @@ impl SecurityReport {
                 } else {
                     format!(" by {}", report.signer)
                 };
+                let name = report.protocol.label();
                 parts.push(match report.verdict {
                     Verdict::Valid => format!("Valid {name} signature{who}"),
                     Verdict::Invalid => {

@@ -1,7 +1,7 @@
 //! Message security in the reader and the composer. Verification, decryption,
 //! signing and encryption run on worker threads because gpg and the keychain
 //! block and may ask for a passphrase. Decrypted content stays in memory: it is
-//! never written to the archive, the search index, a blob or a reader file.
+//! never written to the archive, the persistent search index, a blob or a reader file.
 use {
     super::*,
     moonmail_core::MimeParser,
@@ -9,7 +9,13 @@ use {
     std::sync::{Arc, mpsc::TryRecvError},
 };
 
-type Checked = std::result::Result<(SecurityReport, Option<Vec<u8>>), String>;
+#[path = "protected_delivery.rs"]
+mod protected_delivery;
+
+struct Checked {
+    analysis: moonmail_crypto::Analysis,
+    certificate_error: Option<String>,
+}
 
 #[derive(Default)]
 pub(super) struct SecurityState {
@@ -20,45 +26,17 @@ pub(super) struct SecurityState {
     error: String,
     /// The recovered inner message, shown in place of the stored body.
     opened: Option<MailDetail>,
-    job: Option<(MessageId, Receiver<Checked>)>,
+    job: Option<(MessageId, Receiver<std::result::Result<Checked, String>>)>,
     protect: Option<ProtectJob>,
-    /// Per-draft choices; kept for this session only.
-    drafts: HashMap<String, Protection>,
+    details: bool,
+    auxiliary: Option<Receiver<Result<&'static str>>>,
     #[cfg(test)]
     test_protect: Option<ProtectFn>,
 }
 
-type ProtectFn = fn(&[u8], &str, &[String], Protection) -> std::result::Result<Vec<u8>, String>;
-
-/// The real engines: the keychain for S/MIME, the user's gpg for OpenPGP.
-fn protect_with_engines(
-    raw: &[u8],
-    sender: &str,
-    recipients: &[String],
-    protection: Protection,
-) -> std::result::Result<Vec<u8>, String> {
-    match protection.protocol {
-        Some(Protocol::Smime) => {
-            let engine = AppleSmime::new();
-            moonmail_crypto::protect(raw, sender, recipients, protection, &engine, &engine)
-                .map_err(|error| error.to_string())
-        },
-        _ => {
-            let engine = gpg();
-            moonmail_crypto::protect(raw, sender, recipients, protection, &engine, &engine)
-                .map_err(|error| error.to_string())
-        },
-    }
-}
-
-struct ProtectJob {
-    draft: Draft,
-    account: String,
-    recipients: Vec<String>,
-    send: bool,
-    source: QueueSource,
-    result: Receiver<std::result::Result<Vec<u8>, String>>,
-}
+#[cfg(test)]
+use protected_delivery::ProtectFn;
+use protected_delivery::ProtectJob;
 
 fn gpg() -> Gpg {
     // A missing gpg surfaces as a typed error from the first call.
@@ -66,16 +44,12 @@ fn gpg() -> Gpg {
 }
 
 impl SecurityState {
-    pub(super) fn forget_draft(&mut self, id: &str) {
-        self.drafts.remove(id);
-    }
-
     pub(super) fn reset(&mut self) {
-        let drafts = std::mem::take(&mut self.drafts);
         let protect = self.protect.take();
+        let auxiliary = self.auxiliary.take();
         *self = Self {
-            drafts,
             protect,
+            auxiliary,
             #[cfg(test)]
             test_protect: self.test_protect,
             ..Self::default()
@@ -91,6 +65,13 @@ impl SecurityState {
     }
 
     /// Decrypted or unwrapped content renders only with the in-memory reader.
+    pub(super) fn encrypted_original(&self) -> Option<(Protocol, String)> {
+        if !self.report.decrypted {
+            return None;
+        }
+        Some((self.report.protocol?, self.opened.as_ref()?.blob.clone()))
+    }
+
     pub(super) fn in_memory(&self) -> bool {
         self.opened.is_some()
     }
@@ -108,14 +89,21 @@ impl SecurityState {
             "checking": self.checking,
             "decrypting": self.decrypting,
             "in_memory": self.in_memory(),
+            "show_details": self.details,
+            "details": self.report.signature.as_ref().map(|s| &s.details),
+            "can_lookup": verdict == Some(moonmail_crypto::Verdict::UnknownKey) && self.report.signature.as_ref().is_some_and(|s|s.protocol==Protocol::OpenPgp),
+            "can_remember": self.report.signature.as_ref().is_some_and(|s| s.verdict == moonmail_crypto::Verdict::Valid && s.certificate.is_some()),
             "error": self.error,
         })
     }
 
-    pub(super) fn draft_snapshot(&self, draft: Option<&Draft>) -> serde_json::Value {
+    pub(super) fn draft_snapshot(
+        &self,
+        draft: Option<&Draft>,
+        settings: &crate::security_settings::SecuritySettings,
+    ) -> serde_json::Value {
         let protection = draft
-            .and_then(|draft| self.drafts.get(&draft.id))
-            .copied()
+            .map(|draft| settings.protection(draft))
             .unwrap_or_default();
         json!({
             "protocol": protection.protocol,
@@ -123,23 +111,6 @@ impl SecurityState {
             "encrypt": protection.encrypt,
             "busy": self.protect.is_some(),
         })
-    }
-
-    pub(super) fn drafts_snapshot(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::with_capacity(self.drafts.len());
-        let busy = self.protect.is_some();
-        for (id, protection) in &self.drafts {
-            map.insert(
-                id.clone(),
-                json!({
-                    "protocol": protection.protocol,
-                    "sign": protection.sign,
-                    "encrypt": protection.encrypt,
-                    "busy": busy,
-                }),
-            );
-        }
-        serde_json::Value::Object(map)
     }
 
     pub(super) fn protecting(&self) -> bool {
@@ -150,7 +121,7 @@ impl SecurityState {
 impl Mail {
     /// Check the selected message; `decrypt` may prompt for keys.
     pub(super) fn start_security(&mut self, detail: &MailDetail, decrypt: bool) -> Result<()> {
-        self.start_security_inner(detail, decrypt, None)
+        self.start_security_inner(detail, decrypt, None, false)
     }
 
     /// As [`Mail::start_security`], with the verified original already read.
@@ -160,7 +131,7 @@ impl Mail {
         decrypt: bool,
         raw: Arc<[u8]>,
     ) -> Result<()> {
-        self.start_security_inner(detail, decrypt, Some(raw))
+        self.start_security_inner(detail, decrypt, Some(raw), false)
     }
 
     fn start_security_inner(
@@ -168,12 +139,13 @@ impl Mail {
         detail: &MailDetail,
         decrypt: bool,
         raw: Option<Arc<[u8]>>,
+        lookup: bool,
     ) -> Result<()> {
         let id = detail.summary.id;
         if self.security.message != Some(id) {
             self.security.reset();
             self.security.message = Some(id);
-        } else if self.security.job.is_some() || !decrypt {
+        } else if self.security.job.is_some() || (!decrypt && !lookup) {
             // Already checked or in progress; keep any opened content.
             return Ok(());
         }
@@ -183,28 +155,42 @@ impl Mail {
                 .get(&self.archive()?.message_blob(id)?)?
                 .into(),
         };
-        // Header parsing is cheap; only protected messages need the worker.
-        // Malformed envelopes go to the worker too, which reports them.
-        let unprotected = matches!(
-            moonmail_crypto::structure::envelope(&raw),
-            Ok(envelope) if envelope.protocol().is_none()
-        );
-        if unprotected && !decrypt {
-            self.security.report =
-                moonmail_crypto::analyze(&raw, &[], &AppleSmime::new(), &Gpg::new("gpg"), false)
-                    .map(|analysis| analysis.report)
-                    .unwrap_or_default();
+        if !decrypt && !moonmail_crypto::structure::needs_check(&raw) {
             return Ok(());
         }
         let from = vec![detail.summary.address.clone()];
+        let lookup = lookup || self.preferences.security.lookup_keys;
+        let collect = self.preferences.security.collect_certificates;
         let (send, result) = mpsc::channel();
         std::thread::Builder::new()
             .name("moonmail-security".into())
             .spawn(move || {
-                let checked =
-                    moonmail_crypto::analyze(&raw, &from, &AppleSmime::new(), &gpg(), decrypt)
-                        .map(|analysis| (analysis.report, analysis.content))
-                        .map_err(|error| error.to_string());
+                let checked = moonmail_crypto::analyze(
+                    &raw,
+                    &from,
+                    &AppleSmime::new(),
+                    &if lookup {
+                        gpg().with_key_lookup()
+                    } else {
+                        gpg()
+                    },
+                    decrypt,
+                )
+                .map_err(|error| error.to_string())
+                .map(|analysis| {
+                    let certificate_error = analysis
+                        .report
+                        .signature
+                        .as_ref()
+                        .filter(|s| collect && s.verdict == moonmail_crypto::Verdict::Valid)
+                        .and_then(|s| s.certificate.as_deref())
+                        .and_then(|der| moonmail_crypto::smime::remember_certificate(der).err())
+                        .map(|error| error.to_string());
+                    Checked {
+                        analysis,
+                        certificate_error,
+                    }
+                });
                 let _ = send.send(checked);
             })?;
         self.security.job = Some((id, result));
@@ -216,6 +202,24 @@ impl Mail {
 
     pub(super) fn poll_security(&mut self) -> Result<bool> {
         let mut changed = self.poll_protect()?;
+        if let Some(rx) = &self.security.auxiliary {
+            let done = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Security operation stopped")))
+                },
+            };
+            if let Some(done) = done {
+                self.security.auxiliary = None;
+                self.status = done?.into();
+                self.prepared_search = None;
+                if let Some(worker) = &self.background {
+                    worker.wake_smart_counts();
+                }
+                changed = true;
+            }
+        }
         let Some((id, receiver)) = &self.security.job else {
             return Ok(changed);
         };
@@ -235,15 +239,21 @@ impl Mail {
         }
         match checked {
             Err(error) => state.error = error,
-            Ok((report, content)) => {
-                state.report = report;
-                if let Some(content) = content
+            Ok(Checked {
+                analysis,
+                certificate_error,
+            }) => {
+                if let Some(error) = certificate_error {
+                    self.status = format!("Could not save the signer’s certificate: {error}");
+                }
+                state.report = analysis.report;
+                if let Some(content) = analysis.content
                     && let Some(selected) = self.selected.clone()
                     && selected.summary.id == id
                 {
-                    let inner = moonmail_mime::MailparseParser.parse(&content)?;
+                    let mut inner = moonmail_mime::MailparseParser.parse(&content)?;
                     let mut opened = selected;
-                    opened.text = inner.text_body.unwrap_or_default();
+                    opened.text = moonmail_store::display_text(&mut inner);
                     opened.html = inner.html_body;
                     self.reader_links =
                         crate::reader_resources::links(&opened.text, opened.html.as_deref())?;
@@ -256,9 +266,129 @@ impl Mail {
         Ok(changed)
     }
 
+    fn start_security_action(
+        &mut self,
+        action: impl FnOnce() -> Result<&'static str> + Send + 'static,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.security.auxiliary.is_none(),
+            "Wait for the security operation"
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("moonmail-security-action".into())
+            .spawn(move || {
+                let _ = tx.send(action());
+            })?;
+        self.security.auxiliary = Some(rx);
+        Ok(())
+    }
+
     pub(super) fn handle_security(&mut self, action: &str, message: &Data) -> Result<()> {
         let text = |key: &str| message.get(key).and_then(Data::as_str).unwrap_or_default();
         match action {
+            "security_index" | "security_details" | "security_remember" | "security_lookup" => {
+                let detail = self.loaded_selected()?;
+                anyhow::ensure!(
+                    self.security.message == Some(detail.summary.id)
+                        && message.get("message").and_then(Data::as_i64)
+                            == Some(detail.summary.id.0 as i64),
+                    "Select the message again"
+                );
+                match action {
+                    "security_index" => {
+                        let opened = self
+                            .security
+                            .view(&detail)
+                            .context("Decrypt this message first")?;
+                        anyhow::ensure!(
+                            self.security.report.decrypted,
+                            "Decrypt this message first"
+                        );
+                        let id = detail.summary.id;
+                        let writer = self.writer_handle()?;
+                        let search = self.session_search.clone();
+                        self.start_security_action(move || {
+                            writer
+                                .write_high_labeled("include_encrypted_search", move |archive| {
+                                    archive.include_encrypted_search(id)
+                                })?;
+                            search.include(id, &opened.text)?;
+                            Ok("Included in encrypted message search")
+                        })?;
+                    },
+                    "security_details" => self.security.details = !self.security.details,
+                    "security_lookup" => {
+                        anyhow::ensure!(
+                            self.security
+                                .report
+                                .signature
+                                .as_ref()
+                                .is_some_and(|s| s.protocol == Protocol::OpenPgp
+                                    && s.verdict == moonmail_crypto::Verdict::UnknownKey),
+                            "No missing OpenPGP key"
+                        );
+                        self.start_security_inner(
+                            &detail,
+                            self.security.report.decrypted,
+                            None,
+                            true,
+                        )?;
+                    },
+                    _ => {
+                        let signature = self
+                            .security
+                            .report
+                            .signature
+                            .as_ref()
+                            .filter(|s| s.verdict == moonmail_crypto::Verdict::Valid)
+                            .context("Verify the sender before saving a certificate")?;
+                        let der = signature
+                            .certificate
+                            .clone()
+                            .context("No signer certificate")?;
+                        self.start_security_action(move || {
+                            moonmail_crypto::smime::remember_certificate(&der)?;
+                            Ok("Signer certificate saved to Keychain")
+                        })?;
+                    },
+                }
+            },
+            "security_unlock_search" | "security_clear_search" => {
+                let root = self.root.clone();
+                let search = self.session_search.clone();
+                let writer = self.writer_handle()?;
+                let clear = action == "security_clear_search";
+                self.start_security_action(move || {
+                    if clear {
+                        writer.write_high_labeled("forget_encrypted_search", |archive| {
+                            archive.forget_encrypted_search()
+                        })?;
+                        *search.lock() = Default::default();
+                        return Ok("Cleared encrypted message search");
+                    }
+                    let sources = Archive::open_read_only(&root)?.encrypted_search_sources()?;
+                    if sources.is_empty() {
+                        return Ok("No encrypted messages have been included in search");
+                    }
+                    let unlocked = session_search::SessionSearch::default();
+                    let blobs = FileBlobs::new(&root);
+                    for (id, hash) in sources {
+                        let raw = blobs.get(&hash)?;
+                        let opened =
+                            moonmail_crypto::analyze(&raw, &[], &AppleSmime::new(), &gpg(), true)?;
+                        anyhow::ensure!(
+                            opened.report.decrypted,
+                            "Could not unlock an included message"
+                        );
+                        let mut inner = moonmail_mime::MailparseParser
+                            .parse(&opened.content.context("No decrypted content")?)?;
+                        unlocked.include(id, &moonmail_store::display_text(&mut inner))?;
+                    }
+                    *search.lock() = std::mem::take(&mut *unlocked.lock());
+                    Ok("Unlocked encrypted message search")
+                })?;
+            },
             "reader_decrypt" => {
                 // The reader button names its message; the menu item acts on
                 // the selected one.
@@ -280,128 +410,37 @@ impl Mail {
                     self.draft.as_ref().is_some_and(|draft| draft.id == id),
                     "Open this draft before changing its security"
                 );
-                let protection = self.security.drafts.entry(id.to_owned()).or_default();
+                let mut draft = self.draft.clone().context("Open a draft first")?;
+                let choice = self.preferences.security.protection(&draft);
+                let protection = draft.protection.get_or_insert(choice);
                 match text("field") {
                     "protocol" => {
                         protection.protocol = match text("value") {
                             "smime" => Some(Protocol::Smime),
                             "openpgp" => Some(Protocol::OpenPgp),
-                            _ => None,
+                            "" => None,
+                            _ => bail!("Unknown security protocol"),
                         };
+                        if protection.protocol.is_none() {
+                            *protection = Protection::default();
+                        }
                         if protection.protocol.is_some() && !protection.sign && !protection.encrypt
                         {
                             protection.sign = true;
                         }
                     },
+                    "remove_quote" => draft.quote_blob = None,
                     "sign" => protection.sign = !protection.sign,
                     "encrypt" => protection.encrypt = !protection.encrypt,
                     _ => bail!("Unknown security option"),
                 }
+                let saved = draft.clone();
+                self.write_high("save_protection", move |archive| archive.save_draft(&saved))?;
+                self.draft = Some(draft);
             },
             _ => bail!("Unknown security action"),
         }
         Ok(())
-    }
-
-    /// Sign and/or encrypt before the message is frozen into the Outbox, so
-    /// delivery and the Sent copy use the same protected bytes.
-    pub(super) fn protect_and_queue(
-        &mut self,
-        draft: Draft,
-        account: &str,
-        raw: Vec<u8>,
-        recipients: Vec<String>,
-        send: bool,
-        source: QueueSource,
-    ) -> Result<()> {
-        let protection = self
-            .security
-            .drafts
-            .get(&draft.id)
-            .copied()
-            .unwrap_or_default();
-        if !protection.is_requested() {
-            return self.finish_queue(draft, account, &raw, &recipients, send, source);
-        }
-        anyhow::ensure!(
-            self.security.protect.is_none(),
-            "Wait for the message being signed or encrypted to finish"
-        );
-        let sender = draft.sender().to_owned();
-        let targets = recipients.clone();
-        #[cfg(test)]
-        let run: ProtectFn = self.security.test_protect.unwrap_or(protect_with_engines);
-        #[cfg(not(test))]
-        let run: ProtectFn = protect_with_engines;
-        let (deliver, result) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("moonmail-protect".into())
-            .spawn(move || {
-                let _ = deliver.send(run(&raw, &sender, &targets, protection));
-            })?;
-        self.status = match (protection.sign, protection.encrypt) {
-            (true, true) => "Signing and encrypting…",
-            (true, false) => "Signing…",
-            _ => "Encrypting…",
-        }
-        .into();
-        self.security.protect = Some(ProtectJob {
-            draft,
-            account: account.to_owned(),
-            recipients,
-            send,
-            source,
-            result,
-        });
-        Ok(())
-    }
-
-    fn poll_protect(&mut self) -> Result<bool> {
-        let Some(job) = &self.security.protect else {
-            return Ok(false);
-        };
-        let protected = match job.result.try_recv() {
-            Ok(protected) => protected,
-            Err(TryRecvError::Empty) => return Ok(false),
-            Err(TryRecvError::Disconnected) => Err("Signing stopped before it finished".into()),
-        };
-        let Some(job) = self.security.protect.take() else {
-            return Ok(false);
-        };
-        let outcome: Result<()> = match protected {
-            Ok(raw) => {
-                let draft_id = job.draft.id.clone();
-                let queued = self.finish_queue(
-                    job.draft,
-                    &job.account,
-                    &raw,
-                    &job.recipients,
-                    job.send,
-                    job.source,
-                );
-                if queued.is_ok() {
-                    self.security.drafts.remove(&draft_id);
-                    self.outside.composer = Some("close");
-                    self.outside.composer_id = Some(draft_id);
-                }
-                queued
-            },
-            Err(error) => Err(anyhow::anyhow!("Could not protect the message: {error}")),
-        };
-        if let Err(error) = outcome {
-            let detail = format!("{error:#}");
-            self.status = "Not queued".into();
-            self.error = detail.clone();
-            if let QueueSource::SavedDraft {
-                approval: Some(request_id),
-            } = job.source
-            {
-                self.write_high("settle_protected_send", move |archive| {
-                    archive.settle_request(request_id, "failed", &detail)
-                })?;
-            }
-        }
-        Ok(true)
     }
 }
 

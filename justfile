@@ -150,6 +150,14 @@ test-mail-image:
 test-mail-docker: test-mail-image
     python3 scripts/test_maild_docker.py
 
+# Disposable keys only. S/MIME requires macOS and OpenSSL.
+test-crypto:
+    cargo test --locked -p moonmail-crypto
+
+# Native Apple CMS decryption in a dedicated macOS VM.
+test-smime-vm:
+    scripts/test-smime-vm.sh
+
 # Disposable Stalwart with two synthetic OAuth accounts on loopback.
 test-stalwart:
     python3 scripts/test_stalwart.py
