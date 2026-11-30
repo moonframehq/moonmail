@@ -73,8 +73,11 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "security-details", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom"), default="mail", nargs="?")
     args = parser.parse_args()
+    protected_draft = args.view == "security-compose"
+    if protected_draft:
+        args.view = "compose"
     repo = Path(__file__).resolve().parent.parent
     binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
     output = args.output.resolve()
@@ -148,6 +151,9 @@ def main():
                                 '"Design team" <design@example.org>', "private@example.org", "you@example.com", subject,
                                 "Hi Clara,\n\nThanks for sending your notes. Let's talk on Thursday.\n\nYou\n\nOn Monday, Clara wrote:\n> A little more space for focused work would help.\n> What do you think?",
                                 "parent@example.org" if number == 2 else "", 1804000000000 + number))
+                if protected_draft:
+                    protection = {"protocol": "openpgp", "sign": True, "encrypt": True}
+                    db.execute("UPDATE drafts SET protection_json=? WHERE id='visual-check-2'", (json.dumps(protection),))
                 attachments = []
                 for number, (name, content) in enumerate((("design-notes.txt", b"Synthetic design notes\n"), ("sample.bin", bytes(range(256))))):
                     digest = hashlib.sha256(content).hexdigest()
