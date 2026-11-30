@@ -18,6 +18,7 @@ mod msgvault;
 mod native_reader;
 mod navigation;
 mod page;
+mod perf;
 mod provider;
 mod reader_backend;
 mod reader_calendar;

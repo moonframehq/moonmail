@@ -6,7 +6,7 @@ use {
     super::*,
     moonmail_core::MimeParser,
     moonmail_crypto::{Gpg, Protection, Protocol, SecurityReport, smime::AppleSmime},
-    std::sync::mpsc::TryRecvError,
+    std::sync::{Arc, mpsc::TryRecvError},
 };
 
 type Checked = std::result::Result<(SecurityReport, Option<Vec<u8>>), String>;
@@ -124,6 +124,25 @@ impl SecurityState {
 impl Mail {
     /// Check the selected message; `decrypt` may prompt for keys.
     pub(super) fn start_security(&mut self, detail: &MailDetail, decrypt: bool) -> Result<()> {
+        self.start_security_inner(detail, decrypt, None)
+    }
+
+    /// As [`Mail::start_security`], with the verified original already read.
+    pub(super) fn start_security_with(
+        &mut self,
+        detail: &MailDetail,
+        decrypt: bool,
+        raw: Arc<[u8]>,
+    ) -> Result<()> {
+        self.start_security_inner(detail, decrypt, Some(raw))
+    }
+
+    fn start_security_inner(
+        &mut self,
+        detail: &MailDetail,
+        decrypt: bool,
+        raw: Option<Arc<[u8]>>,
+    ) -> Result<()> {
         let id = detail.summary.id;
         if self.security.message != Some(id) {
             self.security.reset();
@@ -132,7 +151,12 @@ impl Mail {
             // Already checked or in progress; keep any opened content.
             return Ok(());
         }
-        let raw = FileBlobs::new(&self.root).get(&self.archive()?.message_blob(id)?)?;
+        let raw = match raw {
+            Some(raw) => raw,
+            None => FileBlobs::new(&self.root)
+                .get(&self.archive()?.message_blob(id)?)?
+                .into(),
+        };
         // Header parsing is cheap; only protected messages need the worker.
         // Malformed envelopes go to the worker too, which reports them.
         let unprotected = matches!(

@@ -22,6 +22,8 @@ mod account_settings;
 mod accounts;
 #[path = "provider_attachments.rs"]
 mod attachments;
+#[path = "provider_background.rs"]
+mod background;
 #[path = "provider_calendar.rs"]
 mod calendar;
 pub use calendar::{CalendarProvider, CalendarSlot};
@@ -181,6 +183,11 @@ pub struct Mail {
     outside: outside::Outside,
     boxes: mailboxes::Boxes,
     history: crate::history::History,
+    /// Display-only queries off the UI thread; None works inline (tests, or
+    /// when the worker could not start).
+    background: Option<background::Worker>,
+    counts_generation: u64,
+    related_cache: relationships::RelatedCache,
 }
 
 impl Mail {
@@ -265,6 +272,9 @@ impl Mail {
             outside: outside::Outside::default(),
             boxes: Default::default(),
             history: Default::default(),
+            background: None,
+            counts_generation: 0,
+            related_cache: Default::default(),
         }
     }
     pub fn with_composers(mut self, windows: crate::composer_windows::Windows) -> Self {
@@ -328,10 +338,46 @@ impl Mail {
             }
             self.query.search_matches = true;
         }
+        let start = std::time::Instant::now();
         self.page = self.archive()?.page(&self.query, 75)?;
+        crate::perf::ui("refresh.page", start);
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
+        self.request_related();
         self.count_scope()
+    }
+
+    /// Start the query worker; on failure everything keeps working inline.
+    pub(super) fn start_background(&mut self) {
+        match background::Worker::start(self.root.clone()) {
+            Ok(worker) => self.background = Some(worker),
+            Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
+        }
+    }
+
+    /// Apply finished background queries. Returns whether the view changed;
+    /// the caller republishes without refreshing, which would ask again.
+    fn poll_background(&mut self) -> Result<bool> {
+        let Some(worker) = &self.background else {
+            return Ok(false);
+        };
+        let replies: Vec<_> = worker.replies.try_iter().collect();
+        let mut changed = false;
+        for reply in replies {
+            match reply {
+                background::Reply::Counts { generation, result } => {
+                    changed |= self.apply_counts(generation, result);
+                },
+                background::Reply::Related { generation, result } => {
+                    changed |= self.apply_related(generation, result);
+                },
+                background::Reply::Folders { generation, result } => {
+                    changed |= self.apply_folders(generation, result);
+                },
+                background::Reply::ListsBackfilled => changed |= self.lists_backfilled()?,
+            }
+        }
+        Ok(changed)
     }
 
     fn index_pending(&mut self) -> Result<bool> {
@@ -348,11 +394,33 @@ impl Mail {
     }
 
     fn select(&mut self, id: MessageId, anchor: bool) -> Result<()> {
+        let mut laps = crate::perf::Laps::new("select").detail(format!("message {}", id.0));
+        let result = self.select_inner(id, anchor, &mut laps);
+        laps.lap("refresh");
+        result
+    }
+
+    fn select_inner(
+        &mut self,
+        id: MessageId,
+        anchor: bool,
+        laps: &mut crate::perf::Laps,
+    ) -> Result<()> {
         if self.preferences.mark_read && !self.archive()?.has_pending_move(id)? {
+            let was_unread = self
+                .archive()?
+                .live_summary(id)?
+                .is_some_and(|summary| summary.unread);
             self.archive_mut()?.set_flag(id, "seen", true)?;
             self.flush_messages(&[id])?;
+            if was_unread {
+                // Shown at once; the background recount confirms it.
+                self.counted_read(id);
+            }
         }
+        laps.lap("mark read");
         let detail = self.archive()?.detail(id)?;
+        laps.lap("detail");
         let links = crate::reader_resources::links(&detail.text, detail.html.as_deref())?;
         if self
             .selected
@@ -362,14 +430,25 @@ impl Mail {
             self.image_state.reset();
             self.reset_reader_view();
         }
-        self.inspect_message(&detail);
+        laps.lap("links");
+        let raw = self.read_original(&detail);
+        laps.lap("read original");
+        let original = raw.as_ref().ok().cloned();
+        self.inspect_message(&detail, raw);
+        laps.lap("inspect");
         if self.security.view(&detail).is_none() {
             self.security.reset();
         }
         self.prepare_reader(&detail)?;
-        if let Err(error) = self.start_security(&detail, false) {
+        laps.lap("prepare reader");
+        let security = match original {
+            Some(raw) => self.start_security_with(&detail, false, raw),
+            None => self.start_security(&detail, false),
+        };
+        if let Err(error) = security {
             tracing::warn!(error = %error, "security check did not start");
         }
+        laps.lap("security");
         self.selected = Some(detail);
         self.reader_links = links;
         self.auto_load_images();
@@ -398,10 +477,14 @@ impl Mail {
     }
 
     fn snapshot(&self) -> Result<serde_json::Value> {
+        let mut laps = crate::perf::Laps::new("snapshot");
         let archive = self.archive()?;
         let outbox = archive.outbox_view(self.outbox_before, 50, self.outbox_show_history)?;
+        laps.lap("outbox");
         let related = self.related_page()?;
-        let mailboxes = archive.mailboxes()?;
+        laps.lap("related");
+        let mailboxes = self.sidebar_mailboxes()?;
+        laps.lap("mailboxes");
         use std::hash::{Hash, Hasher};
         let mut list_hash = std::hash::DefaultHasher::new();
         format!("{:?}-{}", self.query, self.search).hash(&mut list_hash);
@@ -444,6 +527,7 @@ impl Mail {
                 snapshot["calendar_sync_status"] = json!(cal.remote.status(cal.view.as_ref()));
             });
         }
+        laps.lap("core");
         snapshot["action_scope"] = json!(self.action_scope());
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
@@ -472,9 +556,11 @@ impl Mail {
             }
         }
         snapshot["outbox_more"] = json!(outbox.next.is_some());
+        laps.lap("inbox+outbox rows");
         self.outside_snapshot(&mut snapshot)?;
         self.sender_snapshot(&mut snapshot)?;
         self.certificates.snapshot(&mut snapshot);
+        laps.lap("outside+sender");
         if let Some(rows) = snapshot["drafts"]["rows"].as_array_mut() {
             for row in rows {
                 row["updated_label"] = json!(reader::date_label(
@@ -503,14 +589,20 @@ impl Mail {
         }
         snapshot["deletion_folders"] = json!(deletion_folders);
         snapshot["folder_operations"] = json!(archive.folder_operations()?);
+        laps.lap("operations");
         let saved_searches = archive.saved_searches()?;
         self.keyword_snapshot(&mut snapshot)?;
+        laps.lap("keywords");
         self.mailbox_snapshot(&mut snapshot, &mailboxes, &saved_searches)?;
+        laps.lap("mailbox views");
         self.junk_snapshot(&mut snapshot)?;
         self.toolbar_snapshot(&mut snapshot)?;
         self.history_snapshot(&mut snapshot);
+        laps.lap("junk+toolbar+history");
         self.rule_snapshot(&mut snapshot)?;
+        laps.lap("rules");
         self.partition_snapshot(&mut snapshot)?;
+        laps.lap("partitions");
         snapshot["columns_key"] = json!(serde_json::to_string(&self.preferences.columns)?);
         snapshot["outbox_pending_count"] = json!(archive.outbox_pending_count()?);
         snapshot["outbox_count"] = json!(archive.outbox_count()?);
@@ -520,9 +612,11 @@ impl Mail {
         snapshot["saved_searches"] = json!(saved_searches);
         snapshot["people"] = json!(self.people);
         snapshot["active_saved_search"] = json!(self.active_saved_search);
+        laps.lap("counts+searches");
         let move_selection = self.move_selection();
         snapshot["move_account"] = json!(self.move_account(&move_selection)?);
         snapshot["move_selection"] = json!(move_selection);
+        laps.lap("move selection");
         snapshot["reader_revision"] = json!(self.reader_revision);
         snapshot["reader_links"] = json!(self.reader_links);
         snapshot["remote_images"] = self
@@ -530,6 +624,7 @@ impl Mail {
             .notice(&self.reader_links.image_urls, self.demo);
         snapshot["reader_images"] = json!(self.reader_images);
         self.reader_view_snapshot(&mut snapshot);
+        laps.lap("reader view");
         snapshot["security"] = self.security.snapshot();
         snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
         snapshot["thread_warnings"] = json!(
@@ -539,6 +634,7 @@ impl Mail {
                 .transpose()?
                 .unwrap_or_default()
         );
+        laps.lap("security+thread warnings");
         snapshot["received_date"] = json!(reader::date_label(
             self.selected.as_ref().and_then(|detail| detail.received_at)
         ));
@@ -568,6 +664,7 @@ impl Mail {
             self.related_sort,
             u8::from(self.related_ascending)
         ));
+        laps.lap("identities");
         Ok(snapshot)
     }
 
@@ -599,8 +696,11 @@ impl Mail {
     }
 
     fn publish(&mut self, host: &Handle) -> Result<()> {
+        let mut laps = crate::perf::Laps::new("publish");
         let snapshot = self.snapshot()?;
+        laps.lap("snapshot");
         host.publish_json(&snapshot);
+        laps.lap("publish_json");
         self.cached_snapshot = Some(snapshot);
         Ok(())
     }
@@ -1472,6 +1572,8 @@ impl Mail {
         self.boxes.styles = crate::mailbox_styles::Styles::load(&self.root)?;
         self.draft = archive.latest_draft()?;
         self.archive = Some(archive);
+        #[cfg(not(test))]
+        self.start_background();
         self.watch_outside()?;
         self.start_maildir()?;
         if self.preferences.sync_paused {
@@ -1553,11 +1655,13 @@ impl Native for Mail {
             }
             return;
         }
+        let mut laps = crate::perf::Laps::new("action").detail(action);
         let window = self.composer_window_event(&message);
         let window_id = message.get("id").and_then(Data::as_str).map(str::to_owned);
         if let Err(error) = self.handle(message) {
             self.error = format!("{error:#}");
         }
+        laps.lap("handle");
         if let Err(error) = self.publish(host) {
             host.fail(format!("{error:#}"));
         } else if self.error.is_empty()
@@ -1568,6 +1672,7 @@ impl Native for Mail {
         }
     }
     fn tick(&mut self, host: &Handle) {
+        let tick_start = std::time::Instant::now();
         let mut mail_changed = false;
         let mut calendar_changed = false;
         let mut other_changed = match self.poll_images() {
@@ -1764,6 +1869,15 @@ impl Native for Mail {
                 },
             }
         }
+        // Completed background reads update published state without scheduling the same reads again.
+        other_changed |= self.poll_background().unwrap_or_else(|error| {
+            self.error = format!("{error:#}");
+            true
+        });
+        other_changed |= self.poll_inspection().unwrap_or_else(|error| {
+            self.error = format!("{error:#}");
+            true
+        });
         if mail_changed {
             // While the user is viewing the Calendar, throttle background mail
             // sync redraws so GPUI stays responsive for calendar interactions.
@@ -1779,7 +1893,10 @@ impl Native for Mail {
                 if self.calendar_slot.is_active() {
                     self.last_calendar_mail_publish = Some(std::time::Instant::now());
                 }
-                if let Err(error) = self.refresh().and_then(|()| self.publish(host)) {
+                let start = std::time::Instant::now();
+                let refreshed = self.refresh();
+                crate::perf::ui("tick.refresh", start);
+                if let Err(error) = refreshed.and_then(|()| self.publish(host)) {
                     host.fail(format!("{error:#}"));
                 }
             }
@@ -1804,12 +1921,22 @@ impl Native for Mail {
                 host.fail(error.to_string());
             }
         }
+        if mail_changed
+            || other_changed
+            || calendar_changed
+            || tick_start.elapsed() >= crate::perf::SLOW
+        {
+            crate::perf::ui("tick", tick_start);
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "provider_account_setup_tests.rs"]
 mod account_setup_tests;
+#[cfg(test)]
+#[path = "provider_perf_tests.rs"]
+mod perf_tests;
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;

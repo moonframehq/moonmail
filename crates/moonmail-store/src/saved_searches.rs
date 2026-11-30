@@ -103,7 +103,7 @@ impl Archive {
         Ok(id)
     }
     pub fn saved_searches(&self) -> Result<Vec<SavedSearch>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = crate::archive::read_transaction(&self.connection)?;
         let searches = list(&transaction)?;
         transaction.commit()?;
         Ok(searches)

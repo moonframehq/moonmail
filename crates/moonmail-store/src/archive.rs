@@ -71,6 +71,17 @@ pub struct IndexWork {
     pub document: SearchDocument,
 }
 
+/// A read-only transaction: one consistent snapshot without the write lock.
+///
+/// Connections default to IMMEDIATE so writers reserve the database before
+/// reading their preconditions. A read must not: it would queue behind every
+/// writer and block each of them for as long as it runs.
+pub(crate) fn read_transaction(
+    connection: &Connection,
+) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Deferred)
+}
+
 impl Archive {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         std::fs::create_dir_all(root.as_ref())?;
