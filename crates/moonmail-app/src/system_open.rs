@@ -33,9 +33,28 @@ pub fn browser(address: &str) -> std::io::Result<()> {
     url(address).map_err(|error| std::io::Error::other(format!("{error:#}")))
 }
 
-/// Opens the file at `path` with the application the system chooses for it.
-/// The App Store build's Quick Look: files the sandbox writes are
-/// quarantined, so Gatekeeper still checks anything executable.
+/// Kinds of file the App Store build opens directly: documents, images and
+/// media that the apps macOS picks for them display without running code.
+/// Anything else, such as a `.command`, `.app` archive, `.terminal`, `.jar`,
+/// `.html` or `.fileloc`, could run something with one click.
+#[cfg(not(feature = "helper-tools"))]
+const PASSIVE: &[&str] = &[
+    "bmp", "csv", "docx", "gif", "heic", "heif", "jpeg", "jpg", "key", "m4a", "mov", "mp3", "mp4",
+    "numbers", "pages", "pdf", "png", "pptx", "rtf", "tif", "tiff", "txt", "wav", "webp", "xlsx",
+];
+
+/// Whether [`file`] opens `path` rather than showing it in Finder.
+#[cfg(not(feature = "helper-tools"))]
+pub fn passive(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| PASSIVE.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
+/// The App Store build's Quick Look. A [`passive`] file opens with the
+/// application the system chooses for it; any other kind is only selected
+/// in Finder, so the person decides whether to open it there. Files the
+/// sandbox writes are quarantined, so Gatekeeper still checks those.
 #[cfg(not(feature = "helper-tools"))]
 pub fn file(path: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -43,15 +62,32 @@ pub fn file(path: &std::path::Path) -> Result<()> {
         let path = path.to_str().map(str::to_owned);
         let path =
             path.ok_or_else(|| anyhow::anyhow!("The attachment's name is not valid UTF-8"))?;
-        on_main(move || {
-            Some(objc2_foundation::NSURL::fileURLWithPath(
-                &objc2_foundation::NSString::from_str(&path),
-            ))
-        });
+        if passive(std::path::Path::new(&path)) {
+            on_main(move || {
+                Some(objc2_foundation::NSURL::fileURLWithPath(
+                    &objc2_foundation::NSString::from_str(&path),
+                ))
+            });
+        } else {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let shown = objc2_app_kit::NSWorkspace::sharedWorkspace()
+                    .selectFile_inFileViewerRootedAtPath(
+                        Some(&objc2_foundation::NSString::from_str(&path)),
+                        &objc2_foundation::NSString::from_str(""),
+                    );
+                if !shown {
+                    tracing::warn!("Finder could not show an attachment");
+                }
+            });
+        }
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
+        anyhow::ensure!(
+            passive(path),
+            "Save this attachment and open it yourself: it could run code"
+        );
         open::that_detached(path)?;
         Ok(())
     }
@@ -70,4 +106,30 @@ fn on_main(
             tracing::warn!("the system could not open a link or file");
         }
     });
+}
+
+#[cfg(all(test, not(feature = "helper-tools")))]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn only_passive_kinds_open_directly() {
+        for name in ["report.pdf", "photo.JPG", "notes.txt", "sheet.xlsx"] {
+            assert!(super::passive(Path::new(name)), "{name}");
+        }
+        for name in [
+            "invoice.command",
+            "run.terminal",
+            "page.html",
+            "tool.jar",
+            "link.fileloc",
+            "setup.pkg",
+            "archive.zip",
+            "script.sh",
+            "README",
+            "doc.pdf.app",
+        ] {
+            assert!(!super::passive(Path::new(name)), "{name}");
+        }
+    }
 }

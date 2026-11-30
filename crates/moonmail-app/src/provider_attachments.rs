@@ -130,6 +130,11 @@ impl Mail {
                         }
                         crate::file_export::save_new(&path, &bytes)?;
                         crate::system_open::file(&path)?;
+                        if !crate::system_open::passive(&path) {
+                            self.status = "Shown in Finder: this kind of file can run code, so \
+                                           open it only if you trust the sender"
+                                .to_owned();
+                        }
                     }
                     return Ok(());
                 }

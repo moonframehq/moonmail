@@ -366,7 +366,7 @@ recognize. A `mailto:` method opens a draft addressed to the list; it is never
 sent automatically. An HTTP(S) page opens in your browser.
 
 Use **Attachments…** above the reader to inspect every file, including inline
-images and attached messages. **Quick Look** previews a temporary copy on macOS; in the Mac App Store edition the button is **Open** and opens a copy in the app macOS picks for that file. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
+images and attached messages. **Quick Look** previews a temporary copy on macOS; in the Mac App Store edition the button is **Open** and opens a copy in the app macOS picks for that file. Only documents, images and media open this way; any other kind of file, which could run code, is shown in Finder instead. Search for a filename directly or use `filename:line-items-Q4.csv` to restrict the search to attachment names. **Save As…** opens the native save panel and writes
 the transfer-decoded bytes unchanged. Suggested filenames are reduced to safe
 basenames. Choose a new destination: existing files are never overwritten.
 
