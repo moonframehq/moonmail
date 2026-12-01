@@ -40,6 +40,7 @@ impl ReaderFont {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub security: crate::security_settings::SecuritySettings,
     pub interface_family: String,
     pub list_family: String,
     pub font_size: u16,
@@ -68,6 +69,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            security: Default::default(),
             interface_family: ".AppleSystemUIFont".into(),
             list_family: "JetBrains Mono".into(),
             font_size: 12,
@@ -106,6 +108,7 @@ impl Preferences {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.security.validate()?;
         self.columns.validate()?;
         if let Some(toolbar) = &self.toolbar {
             crate::toolbar::validate(toolbar)?;

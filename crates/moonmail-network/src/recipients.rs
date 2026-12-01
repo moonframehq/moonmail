@@ -13,7 +13,7 @@ pub(crate) fn address_key(address: &str) -> String {
     }
 }
 
-pub(crate) fn parse_recipients(value: &str) -> Result<Vec<MailboxAddress>> {
+pub fn parse_recipients(value: &str) -> Result<Vec<MailboxAddress>> {
     if value.len() > 64 * 1024 || value.chars().any(char::is_control) {
         return Err(Error::Invalid(
             "Recipient fields must be single lines of at most 64 KiB",

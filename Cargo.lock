@@ -5447,12 +5447,15 @@ dependencies = [
  "base64 0.22.1",
  "mail-builder",
  "mailparse",
+ "moonmail-core",
  "security-framework",
  "security-framework-sys",
  "serde",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

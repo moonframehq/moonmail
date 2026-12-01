@@ -95,9 +95,11 @@ impl SqliteIndex {
         Ok(Some(hits))
     }
 
-    /// For contract tests and explicitly labeled non-durable benchmarks.
+    /// An ephemeral index. Keep temporary SQLite structures in RAM as well.
     pub fn in_memory() -> Result<Self> {
-        Self::initialize(Connection::open_in_memory()?)
+        let connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::initialize(connection)
     }
 
     /// Run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` on this connection.

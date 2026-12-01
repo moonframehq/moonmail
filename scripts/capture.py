@@ -73,8 +73,11 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
     args = parser.parse_args()
+    protected_draft = args.view == "security-compose"
+    if protected_draft:
+        args.view = "compose"
     repo = Path(__file__).resolve().parent.parent
     binary = Path(os.environ.get("MOONMAIL_CAPTURE_BINARY", repo / "target/debug/moonmail"))
     output = args.output.resolve()
@@ -97,6 +100,11 @@ def main():
             (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native", "toolbar": toolbar}))
         if args.view in ("list-top", "list-left"):
             (root / "preferences.json").write_text(json.dumps({"layout": "mailmate", "list_position": args.view[5:], "reader_renderer": "native"}))
+        if args.view == "security-details":
+            fixture = repo / "fixtures/crypto/smime-opaque.eml"
+            subprocess.run([binary, "import", fixture], env=env, check=True, timeout=30)
+            with sqlite3.connect(root / "archive.sqlite3") as db:
+                db.execute("UPDATE messages SET date=1900000000 WHERE id=(SELECT MAX(id) FROM messages)")
         if args.view == "thread-warning":
             references = " ".join(f"<ancestor-{n}@example.org>" for n in range(300))
             fixture = sources / "thread-warning.eml"
@@ -145,6 +153,9 @@ def main():
                                 '"Design team" <design@example.org>', "private@example.org", "you@example.com", subject,
                                 "Hi Clara,\n\nThanks for sending your notes. Let's talk on Thursday.\n\nYou\n\nOn Monday, Clara wrote:\n> A little more space for focused work would help.\n> What do you think?",
                                 "parent@example.org" if number == 2 else "", 1804000000000 + number))
+                if protected_draft:
+                    protection = {"protocol": "openpgp", "sign": True, "encrypt": True}
+                    db.execute("UPDATE drafts SET protection_json=? WHERE id='visual-check-2'", (json.dumps(protection),))
                 attachments = []
                 for number, (name, content) in enumerate((("design-notes.txt", b"Synthetic design notes\n"), ("sample.bin", bytes(range(256))))):
                     digest = hashlib.sha256(content).hexdigest()
@@ -194,7 +205,7 @@ def main():
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
         settings_views = ("settings", "fonts", "junk-settings", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
-        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
         if args.view.startswith("calendars"):
             pane = "calendars"
             folder = root / "Calendars"

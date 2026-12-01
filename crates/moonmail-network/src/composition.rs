@@ -136,20 +136,12 @@ fn reply_draft(detail: &MailDetail, headers: ReplyHeaders, account: &str) -> Dra
         format!("Re: {}", detail.summary.subject)
     };
     // Bound UI/draft growth for huge messages and visibly mark truncation.
-    let quote: String = detail.text.chars().take(64_000).collect();
     let mut body = format!(
         "\n\nOn {}, {} wrote:\n",
         detail.summary.date_label,
         editable(&headers.addresses.from)
     );
-    for line in quote.lines() {
-        body.push_str("> ");
-        body.push_str(line);
-        body.push('\n');
-    }
-    if quote.len() < detail.text.len() {
-        body.push_str("> [Quoted text truncated]\n");
-    }
+    append_quote(&mut body, &detail.text);
     Draft {
         account: account.to_owned(),
         subject,
@@ -157,5 +149,18 @@ fn reply_draft(detail: &MailDetail, headers: ReplyHeaders, account: &str) -> Dra
         reply_id: headers.message_id.unwrap_or_default(),
         references,
         ..Default::default()
+    }
+}
+
+/// Append the same bounded quote used for ordinary replies.
+pub fn append_quote(body: &mut String, text: &str) {
+    let quote: String = text.chars().take(64_000).collect();
+    for line in quote.lines() {
+        body.push_str("> ");
+        body.push_str(line);
+        body.push('\n');
+    }
+    if quote.len() < text.len() {
+        body.push_str("> [Quoted text truncated]\n");
     }
 }

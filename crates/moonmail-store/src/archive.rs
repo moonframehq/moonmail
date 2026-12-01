@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -334,6 +334,13 @@ impl Archive {
                  PRAGMA user_version=35;",
             )?;
         }
+        if version < 36 {
+            let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('drafts') WHERE name='protection_json')", [], |row| row.get(0))?;
+            if !exists {
+                transaction.execute_batch("ALTER TABLE drafts ADD COLUMN protection_json TEXT; ALTER TABLE drafts ADD COLUMN quote_blob TEXT;")?;
+            }
+            transaction.execute_batch("CREATE TABLE IF NOT EXISTS encrypted_search(ordinal INTEGER PRIMARY KEY, message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE); PRAGMA user_version=36;")?;
+        }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;
         transaction.execute_batch(include_str!("spamsieve.sql"))?;
@@ -615,13 +622,7 @@ impl Archive {
             attachments,
             list,
         } = incoming.raw;
-        let text = parsed.text_body.take().unwrap_or_else(|| {
-            parsed
-                .html_body
-                .as_deref()
-                .and_then(|html| html2text::from_read(html.as_bytes(), 100).ok())
-                .unwrap_or_default()
-        });
+        let text = display_text(&mut parsed);
         let snippet = text
             .split_whitespace()
             .flat_map(|word| std::iter::once(' ').chain(word.chars()))
@@ -856,4 +857,15 @@ pub(crate) fn canonical_address(address: &str) -> String {
         Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
         None => address.to_owned(),
     }
+}
+
+/// Plain text for reading, quoting and indexing HTML-only messages.
+pub fn display_text(parsed: &mut ParsedMessage) -> String {
+    parsed.text_body.take().unwrap_or_else(|| {
+        parsed
+            .html_body
+            .as_deref()
+            .and_then(|html| html2text::from_read(html.as_bytes(), 100).ok())
+            .unwrap_or_default()
+    })
 }

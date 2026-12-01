@@ -1,4 +1,5 @@
 local from_menu = use "mail-from-menu"
+local layout_button = use "layout-button"
 
 local RECIPIENT_FIELDS = { recipients = true, cc = true, bcc = true }
 
@@ -61,8 +62,9 @@ end
 
 local protocols = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
 
--- Sign and encrypt before freezing into the Outbox; choices last this session.
+-- Sign and encrypt before freezing into the Outbox; choices travel with the saved draft.
 local function security_controls(mail, draft)
+	local layout = (mail.preferences or {}).layout or "mail"
 	local protection = mail.draft_protection or {}
 	local current = protection.protocol or ""
 	local nextp = protocols[1]
@@ -72,13 +74,14 @@ local function security_controls(mail, draft)
 	local label = "No security"
 	for _, choice in protocols do if choice.value == current then label = choice.label end end
 	local function toggle(name, icon, on, tip)
-		return ui.button { icon = icon, label = name, small = true, variant = if on then "primary" else "ghost", tooltip = tip,
+		return layout_button { layout = layout, compact = true, icon = icon, label = name, on = on, variant = if on then "accent" else "ghost", tooltip = tip,
 			disabled = protection.busy, msg = { action = "draft_protection", id = draft.id, field = string.lower(name) }, to = "provider:mail" }
 	end
 	return ui.row { align = "center", gap = "small", shrink = false,
-		ui.button { icon = "shield", label = label, small = true, variant = "ghost", disabled = protection.busy,
+		layout_button { layout = layout, compact = true, icon = "shield", label = label, variant = "default", disabled = protection.busy,
 			tooltip = "Switch to " .. nextp.label .. ". S/MIME uses your keychain; OpenPGP uses your gpg keys",
 			msg = { action = "draft_protection", id = draft.id, field = "protocol", value = nextp.value }, to = "provider:mail" },
+		if draft.quote_blob then layout_button { layout = layout, compact = true, variant = "ghost", label = "Remove encrypted quote", tooltip = "The original text is quoted when this encrypted reply is queued", msg = { action = "draft_protection", id = draft.id, field = "remove_quote" }, to = "provider:mail" } else nil,
 		if current ~= "" then toggle("Sign", "square-pen", protection.sign, "Sign with your " .. label .. " key") else nil,
 		if current ~= "" then toggle("Encrypt", "lock", protection.encrypt, "Encrypt to every recipient and to you; fails if a key is missing") else nil,
 	}
@@ -144,6 +147,12 @@ local function build(props)
 			ui.text { "Redirect resends this message unchanged, with Resent-From, Resent-To and Resent-Date headers. Its sender, subject, body and attachments stay as they are; replies go to its original sender.", tone = "muted" },
 		} else ui.column { class = "compose-writing", grow = true,
 			ui.input { id = "compose-body-" .. draft.id, class = "compose-body", value = draft.body, placeholder = if draft.markdown then "Write your message in Markdown…" else "Write your message…", multiline = true, rows = 6, grow = true, change = { action = "draft", id = draft.id, field = "body" }, to = "provider:mail" },
+			-- The decrypted original is quoted only inside the encrypted reply, so
+			-- show exactly what will be sent; it is never saved with the draft.
+			if draft.quote_blob then ui.column { class = "compose-quote", height = 120, shrink = false, scroll = true, gap = "small",
+				ui.text { "Quoted from the encrypted original; added only to the encrypted message", size = "small", tone = "muted" },
+				ui.text { mail.draft_quote or "Decrypt the original message to preview the quoted text, or remove the quote.", size = "small", wrap = true, tone = if mail.draft_quote then nil else "warning" },
+			} else nil,
 		},
 		if #attachments > 0 then ui.column { class = "compose-attachments", height = math.min(#attachments * 42 + 12, 96), shrink = false, scroll = true, gap = "small", table.unpack(attachments) } else nil,
 		ui.row { class = "compose-footer", height = 45, shrink = false, align = "center",

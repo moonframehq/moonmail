@@ -206,8 +206,29 @@ impl Mail {
             },
             "outbox_edit" => {
                 let draft_id = uuid::Uuid::new_v4().to_string();
+                let blob = self.archive()?.outbox_item(id)?.blob;
+                let original = FileBlobs::new(&self.root).get(&blob)?;
+                let legacy = match moonmail_crypto::structure::envelope(&original)? {
+                    moonmail_crypto::structure::Envelope::Signed { protocol, .. } => {
+                        Some(moonmail_core::Protection {
+                            protocol: Some(protocol),
+                            sign: true,
+                            encrypt: false,
+                        })
+                    },
+                    moonmail_crypto::structure::Envelope::Opaque {
+                        protocol,
+                        encrypted,
+                        ..
+                    } => Some(moonmail_core::Protection {
+                        protocol: Some(protocol),
+                        sign: true,
+                        encrypt: encrypted,
+                    }),
+                    _ => None,
+                };
                 let draft = self.write_high("restore_outbox_draft", move |archive| {
-                    archive.restore_outbox_draft(id, &draft_id)
+                    archive.restore_outbox_with_protection(id, &draft_id, legacy)
                 })?;
                 self.draft = Some(draft);
                 self.draft_before = None;

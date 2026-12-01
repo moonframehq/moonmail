@@ -224,7 +224,11 @@ impl Mail {
         let (Some(archive), Some(index)) = (&mut self.archive, &self.index) else {
             return Ok(false);
         };
-        let counts = background::compute_smart_counts(archive, index)?;
+        let counts = background::compute_smart_counts(
+            archive,
+            index,
+            self.session_search.lock().index.as_ref(),
+        )?;
         Ok(self.apply_smart_counts(counts))
     }
 

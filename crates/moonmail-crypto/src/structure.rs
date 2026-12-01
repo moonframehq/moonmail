@@ -1,7 +1,4 @@
-//! Recognize the RFC 8551 (S/MIME) and RFC 3156 (PGP/MIME) envelopes at the
-//! root of a message and slice out the exact bytes each check needs. Only the
-//! root entity is examined: a signed part nested inside `multipart/mixed`
-//! (for example after a mailing list appends a footer) is reported as unsigned.
+//! Recognize MIME protection and retain exact signed bytes and part boundaries.
 use {
     crate::Protocol,
     mailparse::{MailHeaderMap, ParsedContentType},
@@ -9,6 +6,8 @@ use {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StructureError {
+    #[error("Too many MIME parts to check")]
+    Limit,
     #[error("the message headers are malformed")]
     Headers(#[from] mailparse::MailParseError),
     #[error("the {0} envelope has no boundary")]
@@ -22,6 +21,18 @@ pub enum StructureError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Envelope {
     Plain,
+    Inline {
+        charset: String,
+        payload: Vec<u8>,
+        encrypted: bool,
+    },
+    /// A `multipart/mixed` whose protected parts are listed. `other_bodies`
+    /// counts unprotected parts that are not attachments: body text the
+    /// sender added beside the protected parts.
+    Mixed {
+        parts: Vec<ProtectedPart>,
+        other_bodies: usize,
+    },
     /// `multipart/signed`: the first part exactly as signed (CRLF canonical) and
     /// the decoded detached signature.
     Signed {
@@ -42,20 +53,78 @@ pub enum Envelope {
     Unsupported(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProtectedPart {
+    pub number: usize,
+    pub range: std::ops::Range<usize>,
+    pub envelope: Envelope,
+}
+
 impl Envelope {
     pub fn protocol(&self) -> Option<Protocol> {
         match self {
             Self::Signed { protocol, .. } | Self::Opaque { protocol, .. } => Some(*protocol),
+            Self::Mixed { parts, .. } => parts.iter().find_map(|p| p.envelope.protocol()),
+            Self::Inline { .. } => Some(Protocol::OpenPgp),
             Self::Plain | Self::Unsupported(_) => None,
         }
     }
 }
 
-pub fn envelope(raw: &[u8]) -> Result<Envelope, StructureError> {
-    let (headers, body_start) = mailparse::parse_headers(raw)?;
-    let Some(value) = headers.get_first_value("Content-Type") else {
-        return Ok(Envelope::Plain);
+/// Fast reader dispatch. Encoded bodies and multipart traversal go to the worker.
+pub fn needs_check(raw: &[u8]) -> bool {
+    let Ok((headers, offset)) = mailparse::parse_headers(raw) else {
+        return true;
     };
+    let kind = headers
+        .get_first_value("Content-Type")
+        .map(|s| mailparse::parse_content_type(&s).mimetype)
+        .unwrap_or_else(|| "text/plain".into());
+    match kind.as_str() {
+        "multipart/mixed"
+        | "multipart/signed"
+        | "multipart/encrypted"
+        | "application/pkcs7-mime"
+        | "application/x-pkcs7-mime" => true,
+        "text/plain" => {
+            headers
+                .get_first_value("Content-Transfer-Encoding")
+                .is_some_and(|s| {
+                    s.eq_ignore_ascii_case("base64") || s.eq_ignore_ascii_case("quoted-printable")
+                })
+                || raw[offset..]
+                    .trim_ascii_start()
+                    .starts_with(b"-----BEGIN PGP")
+        },
+        _ => false,
+    }
+}
+
+pub fn envelope(raw: &[u8]) -> Result<Envelope, StructureError> {
+    envelope_at(raw, 0)
+}
+
+fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
+    let (headers, body_start) = mailparse::parse_headers(raw)?;
+    let values = headers.get_all_values("Content-Type");
+    // Parsers disagree about which of several Content-Type fields wins (the
+    // reader's uses the last, this one the first), so a signature checked
+    // under one could be displayed under another.
+    if values.len() > 1 {
+        let structural = values.iter().any(|value| {
+            let kind = mailparse::parse_content_type(value).mimetype;
+            kind.starts_with("multipart/") || kind.contains("pkcs7") || kind.contains("pgp")
+        });
+        if structural {
+            return Ok(Envelope::Unsupported(
+                "conflicting Content-Type headers".into(),
+            ));
+        }
+    }
+    let value = values
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "text/plain".into());
     let kind = mailparse::parse_content_type(&value);
     let param = |name: &str| {
         kind.params
@@ -101,6 +170,101 @@ pub fn envelope(raw: &[u8]) -> Result<Envelope, StructureError> {
                 payload,
             })
         },
+        "text/plain" => {
+            let encoded = headers.get_first_value("Content-Transfer-Encoding");
+            if !body.trim_ascii_start().starts_with(b"-----BEGIN PGP")
+                && !encoded.is_some_and(|v| {
+                    v.eq_ignore_ascii_case("base64") || v.eq_ignore_ascii_case("quoted-printable")
+                })
+            {
+                return Ok(Envelope::Plain);
+            }
+            let payload = decoded(raw)?;
+            let bytes = payload.trim_ascii();
+            for (begin, end, encrypted) in [
+                (
+                    "-----BEGIN PGP SIGNED MESSAGE-----",
+                    "-----END PGP SIGNATURE-----",
+                    false,
+                ),
+                (
+                    "-----BEGIN PGP MESSAGE-----",
+                    "-----END PGP MESSAGE-----",
+                    true,
+                ),
+            ] {
+                if bytes
+                    .split(|b| *b == b'\n')
+                    .next()
+                    .is_some_and(|line| trim_line_end(line) == begin.as_bytes())
+                    && bytes.ends_with(end.as_bytes())
+                    && bytes
+                        .split(|b| *b == b'\n')
+                        .filter(|line| trim_line_end(line) == end.as_bytes())
+                        .count()
+                        == 1
+                {
+                    // Copy only a safe charset name into the display entity.
+                    let charset = kind
+                        .params
+                        .get("charset")
+                        .map(String::as_str)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+                        })
+                        .unwrap_or("utf-8")
+                        .to_owned();
+                    return Ok(Envelope::Inline {
+                        charset,
+                        payload: bytes.to_vec(),
+                        encrypted,
+                    });
+                }
+            }
+            Ok(Envelope::Plain)
+        },
+        "multipart/mixed" if depth < 8 => {
+            let mut protected = Vec::new();
+            let mut other_bodies = 0;
+            for (index, part) in mime_parts(body, &kind, "multipart/mixed")?
+                .into_iter()
+                .enumerate()
+            {
+                let (headers, _) = mailparse::parse_headers(part)?;
+                if headers
+                    .get_first_value("Content-Disposition")
+                    .is_some_and(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|d| d.trim().eq_ignore_ascii_case("attachment"))
+                    })
+                {
+                    continue;
+                }
+                let inner = envelope_at(part, depth + 1)?;
+                if inner == Envelope::Plain {
+                    other_bodies += 1;
+                } else {
+                    // mime_parts always returns subslices of this original.
+                    let start = part.as_ptr() as usize - raw.as_ptr() as usize;
+                    protected.push(ProtectedPart {
+                        number: index + 1,
+                        range: start..start + part.len(),
+                        envelope: inner,
+                    });
+                }
+            }
+            if protected.is_empty() {
+                Ok(Envelope::Plain)
+            } else {
+                Ok(Envelope::Mixed {
+                    parts: protected,
+                    other_bodies,
+                })
+            }
+        },
         _ => Ok(Envelope::Plain),
     }
 }
@@ -112,6 +276,15 @@ fn two_parts<'a>(
     kind: &ParsedContentType,
     name: &'static str,
 ) -> Result<[&'a [u8]; 2], StructureError> {
+    let parts = mime_parts(body, kind, name)?;
+    parts.try_into().map_err(|_| StructureError::Parts(name))
+}
+
+fn mime_parts<'a>(
+    body: &'a [u8],
+    kind: &ParsedContentType,
+    name: &'static str,
+) -> Result<Vec<&'a [u8]>, StructureError> {
     let boundary = kind
         .params
         .get("boundary")
@@ -140,6 +313,9 @@ fn two_parts<'a>(
                         stop -= 1;
                     }
                 }
+                if parts.len() >= 1024 {
+                    return Err(StructureError::Limit);
+                }
                 parts.push(&body[begin..stop.max(begin)]);
             }
             if rest.starts_with(b"--") {
@@ -150,10 +326,10 @@ fn two_parts<'a>(
         }
         offset = end;
     }
-    if !closed || parts.len() != 2 {
+    if !closed {
         return Err(StructureError::Parts(name));
     }
-    Ok([parts[0], parts[1]])
+    Ok(parts)
 }
 
 fn trim_line_end(line: &[u8]) -> &[u8] {
@@ -249,6 +425,32 @@ mod tests {
         // A signature over an enveloped layer still needs consent to open.
         let nested = crate::cms::tests::signed_data(&enveloped[4..]);
         assert!(encrypted(message("signed-data", &nested))?);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_content_types_are_not_checked() -> Result<(), StructureError> {
+        let doubled = b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=s\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nshown\r\n--x--\r\n";
+        assert!(matches!(envelope(doubled)?, Envelope::Unsupported(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_counts_unprotected_body_parts() -> Result<(), StructureError> {
+        let mixed = [
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: text/plain\r\n\r\nintro\r\n--outer\r\n".as_slice(),
+            &SIGNED[..SIGNED.len() - 10],
+            b"\r\n--outer\r\nContent-Disposition: attachment\r\n\r\nfile\r\n--outer--\r\n",
+        ]
+        .concat();
+        let Envelope::Mixed {
+            parts,
+            other_bodies,
+        } = envelope(&mixed)?
+        else {
+            panic!("not mixed");
+        };
+        assert_eq!((parts.len(), other_bodies), (1, 1));
         Ok(())
     }
 

@@ -305,6 +305,22 @@ impl Mail {
                 ("anchor", Data::Integer(selected.0 as i64)),
             ]))?;
         }
+        if view == "security-details" {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mail.security.snapshot()["verdict"].is_null() {
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "Timed out verifying the capture fixture"
+                );
+                mail.poll_reader()?;
+                mail.poll_security()?;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            mail.handle(Data::map([
+                ("action", Data::from("security_details")),
+                ("message", Data::Integer(selected.0 as i64)),
+            ]))?;
+        }
         let mut snapshot = mail.snapshot()?;
         if mail.scrambled {
             return Ok(snapshot);

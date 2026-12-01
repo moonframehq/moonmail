@@ -12,9 +12,16 @@ pub enum SmimeError {
 pub struct AppleSmime;
 
 impl AppleSmime {
+    pub fn with_serials(self, _: std::collections::BTreeMap<String, String>) -> Self {
+        self
+    }
     pub fn new() -> Self {
         Self
     }
+}
+
+pub fn remember_certificate(_: &[u8]) -> Result<(), SmimeError> {
+    Err(SmimeError::Unsupported)
 }
 
 impl Verifier for AppleSmime {

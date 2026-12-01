@@ -83,6 +83,8 @@ mod safety;
 mod search;
 #[path = "provider_security.rs"]
 mod security;
+#[path = "session_search.rs"]
+mod session_search;
 #[path = "provider_sync.rs"]
 mod sync;
 #[path = "provider_toolbar.rs"]
@@ -164,6 +166,7 @@ pub struct Mail {
     writer_handle: Option<ArchiveWriterHandle>,
     index: Option<SqliteIndex>,
     query: MailQuery,
+    session_search: session_search::SessionSearch,
     search: String,
     saved_predicate: Option<moonmail_core::MailPredicate>,
     active_saved_search: Option<i64>,
@@ -276,6 +279,7 @@ impl Mail {
             writer_handle: None,
             index: None,
             query: MailQuery::default(),
+            session_search: Default::default(),
             search: String::new(),
             saved_predicate: None,
             active_saved_search: None,
@@ -784,8 +788,9 @@ impl Mail {
         self.archive
             .as_mut()
             .context("Archive is starting")?
-            .prepare_predicate(
+            .prepare_predicate_with_session(
                 self.index.as_ref().context("Index is starting")?,
+                self.session_search.lock().index.as_ref(),
                 &predicate,
             )?;
         self.prepared_search = Some(key);
@@ -986,7 +991,7 @@ impl Mail {
                 tracing::warn!(%error, "search indexer did not start; indexing inline");
             },
         }
-        match background::Worker::start(self.root.clone(), writer) {
+        match background::Worker::start(self.root.clone(), writer, self.session_search.clone()) {
             Ok(worker) => self.background = Some(worker),
             Err(error) => tracing::warn!(%error, "query worker did not start; querying inline"),
         }
@@ -1597,8 +1602,15 @@ impl Mail {
         laps.lap("reader view");
         snapshot["security"] = self.security.snapshot();
         snapshot["safety"] = self.safety_snapshot();
-        snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
-        snapshot["draft_protections"] = self.security.drafts_snapshot();
+        snapshot["draft_protection"] = self
+            .security
+            .draft_snapshot(self.draft.as_ref(), &self.preferences.security);
+        snapshot["draft_quote"] = json!(
+            self.draft
+                .as_ref()
+                .filter(|draft| draft.quote_blob.is_some())
+                .and_then(|draft| self.security.quote(&draft.id))
+        );
         snapshot["thread_warnings"] = json!(
             self.selected
                 .as_ref()
@@ -1786,12 +1798,7 @@ impl Mail {
             let (raw, recipients) = self.prepare_redirect(&account, &draft)?;
             return self.finish_queue(draft, &account.email, &raw, &recipients, send, source);
         }
-        let (raw, recipients) = moonmail_network::prepare_message_with_attachments(
-            &account,
-            &draft,
-            &FileBlobs::attachments(&self.root),
-        )?;
-        self.protect_and_queue(draft, &account.email, raw, recipients, send, source)
+        self.protect_and_queue(draft, account, send, source)
     }
 
     /// Store the frozen bytes and queue them; `send` starts delivery at once.
@@ -2440,6 +2447,21 @@ impl Mail {
             },
             "settings_save" => {
                 let settings = crate::fonts::Preferences {
+                    security: crate::security_settings::SecuritySettings {
+                        verified_rendering: message
+                            .get("verified_rendering")
+                            .and_then(Data::as_bool)
+                            .unwrap_or(self.preferences.security.verified_rendering),
+                        lookup_keys: message
+                            .get("lookup_keys")
+                            .and_then(Data::as_bool)
+                            .unwrap_or(self.preferences.security.lookup_keys),
+                        collect_certificates: message
+                            .get("collect_certificates")
+                            .and_then(Data::as_bool)
+                            .unwrap_or(self.preferences.security.collect_certificates),
+                        ..self.preferences.security.clone()
+                    },
                     interface_family: text("interface_family").trim().to_owned(),
                     list_family: text("list_family").trim().to_owned(),
                     folder_row_height: match message.get("folder_row_height") {
@@ -2587,7 +2609,14 @@ impl Mail {
                 self.handle_reader_view(&action, &message)?
             },
             "copy_safety_report" => self.copy_safety_report()?,
-            "reader_decrypt" | "draft_protection" => self.handle_security(&action, &message)?,
+            "security_unlock_search"
+            | "security_clear_search"
+            | "security_index"
+            | "reader_decrypt"
+            | "security_lookup"
+            | "security_remember"
+            | "security_details"
+            | "draft_protection" => self.handle_security(&action, &message)?,
             "related_first" | "related_next" | "related_sort" | "related_mode" => {
                 self.handle_relationship(&action, &message)?
             },

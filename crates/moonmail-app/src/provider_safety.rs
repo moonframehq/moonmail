@@ -111,9 +111,7 @@ impl Mail {
         }
 
         if let Some(sig) = &report.signature {
-            let proto = report
-                .protocol
-                .map_or("Signature", moonmail_crypto::Protocol::label);
+            let proto = sig.protocol.label();
             let (status, tag, detail) = match sig.verdict {
                 CryptoVerdict::Valid => (
                     SafetyVerdict::Pass,
@@ -122,6 +120,11 @@ impl Mail {
                         "Valid {proto} signature by {} matching the From address.",
                         sig.signer
                     ),
+                ),
+                CryptoVerdict::Partial => (
+                    SafetyVerdict::Warn,
+                    format!("{proto} Partial"),
+                    report.label(),
                 ),
                 CryptoVerdict::Invalid => (
                     SafetyVerdict::Fail,

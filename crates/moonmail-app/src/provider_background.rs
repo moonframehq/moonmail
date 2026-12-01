@@ -109,7 +109,11 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(root: PathBuf, writer: ArchiveWriterHandle) -> std::io::Result<Self> {
+    pub fn start(
+        root: PathBuf,
+        writer: ArchiveWriterHandle,
+        session: super::session_search::SessionSearch,
+    ) -> std::io::Result<Self> {
         let (queries, query_inbox) = mpsc::channel();
         let (related, related_inbox) = mpsc::channel();
         let (search, search_inbox) = mpsc::channel();
@@ -139,6 +143,7 @@ impl Worker {
             .name("moonmail-queries".into())
             .spawn(move || run_queries(&query_root, &query_inbox, &query_outbox))?;
 
+        let search_session = session.clone();
         let search_outbox = outbox.clone();
         let search_root = root.clone();
         let search_latest_worker = Arc::clone(&search_latest);
@@ -150,6 +155,7 @@ impl Worker {
                     &search_inbox,
                     &search_outbox,
                     &search_latest_worker,
+                    &search_session,
                 );
             })?;
 
@@ -157,7 +163,7 @@ impl Worker {
         let smart_root = root.clone();
         std::thread::Builder::new()
             .name("moonmail-smart-counts".into())
-            .spawn(move || run_smart_counts(&smart_root, &smart_inbox, &smart_outbox))?;
+            .spawn(move || run_smart_counts(&smart_root, &smart_inbox, &smart_outbox, &session))?;
 
         std::thread::Builder::new()
             .name("moonmail-backfill".into())
@@ -286,6 +292,7 @@ fn run_search_reader(
     inbox: &mpsc::Receiver<SearchRequest>,
     outbox: &mpsc::Sender<Reply>,
     latest: &AtomicU64,
+    session: &super::session_search::SessionSearch,
 ) {
     let mut archive = match Archive::open_read_only_searchable(root) {
         Ok(archive) => archive,
@@ -311,7 +318,11 @@ fn run_search_reader(
         let start = Instant::now();
         let result = match &index {
             Some(idx) => archive
-                .prepare_predicate(idx, &request.predicate)
+                .prepare_predicate_with_session(
+                    idx,
+                    session.lock().index.as_ref(),
+                    &request.predicate,
+                )
                 .and_then(|()| {
                     if latest.load(Ordering::Acquire) != generation {
                         return Ok(None);
@@ -401,7 +412,12 @@ fn run_queries(root: &Path, inbox: &mpsc::Receiver<Request>, outbox: &mpsc::Send
 }
 
 /// Saved search counts on a dedicated read-only searchable Archive + read-only SqliteIndex.
-fn run_smart_counts(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Sender<Reply>) {
+fn run_smart_counts(
+    root: &Path,
+    inbox: &mpsc::Receiver<()>,
+    outbox: &mpsc::Sender<Reply>,
+    session: &super::session_search::SessionSearch,
+) {
     let mut archive = match Archive::open_read_only_searchable(root) {
         Ok(archive) => archive,
         Err(error) => {
@@ -419,7 +435,7 @@ fn run_smart_counts(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Send
         }
         if let Some(index) = &index {
             let start = Instant::now();
-            match compute_smart_counts(&mut archive, index) {
+            match compute_smart_counts(&mut archive, index, session.lock().index.as_ref()) {
                 Ok(counts) => {
                     crate::perf::record("worker.smart_counts", start);
                     if last_sent.as_ref() != Some(&counts) {
@@ -448,6 +464,7 @@ fn run_smart_counts(root: &Path, inbox: &mpsc::Receiver<()>, outbox: &mpsc::Send
 pub(super) fn compute_smart_counts(
     archive: &mut Archive,
     index: &SqliteIndex,
+    session: Option<&SqliteIndex>,
 ) -> moonmail_store::Result<Vec<(i64, ScopeCount)>> {
     let mut counts = Vec::new();
     for saved in archive.saved_searches()? {
@@ -455,7 +472,12 @@ pub(super) fn compute_smart_counts(
             .resolve_search(saved.id)
             .map_err(anyhow::Error::from)
             .and_then(|(_, predicate)| {
-                Ok(archive.count_predicate(index, &predicate, super::mailboxes::COUNT_CAP)?)
+                Ok(archive.count_predicate_with_session(
+                    index,
+                    session,
+                    &predicate,
+                    super::mailboxes::COUNT_CAP,
+                )?)
             });
         match counted {
             Ok(count) => counts.push((saved.id, count)),

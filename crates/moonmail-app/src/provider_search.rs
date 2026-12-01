@@ -18,8 +18,9 @@ impl Mail {
                 self.archive
                     .as_mut()
                     .context("Archive is starting")?
-                    .prepare_predicate(
+                    .prepare_predicate_with_session(
                         self.index.as_ref().context("Index is starting")?,
+                        self.session_search.lock().index.as_ref(),
                         &predicate,
                     )?;
             }

@@ -21,11 +21,17 @@ jobs:
           persist-credentials: false
       - name: Linux build prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libssl-dev gnupg
+      - name: Install GnuPG if missing on macOS
+        if: runner.os == 'macOS'
+        run: command -v gpg || brew install gnupg
       - name: Install repository-pinned Rust
         run: rustup show active-toolchain
       - name: Daemon and real-adapter tests, no external mail service
-        run: cargo test --locked -p moonmail-test-maild -p moonmail-network
+        run: cargo test --locked -p moonmail-test-maild -p moonmail-network -p moonmail-crypto
+      - name: Native S/MIME receive with a one-time recipient identity
+        if: runner.os == 'macOS'
+        run: scripts/test-smime-vm.sh
 
   docker:
     runs-on: ubuntu-24.04
