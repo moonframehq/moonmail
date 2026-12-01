@@ -227,22 +227,19 @@ fn sync_slice_and_frame_zero_optimistic_ui_reconcile_cleanly() -> Result<()> {
             "busy": false
         })),
     );
-    let tree = format!(
-        "{:?}",
-        workspace
-            .shell()
-            .view()
-            .context("No shell view")?
-            .snapshot()
-            .tree
-    );
+    let view = workspace.shell().view().context("No shell view")?;
+    let tree = format!("{:?}", view.snapshot().tree);
     assert!(
         tree.contains("Syncing INBOX…"),
         "app.sync status must render"
     );
     assert!(
-        tree.contains("Stop Sync"),
-        "app.sync syncing button must render"
+        tree.contains("mail-sync-active"),
+        "app.sync unified sync/stop control must render in active state"
+    );
+    assert!(
+        format!("{view:?}").contains("Stop Sync"),
+        "app.sync unified sync/stop tooltip must advertise Stop Sync"
     );
 
     // Frame-0 optimistic click on a non-1 ID (m2.0 == 2), star/unread/archive,

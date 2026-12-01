@@ -1359,7 +1359,7 @@ impl Mail {
         self.plain_url.clear();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capture"))]
     fn snapshot(&self) -> Result<serde_json::Value> {
         self.snapshot_with_related(self.related_page()?)
     }

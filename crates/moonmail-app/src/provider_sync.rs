@@ -459,9 +459,80 @@ mod tests {
         let active_tree = render(&mut workspace, active_snapshot)?;
         assert!(active_tree.contains("spin: true"));
         assert!(active_tree.contains("Syncing…"));
+        assert!(!active_tree.contains("app-stop"));
+
+        // Hovering the unified Sync/Stop control hides the spinning wheel and
+        // swaps in the larger stop square; leaving restores the spinner.
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({ "sync_hover": true, "phase": "hover" })),
+        );
+        let hovered_tree = format!("{:?}", workspace.shell().view().context("No shell view")?);
+        assert!(hovered_tree.contains("app-stop"));
+        assert!(!hovered_tree.contains("spin: true"));
+        assert!(workspace.shell().view_diagnostics("shell").is_empty());
+
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({ "sync_hover": true, "phase": "leave" })),
+        );
+        let left_tree = format!("{:?}", workspace.shell().view().context("No shell view")?);
+        assert!(left_tree.contains("refresh-cw"));
+        assert!(left_tree.contains("spin: true"));
+        assert!(!left_tree.contains("app-stop"));
+
+        // Clicking the unified button while syncing clears hover and routes
+        // cancel_sync to provider:mail.
+        workspace.send(
+            "shell",
+            "shell",
+            data(json!({ "sync_hover": true, "phase": "hover" })),
+        );
+        let _ = workspace.take_outbox();
+        workspace.send("shell", "shell", "stop-sync".into());
+        let outbox = workspace.take_outbox();
+        assert!(outbox.iter().any(|(provider, _, msg)| {
+            provider == "mail" && msg.get("action").and_then(Data::as_str) == Some("cancel_sync")
+        }));
+        let after_stop = format!("{:?}", workspace.shell().view().context("No shell view")?);
+        assert!(!after_stop.contains("app-stop"));
 
         mail.workers.pause();
         assert!(!mail.workers.active());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_buttons_adapt_classes_across_all_three_layouts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &FileBlobs::new(dir.path()))?;
+        let mut mail = Mail::new(dir.path().into(), true);
+        mail.initialize()?;
+        let mut workspace = super::super::tests::ui_workspace()?;
+
+        for (layout_name, expected_class) in [
+            ("mail", "mm-btn-mail"),
+            ("mailmate", "mm-btn-mailmate"),
+            ("moonmail", "mm-btn-moonmail"),
+        ] {
+            mail.handle(data(json!({"action":"layout","value":layout_name})))?;
+            let mut snapshot = mail.snapshot()?;
+            snapshot["search"] = json!("from:alice");
+            workspace.set_host("mail", data(snapshot));
+            let shell = workspace.shell();
+            let diagnostics = shell.view_diagnostics("shell");
+            anyhow::ensure!(diagnostics.is_empty(), "{layout_name}: {diagnostics:?}");
+            let tree = format!(
+                "{:?}",
+                shell.view().context("No shell view")?.snapshot().tree
+            );
+            assert!(
+                tree.contains(expected_class),
+                "layout {layout_name} should render {expected_class}"
+            );
+        }
         Ok(())
     }
 }
