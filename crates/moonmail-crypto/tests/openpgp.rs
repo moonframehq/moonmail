@@ -272,7 +272,7 @@ fn attached_signature_in_signature_part_is_invalid() -> Result {
 fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
     let Some(keys) = keys()? else { return Ok(()) };
     let path = keys.alice.directory.path().join("body.txt");
-    std::fs::write(&path, b"Subject: this is message text\n\nInline example\n")?;
+    std::fs::write(&path, b"Subject: this is message text\n\nCaf\xe9\n")?;
     let signed = keys.alice.gpg(&[
         "--armor",
         "--output",
@@ -280,7 +280,12 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
         "--clearsign",
         path.to_str().ok_or("path")?,
     ])?;
-    let inline = [b"From: alice@example.test\r\n\r\n".as_slice(), &signed].concat();
+    let inline = [
+        b"From: alice@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+            .as_slice(),
+        &signed,
+    ]
+    .concat();
     let result = analyze(&inline, &alice(), &smime(), &keys.alice.engine(), false)?;
     assert_eq!(
         result.report.signature.ok_or("no clear signature")?.verdict,
@@ -289,7 +294,7 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
     assert!(
         mailparse::parse_mail(&result.content.ok_or("no inline content")?)?
             .get_body()?
-            .starts_with("Subject: this is message text")
+            .contains("Subject: this is message text\n\nCafé")
     );
     let encrypted = keys.alice.gpg(&[
         "--armor",
@@ -300,16 +305,23 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
         "--encrypt",
         path.to_str().ok_or("path")?,
     ])?;
-    let sealed = [b"From: alice@example.test\r\n\r\n".as_slice(), &encrypted].concat();
+    let sealed = [
+        b"From: alice@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+            .as_slice(),
+        &encrypted,
+    ]
+    .concat();
     assert!(
         analyze(&sealed, &alice(), &smime(), &keys.alice.engine(), false)?
             .content
             .is_none()
     );
+    let opened = analyze(&sealed, &alice(), &smime(), &keys.alice.engine(), true)?;
+    assert!(opened.report.decrypted);
     assert!(
-        analyze(&sealed, &alice(), &smime(), &keys.alice.engine(), true)?
-            .report
-            .decrypted
+        mailparse::parse_mail(&opened.content.ok_or("no decrypted text")?)?
+            .get_body()?
+            .contains("Café")
     );
     let enclosed = protect(
         &message()?,
@@ -330,6 +342,37 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
     assert_eq!(
         report.signature.ok_or("no nested signature")?.verdict,
         Verdict::Valid
+    );
+    let outer = protect(
+        &mixed,
+        &alice()[0],
+        &alice(),
+        protection(true, false),
+        &keys.alice.engine(),
+        &keys.alice.engine(),
+    )?;
+    let changed = String::from_utf8(outer)?.replace("Unsigned footer", "Modified footer");
+    let report = analyze(
+        changed.as_bytes(),
+        &alice(),
+        &smime(),
+        &keys.alice.engine(),
+        false,
+    )?
+    .report;
+    assert_eq!(
+        report
+            .signature
+            .as_ref()
+            .ok_or("missing outer signature")?
+            .verdict,
+        Verdict::Invalid
+    );
+    let notice = report.label();
+    assert!(notice.starts_with("Invalid OpenPGP signature"), "{notice}");
+    assert!(
+        notice.contains("MIME part 1 only · Valid OpenPGP signature"),
+        "{notice}"
     );
     Ok(())
 }

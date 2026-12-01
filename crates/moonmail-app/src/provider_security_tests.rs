@@ -366,14 +366,16 @@ fn encrypted_reply_round_trip_keeps_recovered_quote_off_disk() -> Result<()> {
     // Simulate a fresh session. Only ciphertext references survived. Unlock
     // rebuilds text through the normal crypto worker and search path.
     mail.session_search = Default::default();
-    mail.handle(data(json!({"action":"security_unlock_search"})))?;
-    settle(&mut mail)?;
     mail.handle(data(
         json!({"action":"search","value":"body:confidentialfixturetext"}),
     ))?;
+    assert!(mail.page.rows.is_empty());
+    mail.handle(data(json!({"action":"security_unlock_search"})))?;
+    settle(&mut mail)?;
     assert_eq!(mail.page.rows.first().map(|r| r.id), Some(id));
     mail.handle(data(json!({"action":"security_clear_search"})))?;
     settle(&mut mail)?;
+    assert!(mail.page.rows.is_empty());
     assert!(mail.archive()?.encrypted_search_sources()?.is_empty());
     let draft = mail.draft.clone().context("reply")?;
     assert!(draft.quote_blob.is_some() && !draft.body.contains("confidentialfixturetext"));

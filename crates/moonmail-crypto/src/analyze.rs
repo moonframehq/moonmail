@@ -117,7 +117,11 @@ where
             };
             Ok(Analysis { report, content })
         },
-        Envelope::Inline { payload, encrypted } => {
+        Envelope::Inline {
+            payload,
+            encrypted,
+            charset,
+        } => {
             report.protocol = Some(crate::Protocol::OpenPgp);
             report.encrypted = encrypted;
             if encrypted && !decrypt {
@@ -137,7 +141,8 @@ where
                 .signature
                 .map(|v| SignatureReport::new(v, from, crate::Protocol::OpenPgp));
             // Inline plaintext may itself begin with MIME-looking headers.
-            let mut content = b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+            let mut content =
+                format!("Content-Type: text/plain; charset=\"{charset}\"\r\n\r\n").into_bytes();
             content.extend_from_slice(&opened.content);
             Ok(Analysis {
                 report,
@@ -174,9 +179,9 @@ where
             let mut opened = None;
             if depth + 1 < MAX_DEPTH {
                 let inner = analyze_at(&content, from, smime, pgp, decrypt, depth + 1)?;
+                report.describe_nested(&inner.report);
                 report.encrypted = inner.report.encrypted;
                 report.decrypted = inner.report.decrypted;
-                report.part_labels = inner.report.part_labels;
                 report.unsupported = inner.report.unsupported;
                 if let Some(signature) = inner.report.signature
                     && report
@@ -219,7 +224,7 @@ where
             let mut content = opened.content;
             if depth + 1 < MAX_DEPTH {
                 let inner = analyze_at(&content, from, smime, pgp, decrypt, depth + 1)?;
-                report.part_labels.extend(inner.report.part_labels);
+                report.describe_nested(&inner.report);
                 if let Some(inner_sig) = inner.report.signature {
                     let replace = report
                         .signature

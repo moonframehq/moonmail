@@ -22,6 +22,7 @@ pub enum StructureError {
 pub enum Envelope {
     Plain,
     Inline {
+        charset: String,
         payload: Vec<u8>,
         encrypted: bool,
     },
@@ -181,7 +182,20 @@ fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
                         .count()
                         == 1
                 {
+                    // Copy only a safe charset name into the display entity.
+                    let charset = kind
+                        .params
+                        .get("charset")
+                        .map(String::as_str)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+                        })
+                        .unwrap_or("utf-8")
+                        .to_owned();
                     return Ok(Envelope::Inline {
+                        charset,
                         payload: bytes.to_vec(),
                         encrypted,
                     });

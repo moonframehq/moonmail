@@ -12,6 +12,11 @@ use {
 #[path = "protected_delivery.rs"]
 mod protected_delivery;
 
+enum SecurityAction {
+    SearchChanged(&'static str),
+    CertificateSaved,
+}
+
 struct Checked {
     analysis: moonmail_crypto::Analysis,
     certificate_error: Option<String>,
@@ -29,7 +34,7 @@ pub(super) struct SecurityState {
     job: Option<(MessageId, Receiver<std::result::Result<Checked, String>>)>,
     protect: Option<ProtectJob>,
     details: bool,
-    auxiliary: Option<Receiver<Result<&'static str>>>,
+    auxiliary: Option<Receiver<Result<SecurityAction>>>,
     #[cfg(test)]
     test_protect: Option<ProtectFn>,
 }
@@ -212,11 +217,20 @@ impl Mail {
             };
             if let Some(done) = done {
                 self.security.auxiliary = None;
-                self.status = done?.into();
-                self.prepared_search = None;
-                if let Some(worker) = &self.background {
-                    worker.wake_smart_counts();
+                self.status = match done? {
+                    SecurityAction::SearchChanged(status) => {
+                        self.prepared_search = None;
+                        if let Some(worker) = &self.background {
+                            worker.wake_smart_counts();
+                        }
+                        if !self.search.trim().is_empty() || self.active_saved_search.is_some() {
+                            self.refresh()?;
+                        }
+                        status
+                    },
+                    SecurityAction::CertificateSaved => "Signer certificate saved to Keychain",
                 }
+                .into();
                 changed = true;
             }
         }
@@ -268,7 +282,7 @@ impl Mail {
 
     fn start_security_action(
         &mut self,
-        action: impl FnOnce() -> Result<&'static str> + Send + 'static,
+        action: impl FnOnce() -> Result<SecurityAction> + Send + 'static,
     ) -> Result<()> {
         anyhow::ensure!(
             self.security.auxiliary.is_none(),
@@ -314,7 +328,9 @@ impl Mail {
                                     archive.include_encrypted_search(id)
                                 })?;
                             search.include(id, &opened.text)?;
-                            Ok("Included in encrypted message search")
+                            Ok(SecurityAction::SearchChanged(
+                                "Included in encrypted message search",
+                            ))
                         })?;
                     },
                     "security_details" => self.security.details = !self.security.details,
@@ -349,7 +365,7 @@ impl Mail {
                             .context("No signer certificate")?;
                         self.start_security_action(move || {
                             moonmail_crypto::smime::remember_certificate(&der)?;
-                            Ok("Signer certificate saved to Keychain")
+                            Ok(SecurityAction::CertificateSaved)
                         })?;
                     },
                 }
@@ -365,11 +381,15 @@ impl Mail {
                             archive.forget_encrypted_search()
                         })?;
                         *search.lock() = Default::default();
-                        return Ok("Cleared encrypted message search");
+                        return Ok(SecurityAction::SearchChanged(
+                            "Cleared encrypted message search",
+                        ));
                     }
                     let sources = Archive::open_read_only(&root)?.encrypted_search_sources()?;
                     if sources.is_empty() {
-                        return Ok("No encrypted messages have been included in search");
+                        return Ok(SecurityAction::SearchChanged(
+                            "No encrypted messages have been included in search",
+                        ));
                     }
                     let unlocked = session_search::SessionSearch::default();
                     let blobs = FileBlobs::new(&root);
@@ -386,7 +406,9 @@ impl Mail {
                         unlocked.include(id, &moonmail_store::display_text(&mut inner))?;
                     }
                     *search.lock() = std::mem::take(&mut *unlocked.lock());
-                    Ok("Unlocked encrypted message search")
+                    Ok(SecurityAction::SearchChanged(
+                        "Unlocked encrypted message search",
+                    ))
                 })?;
             },
             "reader_decrypt" => {

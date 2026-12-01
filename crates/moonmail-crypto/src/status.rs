@@ -82,6 +82,7 @@ pub struct SecurityReport {
     pub protocol: Option<Protocol>,
     pub encrypted: bool,
     pub decrypted: bool,
+    /// Scoped notices, in outer-to-inner order, before signature verdicts are aggregated.
     pub part_labels: Vec<String>,
     pub signature: Option<SignatureReport>,
     /// A protocol Moonmail cannot check, such as an unknown `multipart/signed`.
@@ -98,6 +99,19 @@ impl SecurityReport {
         if !self.part_labels.is_empty() {
             return self.part_labels.join(" · ");
         }
+        self.envelope_label(true)
+    }
+
+    pub(crate) fn describe_nested(&mut self, inner: &Self) {
+        if inner.is_protected() {
+            self.part_labels = [self.envelope_label(false), inner.label()]
+                .into_iter()
+                .filter(|label| !label.is_empty())
+                .collect();
+        }
+    }
+
+    fn envelope_label(&self, show_unsigned: bool) -> String {
         if let Some(protocol) = &self.unsupported {
             return format!("Unsupported protection ({protocol}); not checked");
         }
@@ -138,7 +152,7 @@ impl SecurityReport {
                     ),
                 });
             },
-            None if !self.encrypted || self.decrypted => {
+            None if show_unsigned && (!self.encrypted || self.decrypted) => {
                 parts.push(format!("Not signed inside the {name} envelope"))
             },
             None => {},
