@@ -306,7 +306,8 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 				key = row_key,
 				height = ROW, shrink = false, gap = "none", padding = "none",
 				class = row_class,
-				selected = is_selected,
+				-- Related rows have no checkboxes: Select All highlights them instead.
+				selected = is_selected or (related and mail.checked == true),
 				msg = { action = if outgoing then "outbox_select" elseif related then "related" else "select", id = mail.id },
 				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if bright then nil elseif mail.checked then "accent" else "muted", style = if bright then { color = if mail.checked then "#ffffff" else "#ffffffc8" } else nil } } else nil,
 				if not related and not outgoing then cell(if unread then "●" else "", 24, false, if bright then nil else "accent", nil, nil, if bright then "#ffffff" else nil) else nil,
@@ -807,6 +808,9 @@ return mod {
 		} },
 		{ title = "Edit", items = {
 			{ label = "Find…", msg = "focus-search", shortcut = "secondary-f" },
+			"-",
+			-- Text fields keep ⌘A for their own text: only an unfocused list takes it.
+			{ label = "Select All Messages", msg = { action = "select_all" }, shortcut = "secondary-a" },
 		} },
 		{ title = "View", items = {
 			{ label = "Message List on Left", msg = { action = "list_position", value = "left" }, to = "provider:mail" },
@@ -861,6 +865,7 @@ return mod {
 			{ label = "Move to Mailbox…", msg = "move-chooser", shortcut = "secondary-shift-m" },
 			{ label = "Copy to Mailbox…", msg = "copy-chooser", shortcut = "secondary-alt-m" },
 			{ label = "Archive", msg = { action = "archive_messages" }, shortcut = "secondary-shift-a" },
+			{ label = "Move to Trash", msg = { action = "trash_messages" }, shortcut = "backspace" },
 			"-",
 			{ label = "Mark as Unread", msg = { action = "unread" }, shortcut = "secondary-shift-u" },
 			{ label = "Mark Entire Thread Read", msg = { action = "thread_read" } },
@@ -904,7 +909,7 @@ return mod {
 			if type(msg) == "table" and msg.action then
 				local mapped = ({ move = "outbox_move", first = "outbox_first", previous = "outbox_previous", next = "outbox_next" })[msg.action]
 				if mapped then return state, { { to = "provider:mail", msg = { action = mapped, value = msg.value } } } end
-				if ({ archive_messages = true, trash_messages = true, star = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true, junk_messages = true, not_junk_messages = true, spamsieve_evaluate = true, spamsieve_rescore = true, mute_thread = true, unmute_thread = true })[msg.action] then return state end
+				if ({ archive_messages = true, trash_messages = true, select_all = true, star = true, unread = true, seek_unread = true, seek_thread = true, thread_read = true, thread_unread = true, junk_messages = true, not_junk_messages = true, spamsieve_evaluate = true, spamsieve_rescore = true, mute_thread = true, unmute_thread = true })[msg.action] then return state end
 			elseif COMPOSE_FROM_MESSAGE[msg] or msg == "move-chooser" or msg == "copy-chooser" or msg == "export-selected" then return state end
 		end
 		if msg == "compose" or COMPOSE_FROM_MESSAGE[msg] then
@@ -1595,7 +1600,7 @@ return mod {
 					ui.button { icon = "list", small = true, variant = "ghost", tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" },
 				},
 				table_header(true, state, mail),
-				rows(related, related_selected, true, related_list_key, false, columns(mail, true, state), false, list_font_size, related_scroll, related_asc, related_loading, nil),
+				rows(related, related_selected, true, related_list_key, false, columns(mail, true, state), false, list_font_size, related_scroll, related_asc, related_loading, opt_mut),
 				if related_more or mail.related_previous then ui.row { height = 30, class = "mail-table-footer", shrink = false, align = "center", action(layout, "First", "related_first", { anchor = mail.anchor }, { variant = "ghost" }), lbtn(layout, { label = "Next", variant = "ghost", disabled = not related_more, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" }) } else nil,
 			}
 			if effective_position == "left" then

@@ -490,6 +490,7 @@ shortcut, and the shortcut works wherever the item does.
 | File | New Message | ⌘N |
 | Edit | Undo, Redo, Cut, Copy, Paste, Select All | ⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌘A |
 | Edit | Find… (the search field) | ⌘F |
+| Edit | Select All Messages (the list clicked last) | ⌘A |
 | View | MailMate, Mail.app and Moonmail layouts | ⌘1, ⌘2, ⌘3 |
 | View | Toggle Sidebar, Toggle Assistant | ⌥⌘S, ⌘J |
 | View | Actual Size, Zoom In, Zoom Out | ⌘0, ⌘=, ⌘- |
@@ -500,6 +501,7 @@ shortcut, and the shortcut works wherever the item does.
 | Message | Forward | ⇧⌘F |
 | Message | Move to Mailbox…, Copy to Mailbox… | ⇧⌘M, ⌥⌘M |
 | Message | Archive, Mark as Unread | ⇧⌘A, ⇧⌘U |
+| Message | Move to Trash | ⌫ |
 | Message | Next/Previous Message, Unread, Thread | ⌘↓/↑, ⌥⌘↓/↑, ⇧⌘↓/↑ |
 | Message | Report Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
 | Message | Mute Thread | ⌃⌘M |
@@ -509,7 +511,17 @@ shortcut, and the shortcut works wherever the item does.
 each composer). **Help** opens this guide and the issue tracker in the browser.
 
 Edit's items act on the focused text field, or on the message text when the
-reader has focus. **Settings…** sits in File because Moonframe owns the
+reader has focus.
+
+With no text field focused, ⌘A checks every message in the list you clicked
+last: the main list, or **Correspondence** / **Reply Thread**. Checked related
+rows are highlighted; clicking a row in either list clears them. ⌫ (Message →
+Move to Trash) then trashes the checked messages, or the open message when none
+are checked. Select All checks at most 500 messages; repeat it for more. Trash
+is queued in batches of 100. A message that cannot move alone, such as one
+stored in two folders or one with a pending move, is skipped and counted in the
+status line while the others move. Other bulk actions (flags, junk, export)
+still take at most 100 checked messages. **Settings…** sits in File because Moonframe owns the
 application menu. Moonframe's developer tools (View → Components…, Reload
 Modules, Undo Last Change, Inspect Element, Developer Tools, Slow Animations)
 are hidden in a bundled app: turn on **Moonmail → Developer Mode** to show

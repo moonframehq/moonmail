@@ -27,6 +27,8 @@ mod accounts;
 mod attachments;
 #[path = "provider_background.rs"]
 mod background;
+#[path = "provider_bulk.rs"]
+mod bulk;
 #[path = "provider_calendar.rs"]
 mod calendar;
 pub use calendar::{CalendarProvider, CalendarSlot};
@@ -182,6 +184,9 @@ pub struct Mail {
     collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
     checked: HashSet<MessageId>,
+    /// The last message click was in Correspondence / Reply Thread rather
+    /// than the main list: Select All and filing act on that list.
+    related_focus: bool,
     selected: Option<MailDetail>,
     /// Last message whose reader document (`documents` / `html_url` / `plain_url`)
     /// is actually loaded, so the reader transitions directly old -> new without
@@ -264,6 +269,9 @@ pub struct Mail {
     related_dirty: bool,
     related_slot_key: String,
     related_slot_loaded: bool,
+    /// How many messages were checked when the related rows were built, so
+    /// Select All and the clear after it redraw the highlighted rows.
+    related_slot_checked: usize,
     scroll_seq: u64,
     scroll_to_row: Option<usize>,
     counts_generation: u64,
@@ -305,6 +313,7 @@ impl Mail {
             expanded: HashMap::new(),
             collapsed_branches: Default::default(),
             checked: HashSet::new(),
+            related_focus: false,
             selected: None,
             loaded_selected: None,
             attachments: Vec::new(),
@@ -377,6 +386,7 @@ impl Mail {
             related_dirty: true,
             related_slot_key: String::new(),
             related_slot_loaded: false,
+            related_slot_checked: 0,
             scroll_seq: 0,
             scroll_to_row: None,
             counts_generation: 0,
@@ -699,11 +709,15 @@ impl Mail {
         }
         let key = self.compute_related_key();
         let loaded = related.is_some();
-        if !self.related_dirty && self.related_slot_key == key && self.related_slot_loaded == loaded
+        if !self.related_dirty
+            && self.related_slot_key == key
+            && self.related_slot_loaded == loaded
+            && self.related_slot_checked == self.checked.len()
         {
             return;
         }
         let date_ascending = self.is_related_date_ascending();
+        let checked = &self.checked;
         let to_row = |summary: &moonmail_core::MailSummary| {
             crate::list_source::MailListRow::Message(crate::list_source::MailMessageRow {
                 id: summary.id.0,
@@ -714,7 +728,7 @@ impl Mail {
                 unread: summary.unread,
                 starred: summary.starred,
                 attachments: summary.attachments,
-                checked: false,
+                checked: checked.contains(&summary.id),
                 thread_count: summary.thread_count,
                 depth: 0,
                 group: summary.id.0,
@@ -743,6 +757,7 @@ impl Mail {
         ));
         self.related_slot_key = key;
         self.related_slot_loaded = loaded;
+        self.related_slot_checked = self.checked.len();
         self.related_dirty = false;
     }
 
@@ -1928,6 +1943,7 @@ impl Mail {
             "folder" | "filter" | "next" | "previous" | "first" | "sort" | "threaded" | "expand"
         ) {
             self.checked.clear();
+            self.related_focus = false;
         }
         match action.as_str() {
             "calendar_open" | "calendar_attach" | "calendar_folder" | "calendar_load"
@@ -2103,27 +2119,35 @@ impl Mail {
                             .context("Choose a destination folder")?,
                     ),
                 };
-                let source = self.query.mailbox;
+                // Correspondence spans folders: each message files from its
+                // own single source folder, not the main list's.
+                let (source, unified_inbox) = if self.related_focus {
+                    (None, false)
+                } else {
+                    (self.query.mailbox, self.query.unified_inbox)
+                };
                 let copying = action == "choose_copy" || action == "copy_messages";
-                let unified_inbox = self.query.unified_inbox;
-                let ids_for_write = ids.clone();
-                let count = self.write_high("queue_transfers", move |archive| {
-                    if unified_inbox {
-                        archive.queue_inbox_transfers(&ids_for_write, target, copying)
-                    } else if copying {
-                        archive.queue_copies(&ids_for_write, source, target)
-                    } else {
-                        archive.queue_moves(&ids_for_write, source, target)
-                    }
-                })?;
+                let outcome =
+                    self.queue_transfers_in_batches(&ids, source, target, copying, unified_inbox)?;
                 self.flush_messages(&ids)?;
                 self.checked.clear();
+                self.related_dirty = true;
                 self.refresh()?;
                 self.status = format!(
-                    "{count} message(s): local {} applied; remote operations queued",
+                    "{} message(s): local {} applied; remote operations queued",
+                    outcome.queued,
                     if copying { "copies" } else { "moves" }
                 );
+                if outcome.skipped > 0 {
+                    let reason = outcome
+                        .first_error
+                        .map(|error| format!(": {error}"))
+                        .unwrap_or_default();
+                    self.status
+                        .push_str(&format!("; {} skipped{reason}", outcome.skipped));
+                }
             },
+            "select_all" => self.select_all()?,
             "folder_sync" => {
                 let id = message
                     .get("id")
@@ -2605,6 +2629,14 @@ impl Mail {
                 self.status = "Settings saved".into();
             },
             "select" | "related" => {
+                // Related rows have no checkboxes: a click there, or a click
+                // back in the main list, replaces the related Select All.
+                let related = action == "related";
+                if (related || self.related_focus) && !self.checked.is_empty() {
+                    self.checked.clear();
+                    self.mark_list_dirty();
+                }
+                self.related_focus = related;
                 if let Some(id) = message
                     .get("id")
                     .and_then(Data::as_i64)
