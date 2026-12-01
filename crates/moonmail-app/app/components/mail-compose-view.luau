@@ -1,4 +1,5 @@
 local from_menu = use "mail-from-menu"
+local layout_button = use "layout-button"
 
 local RECIPIENT_FIELDS = { recipients = true, cc = true, bcc = true }
 
@@ -63,6 +64,7 @@ local protocols = { { value = "", label = "No security" }, { value = "smime", la
 
 -- Sign and encrypt before freezing into the Outbox; choices travel with the saved draft.
 local function security_controls(mail, draft)
+	local layout = (mail.preferences or {}).layout or "mail"
 	local protection = mail.draft_protection or {}
 	local current = protection.protocol or ""
 	local nextp = protocols[1]
@@ -72,14 +74,14 @@ local function security_controls(mail, draft)
 	local label = "No security"
 	for _, choice in protocols do if choice.value == current then label = choice.label end end
 	local function toggle(name, icon, on, tip)
-		return ui.button { icon = icon, label = name, small = true, variant = if on then "primary" else "ghost", tooltip = tip,
+		return layout_button { layout = layout, compact = true, icon = icon, label = name, on = on, variant = if on then "accent" else "ghost", tooltip = tip,
 			disabled = protection.busy, msg = { action = "draft_protection", id = draft.id, field = string.lower(name) }, to = "provider:mail" }
 	end
 	return ui.row { align = "center", gap = "small", shrink = false,
-		ui.button { icon = "shield", label = label, small = true, variant = "ghost", disabled = protection.busy,
+		layout_button { layout = layout, compact = true, icon = "shield", label = label, variant = "default", disabled = protection.busy,
 			tooltip = "Switch to " .. nextp.label .. ". S/MIME uses your keychain; OpenPGP uses your gpg keys",
 			msg = { action = "draft_protection", id = draft.id, field = "protocol", value = nextp.value }, to = "provider:mail" },
-        if draft.quote_blob then ui.button { label = "Remove encrypted quote", small = true, tooltip = "The original text is quoted when this encrypted reply is queued", msg = { action = "draft_protection", id = draft.id, field = "remove_quote" }, to = "provider:mail" } else nil,
+		if draft.quote_blob then layout_button { layout = layout, compact = true, variant = "ghost", label = "Remove encrypted quote", tooltip = "The original text is quoted when this encrypted reply is queued", msg = { action = "draft_protection", id = draft.id, field = "remove_quote" }, to = "provider:mail" } else nil,
 		if current ~= "" then toggle("Sign", "square-pen", protection.sign, "Sign with your " .. label .. " key") else nil,
 		if current ~= "" then toggle("Encrypt", "lock", protection.encrypt, "Encrypt to every recipient and to you; fails if a key is missing") else nil,
 	}
