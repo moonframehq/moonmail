@@ -2374,8 +2374,15 @@ impl Mail {
             },
             "list_position" => {
                 let mut settings = self.preferences.clone();
-                settings.list_position = serde_json::from_value(json!(text("value")))?;
+                let value = text("value");
+                let position = if value == "toggle" {
+                    settings.list_position.toggle(settings.layout)
+                } else {
+                    crate::layout::ListPosition::parse(&value)?
+                };
+                settings.list_position = position;
                 settings.save(&self.root)?;
+                self.status = position.status_label(settings.layout);
                 self.preferences = settings;
             },
             "layout" => {
@@ -2439,7 +2446,10 @@ impl Mail {
                         "" => self.preferences.app_icon,
                         name => crate::app_icon::AppIcon::parse(name)?,
                     },
-                    list_position: self.preferences.list_position,
+                    list_position: match text("list_position").as_str() {
+                        "" => self.preferences.list_position,
+                        name => crate::layout::ListPosition::parse(name)?,
+                    },
                     layout: match text("layout").as_str() {
                         "" => self.preferences.layout,
                         name => crate::layout::Layout::parse(name)?,

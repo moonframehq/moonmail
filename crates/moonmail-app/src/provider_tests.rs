@@ -1995,9 +1995,17 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
         crate::layout::Layout::Moonmail,
         "other settings preserve chosen layout"
     );
-    for (name, position) in [
-        ("top", crate::layout::ListPosition::Top),
-        ("left", crate::layout::ListPosition::Left),
+    for (name, position, marker) in [
+        (
+            "top",
+            crate::layout::ListPosition::Top,
+            "mail-table-heading",
+        ),
+        (
+            "left",
+            crate::layout::ListPosition::Left,
+            "mail-list-header",
+        ),
     ] {
         mail.handle(data(json!({"action":"list_position","value":name})))?;
         let saved = crate::fonts::Preferences::load(dir.path())?;
@@ -2009,13 +2017,81 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
             "{:?}",
             workspace.problems()
         );
+        let shell_tree = format!(
+            "{:?}",
+            workspace
+                .shell()
+                .view()
+                .context("Missing shell")?
+                .snapshot()
+                .tree
+        );
+        assert!(
+            shell_tree.contains("mail-layout-switch-moonmail"),
+            "toolbar layout switcher missing in {name} mode"
+        );
+        assert!(
+            shell_tree.contains(marker),
+            "expected {marker} in {name} mode"
+        );
     }
+    assert!(
+        mail.handle(data(json!({"action":"list_position","value":"bottom"})))
+            .is_err()
+    );
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Top
+    );
+    assert_eq!(mail.status, "Message list on top");
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    assert_eq!(mail.status, "Message list on left");
     mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mailmate"})))?;
     assert_eq!(
         mail.preferences.list_position,
         crate::layout::ListPosition::Left
     );
     assert_eq!(mail.preferences.layout, crate::layout::Layout::MailMate);
+    // Restore Defaults resets list_position when passed explicitly.
+    mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mail","list_position":"automatic"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    assert_eq!(
+        crate::fonts::Preferences::load(dir.path())?.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    // Verify the Settings mod renders the visual list layout chooser cleanly.
+    workspace.set_host("mail", data(mail.snapshot()?));
+    let settings_tree = format!(
+        "{:?}",
+        workspace
+            .slot("settings")
+            .context("Missing settings slot")?
+            .view()
+            .context("Missing settings view")?
+            .snapshot()
+            .tree
+    );
+    assert!(
+        settings_tree.contains("mm-layout-choice"),
+        "Settings Appearance should render visual layout chooser"
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "settings problems: {:?}",
+        workspace.problems()
+    );
     Ok(())
 }
 

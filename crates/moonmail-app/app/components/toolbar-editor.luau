@@ -18,7 +18,7 @@ return component { title = "Customize Toolbar", example = { mail = { toolbar_ite
 	end
 	local items = {
 		ui.text { "Customize Toolbar", class = "title" },
-		ui.text { "Choose the main window's toolbar buttons and their order. Separators group buttons. The sidebar toggle, title, search and Assistant always stay. Every layout uses this list once you change it.", tone = "muted" },
+		ui.text { "Choose the main window's toolbar buttons and their order. Separators group buttons. The sidebar toggle, title, list layout switcher, search and Assistant always stay. Every layout uses this list once you change it.", tone = "muted" },
 		ui.row { layout_button { layout = layout, compact = true, label = "Back to mail", msg = "mail" }, edit("Restore layout default", "reset", nil, not mail.toolbar_custom) },
 		ui.text { "In the toolbar", weight = "semibold" },
 	}
