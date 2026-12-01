@@ -10,6 +10,9 @@ use {
 pub const JUNK_KEYWORD: &str = "$junk";
 pub const NOT_JUNK_KEYWORD: &str = "$notjunk";
 
+const REPORT_FOLDERS: &str = "SELECT r.account,b.id FROM junk_report_folders r
+    JOIN mailboxes b ON b.id=r.mailbox AND b.account=r.account WHERE b.active AND b.selectable";
+
 /// What one Junk / Not Junk command committed.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct JunkOutcome {
@@ -52,9 +55,7 @@ impl Archive {
     }
 
     pub fn junk_report_folders(&self) -> Result<std::collections::BTreeMap<String, i64>> {
-        let mut q = self
-            .connection
-            .prepare_cached("SELECT account,mailbox FROM junk_report_folders")?;
+        let mut q = self.connection.prepare_cached(REPORT_FOLDERS)?;
         Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -151,9 +152,9 @@ pub(crate) fn apply_junk(
         let report_folder: Option<i64> = if explicit {
             transaction
                 .query_row(
-                    "SELECT mailbox FROM junk_report_folders WHERE account=?1",
+                    &format!("{REPORT_FOLDERS} AND r.account=?1"),
                     [&account],
-                    |r| r.get(0),
+                    |r| r.get(1),
                 )
                 .optional()?
         } else {
@@ -185,15 +186,7 @@ pub(crate) fn apply_junk(
         match route {
             Some((from, to)) => {
                 if crate::moves::transfer_one(transaction, id, Some(from), to, false)? {
-                    // A provider that rejects custom keywords can still file
-                    // this message. Only these particular keyword intents are optional.
-                    transaction.execute(
-                        "INSERT OR IGNORE INTO junk_filing_keywords
-                        SELECT k.id FROM keyword_operations k JOIN occurrences o
-                          ON o.mailbox_id=k.mailbox_id AND o.epoch=k.epoch AND o.uid=k.uid
-                        WHERE o.message_id=?1 AND k.gmail=0 AND k.keyword IN ('$junk','$notjunk')",
-                        [id.0 as i64],
-                    )?;
+                    mark_filing_keywords_optional(transaction, id)?;
                     outcome.moved += 1;
                 }
             },
@@ -201,6 +194,19 @@ pub(crate) fn apply_junk(
         }
     }
     Ok(outcome)
+}
+
+/// The folder move can still report the classification when the provider
+/// rejects its companion junk keywords. Keep unrelated keyword edits required.
+pub(crate) fn mark_filing_keywords_optional(db: &Connection, id: MessageId) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO junk_filing_keywords
+         SELECT k.id FROM keyword_operations k JOIN occurrences o
+           ON o.mailbox_id=k.mailbox_id AND o.epoch=k.epoch AND o.uid=k.uid
+         WHERE o.message_id=?1 AND k.gmail=0 AND k.keyword IN ('$junk','$notjunk')",
+        [id.0 as i64],
+    )?;
+    Ok(())
 }
 
 /// A missing or ambiguous role folder leaves the message in place; any other

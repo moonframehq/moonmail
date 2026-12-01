@@ -98,6 +98,7 @@ pub(crate) fn train_move(
     };
     crate::keywords::set_one(db, id, crate::JUNK_KEYWORD, junk)?;
     crate::keywords::set_one(db, id, crate::NOT_JUNK_KEYWORD, !junk)?;
+    crate::junk::mark_filing_keywords_optional(db, id)?;
     manual_feedback(db, id, junk)
 }
 
