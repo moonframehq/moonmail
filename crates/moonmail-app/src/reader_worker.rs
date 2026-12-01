@@ -25,11 +25,11 @@ use {
         collections::HashMap,
         path::{Path, PathBuf},
         sync::{
-            Arc,
+            Arc, Condvar, Mutex,
             atomic::{AtomicU64, Ordering},
             mpsc,
         },
-        time::Instant,
+        time::{Duration, Instant},
     },
 };
 
@@ -65,6 +65,7 @@ pub(crate) struct ReaderReply {
 pub(crate) struct ReaderWorker {
     requests: mpsc::Sender<ReaderRequest>,
     latest: Arc<AtomicU64>,
+    done: Arc<(Mutex<u64>, Condvar)>,
     pub replies: mpsc::Receiver<ReaderReply>,
 }
 
@@ -73,13 +74,16 @@ impl ReaderWorker {
         let (requests, inbox) = mpsc::channel();
         let (outbox, replies) = mpsc::channel();
         let latest = Arc::new(AtomicU64::new(0));
+        let done = Arc::new((Mutex::new(0u64), Condvar::new()));
         let worker_latest = Arc::clone(&latest);
+        let worker_done = Arc::clone(&done);
         std::thread::Builder::new()
             .name("moonmail-reader".into())
-            .spawn(move || run(&root, &inbox, &outbox, &worker_latest))?;
+            .spawn(move || run(&root, &inbox, &outbox, &worker_latest, &worker_done))?;
         Ok(Self {
             requests,
             latest,
+            done,
             replies,
         })
     }
@@ -87,6 +91,26 @@ impl ReaderWorker {
     pub fn request(&self, request: ReaderRequest) -> bool {
         self.latest.store(request.generation, Ordering::Release);
         self.requests.send(request).is_ok()
+    }
+
+    pub fn wait_generation(&self, generation: u64, timeout: Duration) {
+        let (lock, cvar) = &*self.done;
+        let deadline = Instant::now() + timeout;
+        let mut completed = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *completed < generation {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, wait) = cvar
+                .wait_timeout(completed, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            completed = next;
+            if wait.timed_out() {
+                break;
+            }
+        }
     }
 
     pub fn cancel(&self, generation: u64) {
@@ -99,6 +123,7 @@ fn run(
     inbox: &mpsc::Receiver<ReaderRequest>,
     outbox: &mpsc::Sender<ReaderReply>,
     latest: &AtomicU64,
+    done: &(Mutex<u64>, Condvar),
 ) {
     let archive = match Archive::open_read_only(root) {
         Ok(archive) => archive,
@@ -120,10 +145,18 @@ fn run(
         let start = Instant::now();
         let outcome = load_message(root, &archive, &blobs, &request, latest);
         crate::perf::record("worker.reader", start);
-        if let Some(result) = outcome
-            && outbox.send(ReaderReply { generation, result }).is_err()
-        {
-            return;
+        if let Some(result) = outcome {
+            if outbox.send(ReaderReply { generation, result }).is_err() {
+                return;
+            }
+            let (lock, cvar) = done;
+            let mut completed = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if generation > *completed {
+                *completed = generation;
+            }
+            cvar.notify_all();
         }
     }
 }

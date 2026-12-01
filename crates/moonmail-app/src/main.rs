@@ -11,12 +11,12 @@ mod fonts;
 mod forward;
 mod history;
 mod layout;
+mod list_source;
 mod live_maildir;
 mod local;
 mod mail_import;
 mod mailbox_styles;
 mod msgvault;
-mod native_list;
 mod native_reader;
 mod navigation;
 mod page;
@@ -211,20 +211,10 @@ fn run() -> Result<ExitCode> {
     let view_outbox = outbox_documents.clone();
     let sync = sync_slice::SyncSlice::default();
     let sync_for_mail = sync.clone();
-    let list_slot = native_list::ListSlot::default();
-    let view_list = list_slot.clone();
-    let related_slot = native_list::ListSlot::default();
-    let view_related = related_slot.clone();
     let calendar = provider::CalendarSlot::new(root.clone(), demo);
     let mail_calendar = calendar.clone();
     let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
-        .view("mail-list", move |init, _, _| {
-            native_list::MailListView::new(view_list.clone(), init)
-        })
-        .view("mail-related-list", move |init, _, _| {
-            native_list::MailListView::new(view_related.clone(), init)
-        })
         .view("mail-reader", move |init, _, _| {
             native_reader::ReaderView::new(view_documents.clone(), init.props())
         })
@@ -243,8 +233,6 @@ fn run() -> Result<ExitCode> {
                 .with_documents(documents.clone())
                 .with_outbox_documents(outbox_documents.clone())
                 .with_sync_slice(sync_for_mail.clone())
-                .with_list_slot(list_slot.clone())
-                .with_related_slot(related_slot.clone())
         })
         .run())
 }

@@ -12,7 +12,10 @@ use {
     std::{
         collections::{HashMap, HashSet},
         path::PathBuf,
-        sync::mpsc::{self, Receiver},
+        sync::{
+            Arc,
+            mpsc::{self, Receiver},
+        },
     },
 };
 
@@ -122,8 +125,8 @@ enum QueueSource {
 }
 
 /// Default message list window size: unlimited (`usize::MAX`) so All Messages,
-/// Inbox, folders, and searches show every message like MailMate via GPUI's
-/// native virtualized `uniform_list`.
+/// Inbox, folders, and searches show every message like MailMate via
+/// Moonframe's virtualized `ui.list` backed by [`moonframe::ListSource`].
 pub const DEFAULT_PAGE_SIZE: usize = usize::MAX;
 
 /// Match SQLite's built-in `COLLATE NOCASE` (ASCII case-insensitive byte comparison).
@@ -180,6 +183,10 @@ pub struct Mail {
     expanded: HashMap<MessageId, Option<PageCursor>>,
     checked: HashSet<MessageId>,
     selected: Option<MailDetail>,
+    /// Last message whose reader document (`documents` / `html_url` / `plain_url`)
+    /// is actually loaded, so the reader transitions directly old -> new without
+    /// flashing a blank frame while `ReaderWorker` decodes the next click.
+    loaded_selected: Option<MailDetail>,
     attachments: Vec<moonmail_core::Attachment>,
     attachment_message: Option<MessageId>,
     anchor: Option<MessageId>,
@@ -244,10 +251,10 @@ pub struct Mail {
     reader_worker: Option<crate::reader_worker::ReaderWorker>,
     /// Lightweight shared sync status slice backing `provider:sync` (`app.sync`).
     sync_slice: Option<crate::sync_slice::SyncSlice>,
-    /// Zero-copy shared slot backing the native GPUI `mail-list` view.
-    list_slot: Option<crate::native_list::ListSlot>,
-    /// Zero-copy shared slot backing the native GPUI `mail-related-list` view.
-    related_slot: Option<crate::native_list::ListSlot>,
+    /// Zero-copy [`moonframe::ListSource`] backing the message list (`mail.rows`).
+    list_source: Arc<crate::list_source::MailListSource>,
+    /// Zero-copy [`moonframe::ListSource`] backing the correspondence list (`mail.related_rows`).
+    related_source: Arc<crate::list_source::MailListSource>,
     page_size: usize,
     related_page_size: usize,
     list_version: u64,
@@ -262,6 +269,7 @@ pub struct Mail {
     counts_generation: u64,
     search_generation: u64,
     reader_generation: u64,
+    reader_pending_gen: Option<u64>,
     reader_view_dirty: bool,
     snapshot_seq: u64,
     related_cache: relationships::RelatedCache,
@@ -298,6 +306,7 @@ impl Mail {
             collapsed_branches: Default::default(),
             checked: HashSet::new(),
             selected: None,
+            loaded_selected: None,
             attachments: Vec::new(),
             attachment_message: None,
             anchor: None,
@@ -357,8 +366,8 @@ impl Mail {
             search_indexer: None,
             reader_worker: None,
             sync_slice: None,
-            list_slot: None,
-            related_slot: None,
+            list_source: Arc::new(crate::list_source::MailListSource::empty()),
+            related_source: Arc::new(crate::list_source::MailListSource::empty()),
             page_size: DEFAULT_PAGE_SIZE,
             related_page_size: usize::MAX,
             list_version: 0,
@@ -373,6 +382,7 @@ impl Mail {
             counts_generation: 0,
             search_generation: 0,
             reader_generation: 0,
+            reader_pending_gen: None,
             reader_view_dirty: false,
             snapshot_seq: 0,
             related_cache: Default::default(),
@@ -395,16 +405,6 @@ impl Mail {
 
     pub fn with_sync_slice(mut self, slice: crate::sync_slice::SyncSlice) -> Self {
         self.sync_slice = Some(slice);
-        self
-    }
-
-    pub fn with_list_slot(mut self, slot: crate::native_list::ListSlot) -> Self {
-        self.list_slot = Some(slot);
-        self
-    }
-
-    pub fn with_related_slot(mut self, slot: crate::native_list::ListSlot) -> Self {
-        self.related_slot = Some(slot);
         self
     }
 
@@ -489,12 +489,12 @@ impl Mail {
                 }
                 let mut outlined = Vec::new();
                 if self
-                    .outline_native_rows(summary.id, &children.rows, &mut outlined)
+                    .outline_list_rows(summary.id, &children.rows, &mut outlined)
                     .is_ok()
                 {
                     for row in outlined {
                         idx += 1;
-                        if matches!(row, crate::native_list::NativeListRow::Message(m) if m.id == id.0)
+                        if matches!(row, crate::list_source::MailListRow::Message(m) if m.id == id.0)
                         {
                             return Some(idx);
                         }
@@ -516,9 +516,9 @@ impl Mail {
                 let query = self.expanded_query(summary.id);
                 let children = self.archive()?.page(&query, 100)?;
                 let mut outlined = Vec::new();
-                self.outline_native_rows(summary.id, &children.rows, &mut outlined)?;
+                self.outline_list_rows(summary.id, &children.rows, &mut outlined)?;
                 for row in outlined {
-                    if let crate::native_list::NativeListRow::Message(m) = row {
+                    if let crate::list_source::MailListRow::Message(m) = row {
                         ids.push(MessageId(m.id));
                     }
                 }
@@ -539,10 +539,10 @@ impl Mail {
                 let query = self.expanded_query(summary.id);
                 let children = self.archive()?.page(&query, 100)?;
                 let mut outlined = Vec::new();
-                self.outline_native_rows(summary.id, &children.rows, &mut outlined)?;
+                self.outline_list_rows(summary.id, &children.rows, &mut outlined)?;
                 if outlined
                     .iter()
-                    .any(|row| matches!(row, crate::native_list::NativeListRow::Message(m) if m.id == id.0))
+                    .any(|row| matches!(row, crate::list_source::MailListRow::Message(m) if m.id == id.0))
                 {
                     return Ok(true);
                 }
@@ -561,11 +561,11 @@ impl Mail {
         let query = self.expanded_query(group);
         let children = self.archive()?.page(&query, 100)?;
         let mut outlined = Vec::new();
-        self.outline_native_rows(group, &children.rows, &mut outlined)?;
+        self.outline_list_rows(group, &children.rows, &mut outlined)?;
         Ok(outlined.iter().any(|row| {
             matches!(
                 row,
-                crate::native_list::NativeListRow::Message(m)
+                crate::list_source::MailListRow::Message(m)
                     if m.group == group.0 && m.id == id.0 && m.branch
             )
         }))
@@ -591,46 +591,34 @@ impl Mail {
         format!("{:016x}", list_hash.finish())
     }
 
-    fn push_list_slot(&mut self) -> Result<()> {
-        let Some(slot) = &self.list_slot else {
-            return Ok(());
-        };
+    fn refresh_list_source(&mut self) -> Result<()> {
         if !self.list_dirty {
             return Ok(());
         }
-        let rows = if self.list_reverse_only && !self.query.threaded {
-            let prev = slot.read();
-            if prev.rows.len() == self.page.rows.len() {
-                let mut reversed = prev.rows.clone();
-                reversed.reverse();
-                reversed
-            } else {
-                self.build_native_list_rows()?
-            }
-        } else {
-            self.build_native_list_rows()?
-        };
         self.list_version = self.list_version.wrapping_add(1);
-        slot.replace(crate::native_list::NativeListData {
-            revision: self.list_version,
-            key: self.compute_list_key(),
-            rows,
-            threaded: self.query.threaded,
-            date_ascending: self.is_date_ascending(),
-            scroll_to_row: self.scroll_to_row,
-            scroll_seq: self.scroll_seq,
-        });
+        if self.list_reverse_only
+            && !self.query.threaded
+            && moonframe::ListSource::len(self.list_source.as_ref()) == self.page.rows.len()
+        {
+            self.list_source = Arc::new(self.list_source.reversed_clone(self.list_version));
+        } else {
+            let rows = self.build_list_rows()?;
+            self.list_source = Arc::new(crate::list_source::MailListSource::new(
+                rows,
+                self.list_version,
+            ));
+        }
         self.list_dirty = false;
         self.list_reverse_only = false;
         Ok(())
     }
 
-    fn build_native_list_rows(&self) -> Result<Vec<crate::native_list::NativeListRow>> {
+    fn build_list_rows(&self) -> Result<Vec<crate::list_source::MailListRow>> {
         let mut rows = Vec::with_capacity(self.page.rows.len());
         for summary in &self.page.rows {
             let expanded = self.query.threaded && self.expanded.contains_key(&summary.id);
-            rows.push(crate::native_list::NativeListRow::Message(
-                crate::native_list::NativeMessageRow {
+            rows.push(crate::list_source::MailListRow::Message(
+                crate::list_source::MailMessageRow {
                     id: summary.id.0,
                     sender: summary.sender.clone().into(),
                     subject: summary.subject.clone().into(),
@@ -645,19 +633,43 @@ impl Mail {
                     group: summary.id.0,
                     branch: false,
                     expanded,
+                    spamsieve_score: None,
                 },
             ));
             if expanded {
                 let query = self.expanded_query(summary.id);
                 let children = self.archive()?.page(&query, 100)?;
                 if children.next.is_some() || query.before.is_some() {
-                    rows.push(crate::native_list::NativeListRow::ThreadPager {
+                    rows.push(crate::list_source::MailListRow::ThreadPager {
                         id: summary.id.0,
                         thread_more: children.next.is_some(),
                         thread_cursor: query.before.as_ref().map_or(0, |cursor| cursor.id.0),
                     });
                 }
-                self.outline_native_rows(summary.id, &children.rows, &mut rows)?;
+                self.outline_list_rows(summary.id, &children.rows, &mut rows)?;
+            }
+        }
+        if self
+            .preferences
+            .columns
+            .0
+            .iter()
+            .any(|c| c.visible && c.field == crate::columns::Field::SpamsieveScore)
+        {
+            let ids = rows
+                .iter()
+                .filter_map(|row| match row {
+                    crate::list_source::MailListRow::Message(m) => Some(MessageId(m.id)),
+                    crate::list_source::MailListRow::ThreadPager { .. } => None,
+                })
+                .collect::<Vec<_>>();
+            let scores = self.archive()?.spamsieve_scores(&ids)?;
+            for row in &mut rows {
+                if let crate::list_source::MailListRow::Message(m) = row
+                    && let Some(score) = scores.get(&MessageId(m.id))
+                {
+                    m.spamsieve_score = Some(score.to_string().into());
+                }
             }
         }
         Ok(rows)
@@ -678,10 +690,13 @@ impl Mail {
         self.related_sort == SortField::Date && self.related_ascending
     }
 
-    fn push_related_slot(&mut self, related: Option<&moonmail_core::RelatedPage>) {
-        let Some(slot) = &self.related_slot else {
+    fn refresh_related_source(&mut self, related: Option<&moonmail_core::RelatedPage>) {
+        // Keep the previous correspondence visible while the next anchor's
+        // background query is still in flight so the pane transitions directly
+        // old -> new instead of flashing empty/"Loading…".
+        if self.anchor.is_some() && related.is_none() {
             return;
-        };
+        }
         let key = self.compute_related_key();
         let loaded = related.is_some();
         if !self.related_dirty && self.related_slot_key == key && self.related_slot_loaded == loaded
@@ -690,7 +705,7 @@ impl Mail {
         }
         let date_ascending = self.is_related_date_ascending();
         let to_row = |summary: &moonmail_core::MailSummary| {
-            crate::native_list::NativeListRow::Message(crate::native_list::NativeMessageRow {
+            crate::list_source::MailListRow::Message(crate::list_source::MailMessageRow {
                 id: summary.id.0,
                 sender: summary.sender.clone().into(),
                 subject: summary.subject.clone().into(),
@@ -705,6 +720,7 @@ impl Mail {
                 group: summary.id.0,
                 branch: false,
                 expanded: false,
+                spamsieve_score: None,
             })
         };
         let rows = if let Some(page) = related {
@@ -721,15 +737,10 @@ impl Mail {
             Vec::new()
         };
         self.related_version = self.related_version.wrapping_add(1);
-        slot.replace(crate::native_list::NativeListData {
-            revision: self.related_version,
-            key: key.clone(),
+        self.related_source = Arc::new(crate::list_source::MailListSource::new(
             rows,
-            threaded: false,
-            date_ascending,
-            scroll_to_row: None,
-            scroll_seq: 0,
-        });
+            self.related_version,
+        ));
         self.related_slot_key = key;
         self.related_slot_loaded = loaded;
         self.related_dirty = false;
@@ -1117,6 +1128,7 @@ impl Mail {
                 continue;
             }
             changed = true;
+            self.reader_pending_gen = None;
             match reply.result {
                 Ok(mut loaded) => {
                     let id = loaded.detail.summary.id;
@@ -1128,7 +1140,17 @@ impl Mail {
                         continue;
                     };
                     loaded.detail.summary = fresh_summary;
-                    // Clear the loading notice before applying inspection so any
+                    let switching = self
+                        .loaded_selected
+                        .as_ref()
+                        .is_none_or(|current| current.summary.id != id);
+                    if switching {
+                        self.image_state.reset();
+                        if !self.reader_view_dirty {
+                            self.reset_reader_view();
+                        }
+                    }
+                    // Clear any previous notice before applying inspection so any
                     // attachment, header, or embedded-image warning is preserved.
                     self.view.set_notice("");
                     self.apply_inspection(id, loaded.inspection);
@@ -1167,6 +1189,7 @@ impl Mail {
                     if let Err(error) = security {
                         tracing::warn!(error = %error, "security check did not start");
                     }
+                    self.loaded_selected = Some(loaded.detail.clone());
                     self.selected = Some(loaded.detail);
                     self.reader_links = loaded.links;
                     self.auto_load_images();
@@ -1247,15 +1270,9 @@ impl Mail {
                 .as_ref()
                 .is_none_or(|current| current.summary.id != id)
             {
-                self.image_state.reset();
-                self.reset_reader_view();
                 self.attachments.clear();
                 self.attachment_message = None;
-                self.reader_links = Default::default();
-                self.reader_images.clear();
-                self.security.reset();
             }
-            self.view.set_notice("Loading message…");
             self.selected = Some(MailDetail {
                 summary,
                 text: String::new(),
@@ -1266,6 +1283,7 @@ impl Mail {
                 received_at: None,
             });
             self.reader_generation = self.reader_generation.wrapping_add(1);
+            self.reader_pending_gen = Some(self.reader_generation);
             self.reader_view_dirty = false;
             let revision = self.reader_revision.wrapping_add(1);
             let request = crate::reader_worker::ReaderRequest {
@@ -1338,7 +1356,9 @@ impl Mail {
             tracing::warn!(error = %error, "security check did not start");
         }
         laps.lap("security");
+        self.loaded_selected = Some(detail.clone());
         self.selected = Some(detail);
+        self.reader_pending_gen = None;
         self.reader_links = links;
         self.auto_load_images();
         self.reader_images.clear();
@@ -1353,11 +1373,13 @@ impl Mail {
 
     fn clear_reader(&mut self) {
         self.reader_generation = self.reader_generation.wrapping_add(1);
+        self.reader_pending_gen = None;
         self.reader_view_dirty = false;
         if let Some(worker) = &self.reader_worker {
             worker.cancel(self.reader_generation);
         }
         self.selected = None;
+        self.loaded_selected = None;
         self.image_state.reset();
         self.reset_reader_view();
         self.attachments.clear();
@@ -1372,12 +1394,13 @@ impl Mail {
 
     #[cfg(any(test, feature = "capture"))]
     fn snapshot(&self) -> Result<serde_json::Value> {
-        self.snapshot_with_related(self.related_page()?)
+        self.snapshot_with_related(self.related_page()?, true)
     }
 
     fn snapshot_with_related(
         &self,
-        mut related: Option<moonmail_core::RelatedPage>,
+        related: Option<moonmail_core::RelatedPage>,
+        include_rows: bool,
     ) -> Result<serde_json::Value> {
         let mut laps = crate::perf::Laps::new("snapshot");
         let archive = self.archive()?;
@@ -1386,31 +1409,27 @@ impl Mail {
         let mailboxes = self.sidebar_mailboxes()?;
         laps.lap("mailboxes");
         let list_key = self.compute_list_key();
-        let native_list = self.list_slot.is_some() && !self.scrambled;
-        let native_related = self.related_slot.is_some() && !self.scrambled;
-        let rows = if native_list {
-            Vec::new()
-        } else if self.scrambled && self.list_slot.is_some() {
-            self.listing_bounded(Some(200))?
-        } else {
+        let rows = if include_rows {
             self.listing()?
+        } else {
+            Vec::new()
         };
-        let related_count = related.as_ref().map_or(0, |page| page.rows.len() + 1);
-        let related_loading = related.is_none() && self.anchor.is_some();
-        let related_more = related.as_ref().is_some_and(|page| page.next.is_some());
-        if self.scrambled
-            && self.related_slot.is_some()
-            && let Some(page) = &mut related
-            && page.rows.len() > 200
-        {
-            if self.is_related_date_ascending() {
-                let start = page.rows.len() - 200;
-                page.rows.drain(0..start);
+        let cached_related_len = moonframe::ListSource::len(self.related_source.as_ref());
+        let keeping_previous_related =
+            !include_rows && related.is_none() && self.anchor.is_some() && cached_related_len > 0;
+        let related_count = related.as_ref().map_or(
+            if keeping_previous_related {
+                cached_related_len
             } else {
-                page.rows.truncate(200);
-            }
-        }
-        let related_payload = if native_related { None } else { related };
+                0
+            },
+            |page| page.rows.len() + 1,
+        );
+        let related_loading =
+            related.is_none() && self.anchor.is_some() && !keeping_previous_related;
+        let related_more = related.as_ref().is_some_and(|page| page.next.is_some());
+        let related_payload = if include_rows { related } else { None };
+        let reader_detail = self.loaded_selected.as_ref().or(self.selected.as_ref());
         let (more, previous) = if self.is_date_ascending() {
             (self.query.before.is_some(), self.page.next.is_some())
         } else {
@@ -1451,13 +1470,20 @@ impl Mail {
             });
         }
         laps.lap("core");
+        snapshot["reader_selected"] = json!(reader_detail.map(|detail| {
+            let effective = self.security.view(detail);
+            let has_html = effective.as_ref().unwrap_or(detail).html.is_some();
+            let summary = match &self.selected {
+                Some(live) if live.summary.id == detail.summary.id => &live.summary,
+                _ => &detail.summary,
+            };
+            json!({"summary": summary, "html": has_html})
+        }));
         snapshot["action_scope"] = json!(self.action_scope());
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
         snapshot["google_oauth_packaged"] = json!(moonmail_network::has_packaged_google_client());
-        snapshot["native_list"] = json!(native_list);
         snapshot["list_version"] = json!(self.list_version);
-        snapshot["native_related"] = json!(native_related);
         snapshot["related_version"] = json!(self.related_version);
         snapshot["related_count"] = json!(related_count);
         snapshot["related_loading"] = json!(related_loading);
@@ -1620,13 +1646,10 @@ impl Mail {
         );
         laps.lap("security+thread warnings");
         snapshot["received_date"] = json!(reader::date_label(
-            self.selected.as_ref().and_then(|detail| detail.received_at)
+            reader_detail.and_then(|detail| detail.received_at)
         ));
-        snapshot["date_header"] = json!(
-            self.selected
-                .as_ref()
-                .is_some_and(|detail| detail.header_date.is_some())
-        );
+        snapshot["date_header"] =
+            json!(reader_detail.is_some_and(|detail| detail.header_date.is_some()));
         let account = self.identity_settings_account()?;
         snapshot["identities"] = json!(archive.identities(&account)?);
         snapshot["draft_identities"] = json!(
@@ -1654,22 +1677,8 @@ impl Mail {
     }
 
     fn listing(&self) -> Result<Vec<serde_json::Value>> {
-        self.listing_bounded(None)
-    }
-
-    fn listing_bounded(&self, limit: Option<usize>) -> Result<Vec<serde_json::Value>> {
         let mut rows = Vec::new();
-        let slice = match limit {
-            Some(max) if self.page.rows.len() > max => {
-                if self.is_date_ascending() {
-                    &self.page.rows[self.page.rows.len() - max..]
-                } else {
-                    &self.page.rows[..max]
-                }
-            },
-            _ => &self.page.rows[..],
-        };
-        for summary in slice {
+        for summary in &self.page.rows {
             let expanded = self.query.threaded && self.expanded.contains_key(&summary.id);
             let mut row = serde_json::to_value(summary)?;
             row["expanded"] = json!(expanded);
@@ -1718,19 +1727,40 @@ impl Mail {
         Ok(rows)
     }
 
-    fn publish(&mut self, host: &Handle) -> Result<()> {
+    fn attach_virtual_lists(&self, snapshot: &serde_json::Value) -> Data {
+        let mut data = crate::list_source::json_to_data(snapshot);
+        if let Data::Map(map) = &mut data {
+            map.insert(
+                "rows".to_owned(),
+                Data::VirtualList(self.list_source.shared()),
+            );
+            map.insert(
+                "related_rows".to_owned(),
+                Data::VirtualList(self.related_source.shared()),
+            );
+        }
+        data
+    }
+
+    fn publish_data(&mut self) -> Result<Data> {
         let mut laps = crate::perf::Laps::new("publish");
         self.refresh_image_policy()?;
         self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         self.push_sync_slice();
-        self.push_list_slot()?;
+        self.refresh_list_source()?;
         let related = self.related_page()?;
-        self.push_related_slot(related.as_ref());
-        let snapshot = self.snapshot_with_related(related)?;
+        self.refresh_related_source(related.as_ref());
+        let snapshot = self.snapshot_with_related(related, false)?;
         laps.lap("snapshot");
-        host.publish_json(&snapshot);
-        laps.lap("publish_json");
+        let data = self.attach_virtual_lists(&snapshot);
+        laps.lap("attach_virtual_lists");
         self.cached_snapshot = Some(snapshot);
+        Ok(data)
+    }
+
+    fn publish(&mut self, host: &Handle) -> Result<()> {
+        let data = self.publish_data()?;
+        host.publish(data);
         Ok(())
     }
 
@@ -1746,7 +1776,8 @@ impl Mail {
             snapshot["busy"] = json!(self.job.is_some());
             snapshot["status"] = json!(self.status);
             snapshot["error"] = json!(self.error);
-            host.publish_json(snapshot);
+            let snapshot = snapshot.clone();
+            host.publish(self.attach_virtual_lists(&snapshot));
             return Ok(());
         }
         self.publish(host)
@@ -2400,6 +2431,12 @@ impl Mail {
                     text("base") == serde_json::to_string(&self.preferences.columns)?,
                     "Column layout changed; use the refreshed controls"
                 );
+                let prev_spam = self
+                    .preferences
+                    .columns
+                    .0
+                    .iter()
+                    .any(|c| c.visible && c.field == crate::columns::Field::SpamsieveScore);
                 let mut settings = self.preferences.clone();
                 settings.columns = settings.columns.edit(
                     &text("operation"),
@@ -2407,7 +2444,15 @@ impl Mail {
                     message.get("width").and_then(Data::as_i64),
                 )?;
                 settings.save(&self.root)?;
+                let next_spam = settings
+                    .columns
+                    .0
+                    .iter()
+                    .any(|c| c.visible && c.field == crate::columns::Field::SpamsieveScore);
                 self.preferences = settings;
+                if prev_spam != next_spam {
+                    self.mark_list_dirty();
+                }
                 self.status = "Column layout saved".into();
             },
             "folder_spacing" => {
@@ -2917,18 +2962,27 @@ impl Native for Mail {
             self.error = format!("{error:#}");
         }
         laps.lap("handle");
-        // Give the dedicated Correspondence worker a brief rendezvous (up to 15 ms)
-        // so fast indexed queries land on the very first rendered frame.
+        // Give the reader and Correspondence workers a brief shared rendezvous
+        // (up to 20 ms total) so fast local clicks land with both the new
+        // message body and new Correspondence on the very first publish.
+        let rendezvous_deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        if let Some(generation) = self.reader_pending_gen
+            && let Some(worker) = &self.reader_worker
+            && let Some(remaining) =
+                rendezvous_deadline.checked_duration_since(std::time::Instant::now())
+        {
+            worker.wait_generation(generation, remaining);
+            let _ = self.poll_reader();
+        }
         if self.related_cache.has_pending()
             && let Some(worker) = &self.background
+            && let Some(remaining) =
+                rendezvous_deadline.checked_duration_since(std::time::Instant::now())
         {
-            worker.wait_related(
-                self.related_cache.pending_generation(),
-                std::time::Duration::from_millis(15),
-            );
+            worker.wait_related(self.related_cache.pending_generation(), remaining);
             let _ = self.poll_background();
         }
-        laps.lap("related rendezvous");
+        laps.lap("reader+related rendezvous");
         let defer_close = window == Some("close")
             && self.security.protecting()
             && matches!(action_name.as_str(), "queue" | "queue_only");

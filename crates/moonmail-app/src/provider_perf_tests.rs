@@ -333,8 +333,8 @@ fn interactive_navigation_stays_responsive_under_background_ingest_and_indexing(
         batches.push((seq, stored));
     }
 
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bg_stop = std::sync::Arc::clone(&stop);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bg_stop = Arc::clone(&stop);
     let writer = mail.writer_handle()?;
     let sync_thread = std::thread::spawn(move || -> std::result::Result<u64, String> {
         let mut count = 0u64;
@@ -773,8 +773,7 @@ fn date_ascending_puts_newest_at_bottom_loads_full_inbox_and_correspondence_is_i
     }
     drop(archive);
 
-    let list_slot = crate::native_list::ListSlot::default();
-    let mut mail = Mail::new(dir.path().to_owned(), true).with_list_slot(list_slot.clone());
+    let mut mail = Mail::new(dir.path().to_owned(), true);
     mail.initialize()?;
     mail.start_background();
 
@@ -785,7 +784,7 @@ fn date_ascending_puts_newest_at_bottom_loads_full_inbox_and_correspondence_is_i
     let oldest_before = mail.page.rows[249].id;
 
     // Flip Date sort to ascending (oldest -> newest, most recent at the bottom) in memory.
-    mail.push_list_slot()?;
+    mail.refresh_list_source()?;
     mail.handle(tests::data(json!({"action":"sort","field":"date"})))?;
     assert!(mail.query.ascending);
     assert_eq!(mail.page.rows.len(), 250);
@@ -793,24 +792,24 @@ fn date_ascending_puts_newest_at_bottom_loads_full_inbox_and_correspondence_is_i
     assert_eq!(mail.page.rows.last().map(|r| r.id), Some(newest_before));
     assert_eq!(mail.scroll_to_row, Some(250));
 
-    // Push list slot (fast-path reverse), then verify clicking a read message does NOT rebuild the list slot.
-    mail.push_list_slot()?;
-    assert_eq!(list_slot.read().rows.len(), 250);
+    // Refresh virtual list source (O(1) reversal), then verify clicking a read message does NOT rebuild it.
+    mail.refresh_list_source()?;
+    assert_eq!(moonframe::ListSource::len(mail.list_source.as_ref()), 250);
     assert!(matches!(
-        list_slot.read().rows.first(),
-        Some(crate::native_list::NativeListRow::Message(m)) if m.id == oldest_before.0
+        mail.list_source.row_at(0),
+        Some(crate::list_source::MailListRow::Message(m)) if m.id == oldest_before.0
     ));
     assert!(matches!(
-        list_slot.read().rows.last(),
-        Some(crate::native_list::NativeListRow::Message(m)) if m.id == newest_before.0
+        mail.list_source.row_at(249),
+        Some(crate::list_source::MailListRow::Message(m)) if m.id == newest_before.0
     ));
     let version_before_click = mail.list_version;
     let rare_target = rare_ids[0];
     mail.select(rare_target, true)?;
-    mail.push_list_slot()?;
+    mail.refresh_list_source()?;
     assert_eq!(
         mail.list_version, version_before_click,
-        "clicking a read message must not rebuild the native list slot"
+        "clicking a read message must not rebuild the virtual list source"
     );
 
     // Indexed Correspondence query completes quickly and caches in LRU for 0ms revisits.
@@ -879,7 +878,7 @@ fn date_ascending_puts_newest_at_bottom_loads_full_inbox_and_correspondence_is_i
 }
 
 #[test]
-fn unlimited_correspondence_and_native_related_slot_have_no_cap() -> Result<()> {
+fn unlimited_correspondence_and_virtual_list_sources_have_no_cap() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut archive = Archive::open(dir.path())?;
     let inbox = archive.mailbox("you@example.com", "INBOX")?;
@@ -913,11 +912,7 @@ fn unlimited_correspondence_and_native_related_slot_have_no_cap() -> Result<()> 
     }
     drop(archive);
 
-    let list_slot = crate::native_list::ListSlot::default();
-    let related_slot = crate::native_list::ListSlot::default();
-    let mut mail = Mail::new(dir.path().to_owned(), true)
-        .with_list_slot(list_slot.clone())
-        .with_related_slot(related_slot.clone());
+    let mut mail = Mail::new(dir.path().to_owned(), true);
     mail.initialize()?;
     mail.start_background();
 
@@ -936,28 +931,417 @@ fn unlimited_correspondence_and_native_related_slot_have_no_cap() -> Result<()> 
         "correspondence must not truncate at 200 or 500"
     );
 
-    mail.push_list_slot()?;
-    mail.push_related_slot(Some(&related));
-    assert_eq!(list_slot.read().rows.len(), 520);
-    assert_eq!(related_slot.read().rows.len(), 520);
-
-    let snap = mail.snapshot()?;
-    assert_eq!(snap["native_list"], true);
-    assert_eq!(snap["native_related"], true);
-    assert_eq!(snap["related_count"], 520);
-    assert_eq!(snap["related_more"], false);
-    assert!(snap["rows"].as_array().is_some_and(Vec::is_empty));
-    assert!(snap["related"].is_null());
-
-    // Toggling Scramble Mode falls back to bounded Luau rows so it stays fast.
-    mail.handle(tests::data(json!({"action": "toggle_scramble"})))?;
-    let scrambled = mail.snapshot()?;
-    assert_eq!(scrambled["native_list"], false);
-    assert_eq!(scrambled["native_related"], false);
-    assert_eq!(scrambled["rows"].as_array().map(Vec::len), Some(200));
+    let published = mail.publish_data()?;
     assert_eq!(
-        scrambled["related"]["rows"].as_array().map(Vec::len),
-        Some(200)
+        published.get("related_count").and_then(Data::as_i64),
+        Some(520)
     );
+    assert_eq!(
+        published.get("related_more").and_then(Data::as_bool),
+        Some(false)
+    );
+    let Some(Data::VirtualList(rows)) = published.get("rows") else {
+        anyhow::bail!("published rows must be a Data::VirtualList");
+    };
+    let Some(Data::VirtualList(related_rows)) = published.get("related_rows") else {
+        anyhow::bail!("published related_rows must be a Data::VirtualList");
+    };
+    assert_eq!(rows.len(), 520);
+    assert_eq!(related_rows.len(), 520);
+    assert_eq!(
+        related_rows.field(0, "id").and_then(|value| value.as_i64()),
+        Some(anchor_id.0 as i64)
+    );
+    assert!(
+        rows.field(0, "date_fmt")
+            .and_then(|value| value
+                .get("compact")
+                .and_then(Data::as_str)
+                .map(str::to_owned))
+            .is_some(),
+        "lazy date_fmt must format on demand for visible rows"
+    );
+
+    // Scramble Mode stays backed by the full zero-copy VirtualList as well.
+    mail.handle(tests::data(json!({"action": "toggle_scramble"})))?;
+    let scrambled = mail.publish_data()?;
+    assert_eq!(
+        scrambled.get("scrambled").and_then(Data::as_bool),
+        Some(true)
+    );
+    let Some(Data::VirtualList(scrambled_rows)) = scrambled.get("rows") else {
+        anyhow::bail!("scrambled rows must remain a Data::VirtualList");
+    };
+    assert_eq!(scrambled_rows.len(), 520);
+
+    // Render the real Moonmail Luau shell against the VirtualList payload and
+    // verify scoped ui.list scrolling works without errors or full view() reruns.
+    mail.handle(tests::data(json!({"action": "toggle_scramble"})))?;
+    mail.handle(tests::data(
+        json!({"action": "layout", "value": "mailmate"}),
+    ))?;
+    let published = mail.publish_data()?;
+    let list_key = published
+        .get("list_key")
+        .and_then(Data::as_str)
+        .context("missing list_key")?
+        .to_owned();
+    let list_id = format!("messages-{list_key}");
+
+    let mut workspace = tests::ui_workspace()?;
+    workspace.set_host("mail", published);
+    assert!(
+        workspace.problems().is_empty(),
+        "shell rendered problems with VirtualList: {:?}",
+        workspace.problems()
+    );
+    let initial_list = workspace
+        .list("shell", &list_id)
+        .context("missing messages ui.list in shell view")?;
+    assert_eq!(initial_list.count, 520);
+    assert_eq!(
+        initial_list.scrollbar,
+        moonframe::moonframe_core::ListScrollbar::Always
+    );
+    let views_before_scroll = workspace.views_run();
+
+    workspace.set_list_window(
+        "shell",
+        &list_id,
+        moonframe::moonframe_core::ListWindow {
+            start: 300,
+            len: 20,
+        },
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "scoped scroll rendered problems: {:?}",
+        workspace.problems()
+    );
+    assert_eq!(
+        workspace.views_run(),
+        views_before_scroll,
+        "scrolling ui.list must evaluate rows in place without re-running shell view()"
+    );
+    let scrolled_list = workspace
+        .list("shell", &list_id)
+        .context("missing messages ui.list after scoped scroll")?;
+    assert_eq!(scrolled_list.start, 300);
+    assert_eq!(scrolled_list.rows.len(), 20);
+    let scrolled_tree = format!("{:?}", scrolled_list.rows);
+    assert!(
+        scrolled_tree.contains("Heavy #220"),
+        "expected row 301 (Heavy #220 in date-desc order) in scrolled window"
+    );
+    Ok(())
+}
+
+#[test]
+fn opening_next_email_keeps_previous_reader_and_correspondence_until_loaded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let blobs = FileBlobs::new(dir.path());
+    let parser = moonmail_mime::StalwartParser::default();
+
+    let first_raw = concat!(
+        "From: alice@example.org\r\n",
+        "To: you@example.com\r\n",
+        "Subject: First HTML mail\r\n",
+        "Message-ID: <first@example.org>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<html><body><p>First body</p></body></html>"
+    );
+    let second_raw = concat!(
+        "From: bob@example.org\r\n",
+        "To: you@example.com\r\n",
+        "Subject: Second HTML mail\r\n",
+        "Message-ID: <second@example.org>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<html><body><p>Second body</p></body></html>"
+    );
+    let first_id = archive.ingest(
+        &parser,
+        &blobs,
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "smooth:1",
+            epoch: 0,
+            uid: Some(1),
+            seen: true,
+            starred: false,
+            received_at: 1_700_000_000,
+            raw: first_raw.as_bytes(),
+        },
+    )?;
+    let second_id = archive.ingest(
+        &parser,
+        &blobs,
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "smooth:2",
+            epoch: 0,
+            uid: Some(2),
+            seen: true,
+            starred: false,
+            received_at: 1_700_000_060,
+            raw: second_raw.as_bytes(),
+        },
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.preferences.reader_renderer = crate::reader_backend::Renderer::Native;
+    mail.start_background();
+
+    // Load first email + its correspondence completely.
+    mail.select(first_id, true)?;
+    wait(&mut mail, |mail| {
+        Ok(mail
+            .loaded_selected
+            .as_ref()
+            .is_some_and(|d| d.summary.id == first_id)
+            && mail.related_page()?.is_some())
+    })?;
+    let initial = mail.publish_data()?;
+    assert_eq!(
+        initial
+            .get("reader_selected")
+            .and_then(|v| v.get("summary"))
+            .and_then(|v| v.get("id"))
+            .and_then(Data::as_i64),
+        Some(first_id.0 as i64)
+    );
+    assert_eq!(
+        initial
+            .get("reader_selected")
+            .and_then(|v| v.get("html"))
+            .and_then(Data::as_bool),
+        Some(true)
+    );
+    let initial_rev = mail.reader_revision;
+
+    // Click second email, then immediately publish BEFORE polling workers:
+    // reader_selected and related_rows MUST keep first email intact (no blanking).
+    mail.select(second_id, true)?;
+    let mid = mail.publish_data()?;
+    assert_eq!(
+        mid.get("anchor").and_then(Data::as_i64),
+        Some(second_id.0 as i64),
+        "anchor updates immediately so the clicked row highlights on Frame 0"
+    );
+    assert_eq!(
+        mid.get("reader_selected")
+            .and_then(|v| v.get("summary"))
+            .and_then(|v| v.get("id"))
+            .and_then(Data::as_i64),
+        Some(first_id.0 as i64),
+        "reader must stay on the previous email instead of flashing a blank stub"
+    );
+    assert_eq!(
+        mid.get("reader_selected")
+            .and_then(|v| v.get("html"))
+            .and_then(Data::as_bool),
+        Some(true),
+        "reader html flag must not flip to false before the new document is ready"
+    );
+    assert_eq!(
+        mid.get("related_loading").and_then(Data::as_bool),
+        Some(false),
+        "correspondence must keep the previous list visible instead of flashing Loading…"
+    );
+    let Some(Data::VirtualList(mid_related)) = mid.get("related_rows") else {
+        anyhow::bail!("missing related_rows VirtualList during transition");
+    };
+    assert_eq!(mid_related.len(), 1);
+    assert_eq!(
+        mid_related.field(0, "id").and_then(|v| v.as_i64()),
+        Some(first_id.0 as i64)
+    );
+
+    // Once workers finish, both reader and correspondence swap atomically to the second email.
+    wait(&mut mail, |mail| {
+        Ok(mail
+            .loaded_selected
+            .as_ref()
+            .is_some_and(|d| d.summary.id == second_id)
+            && mail.related_page()?.is_some())
+    })?;
+    let after = mail.publish_data()?;
+    assert!(mail.reader_revision > initial_rev);
+    assert_eq!(
+        after
+            .get("reader_selected")
+            .and_then(|v| v.get("summary"))
+            .and_then(|v| v.get("id"))
+            .and_then(Data::as_i64),
+        Some(second_id.0 as i64)
+    );
+    assert_eq!(
+        after
+            .get("reader_selected")
+            .and_then(|v| v.get("html"))
+            .and_then(Data::as_bool),
+        Some(true)
+    );
+    let Some(Data::VirtualList(after_related)) = after.get("related_rows") else {
+        anyhow::bail!("missing related_rows VirtualList after load");
+    };
+    assert_eq!(after_related.len(), 1);
+    assert_eq!(
+        after_related.field(0, "id").and_then(|v| v.as_i64()),
+        Some(second_id.0 as i64)
+    );
+    Ok(())
+}
+
+#[test]
+fn flagged_and_selected_rows_use_custom_flag_icon_and_selection_tiers() -> Result<()> {
+    let flag_svg = crate::AppAssets::get("icons/app-flag.svg")
+        .context("custom app-flag.svg icon must be embedded in AppAssets")?;
+    let flag_svg_text = std::str::from_utf8(&flag_svg.data)?;
+    assert!(flag_svg_text.contains("fill=\"currentColor\""));
+    assert!(flag_svg_text.contains("<path"));
+
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let blobs = FileBlobs::new(dir.path());
+    let parser = moonmail_mime::StalwartParser::default();
+
+    let first_raw = concat!(
+        "From: alice@example.org\r\n",
+        "To: you@example.com\r\n",
+        "Subject: Flagged selected row\r\n",
+        "Message-ID: <flag-1@example.org>\r\n\r\n",
+        "Body 1"
+    );
+    let second_raw = concat!(
+        "From: alice@example.org\r\n",
+        "To: you@example.com\r\n",
+        "Subject: Flagged unselected row\r\n",
+        "Message-ID: <flag-2@example.org>\r\n\r\n",
+        "Body 2"
+    );
+    let first_id = archive.ingest(
+        &parser,
+        &blobs,
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "flag:1",
+            epoch: 0,
+            uid: Some(1),
+            seen: false,
+            starred: true,
+            received_at: 1_700_000_000,
+            raw: first_raw.as_bytes(),
+        },
+    )?;
+    let _second_id = archive.ingest(
+        &parser,
+        &blobs,
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "flag:2",
+            epoch: 0,
+            uid: Some(2),
+            seen: true,
+            starred: true,
+            received_at: 1_700_000_060,
+            raw: second_raw.as_bytes(),
+        },
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+    mail.handle(tests::data(
+        json!({"action": "layout", "value": "mailmate"}),
+    ))?;
+    mail.select(first_id, true)?;
+    wait(&mut mail, |mail| {
+        Ok(mail
+            .loaded_selected
+            .as_ref()
+            .is_some_and(|d| d.summary.id == first_id)
+            && mail.related_page()?.is_some())
+    })?;
+
+    let published = mail.publish_data()?;
+    let list_key = published
+        .get("list_key")
+        .and_then(Data::as_str)
+        .context("missing list_key")?
+        .to_owned();
+    let list_id = format!("messages-{list_key}");
+
+    let mut workspace = tests::ui_workspace()?;
+    workspace.set_host("mail", published);
+    assert!(
+        workspace.problems().is_empty(),
+        "shell rendered problems: {:?}",
+        workspace.problems()
+    );
+
+    let shell_tree = format!("{:?}", workspace.shell().view());
+    assert!(
+        !shell_tree.contains('⚑'),
+        "table view must not render Unicode flag emoji/glyph ⚑"
+    );
+    assert!(
+        shell_tree.contains("app-flag"),
+        "table header must render custom app-flag vector icon"
+    );
+
+    let flag_normal = format!("light: {}, dark: {}", 0xdc26_26ff_u32, 0xef44_44ff_u32);
+    let flag_selected = format!("light: {}, dark: {}", 0xff6b_6bff_u32, 0xff6b_6bff_u32);
+    let white_text = format!("light: {}, dark: {}", 0xffff_ffff_u32, 0xffff_ffff_u32);
+
+    let primary_list = workspace
+        .list("shell", &list_id)
+        .context("missing primary messages ui.list")?;
+    let primary_tree = format!("{:?}", primary_list.rows);
+    assert!(primary_tree.contains("mail-table-row-primary-selected"));
+    assert!(primary_tree.contains("app-flag"));
+    assert!(primary_tree.contains(&flag_selected));
+    assert!(primary_tree.contains(&flag_normal));
+    assert!(primary_tree.contains(&white_text));
+
+    let related_list = workspace
+        .list("shell", "related-pairs-date-false")
+        .context("missing correspondence ui.list")?;
+    let related_tree = format!("{:?}", related_list.rows);
+    assert!(
+        !related_tree.contains("mail-table-row-primary-selected"),
+        "correspondence rows must keep soft blue selection rather than bright primary selection"
+    );
+
+    // Card view (Apple Mail layout) also renders custom app-flag icons and selected colors.
+    mail.handle(tests::data(json!({"action": "layout", "value": "mail"})))?;
+    let card_published = mail.publish_data()?;
+    let card_list_key = card_published
+        .get("list_key")
+        .and_then(Data::as_str)
+        .context("missing card list_key")?
+        .to_owned();
+    let card_list_id = format!("mail-cards-{card_list_key}");
+    workspace.set_host("mail", card_published);
+    assert!(workspace.problems().is_empty());
+    let card_list = workspace
+        .list("shell", &card_list_id)
+        .context("missing mail-cards ui.list")?;
+    let card_tree = format!("{:?}", card_list.rows);
+    assert!(card_tree.contains("mail-card-row-selected"));
+    assert!(card_tree.contains("app-flag"));
+    assert!(card_tree.contains(&flag_selected));
+    assert!(card_tree.contains(&flag_normal));
     Ok(())
 }

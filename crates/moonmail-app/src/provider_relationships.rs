@@ -40,11 +40,11 @@ impl Mail {
         Ok(())
     }
 
-    pub(super) fn outline_native_rows(
+    pub(super) fn outline_list_rows(
         &self,
         group: MessageId,
         page: &[moonmail_core::MailSummary],
-        rows: &mut Vec<crate::native_list::NativeListRow>,
+        rows: &mut Vec<crate::list_source::MailListRow>,
     ) -> Result<()> {
         let mut ids: Vec<_> = page.iter().map(|m| m.id).collect();
         if !ids.contains(&group) {
@@ -66,8 +66,8 @@ impl Mail {
         while let Some((item, depth)) = stack.pop() {
             let children = branches.remove(&Some(item.id)).unwrap_or_default();
             let open = !self.collapsed_branches.contains(&(group, item.id));
-            rows.push(crate::native_list::NativeListRow::Message(
-                crate::native_list::NativeMessageRow {
+            rows.push(crate::list_source::MailListRow::Message(
+                crate::list_source::MailMessageRow {
                     id: item.id.0,
                     sender: item.sender.clone().into(),
                     subject: item.subject.clone().into(),
@@ -82,6 +82,7 @@ impl Mail {
                     group: group.0,
                     branch: !children.is_empty(),
                     expanded: open,
+                    spamsieve_score: None,
                 },
             ));
             if open {

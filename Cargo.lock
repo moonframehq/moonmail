@@ -2835,7 +2835,7 @@ dependencies = [
  "log",
  "lsp-types",
  "markdown",
- "notify",
+ "notify 8.2.1",
  "num-traits",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -5206,8 +5206,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "anstream",
  "anstyle",
@@ -5229,11 +5229,15 @@ dependencies = [
  "moonframe-packages",
  "moonframe-providers",
  "moonframe-store",
- "notify",
+ "notify 9.0.0",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "objc2-vision",
  "objc2-web-kit",
  "raw-window-handle",
  "rust-embed",
@@ -5249,8 +5253,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-acp"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "agent-client-protocol-schema",
  "libc",
@@ -5263,8 +5267,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-chat"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "moonframe-chat-view",
  "moonframe-core",
@@ -5277,8 +5281,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-chat-view"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "serde",
  "sheprd-chat-protocol",
@@ -5286,8 +5290,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-core"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "chrono",
  "fluent-bundle",
@@ -5307,16 +5311,16 @@ dependencies = [
 
 [[package]]
 name = "moonframe-history"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "moonframe-packages"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "moonframe-core",
  "moonframe-providers",
@@ -5330,7 +5334,7 @@ dependencies = [
 [[package]]
 name = "moonframe-provider"
 version = "0.4.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "serde",
  "serde_json",
@@ -5339,8 +5343,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-providers"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "libc",
  "moonframe-core",
@@ -5354,8 +5358,8 @@ dependencies = [
 
 [[package]]
 name = "moonframe-store"
-version = "1.8.0"
-source = "git+https://github.com/moonframehq/moonframe?rev=5013102745efa0d4f74626385f1d1c40399f70d9#5013102745efa0d4f74626385f1d1c40399f70d9"
+version = "1.9.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=f80bc236de98c28574ea54e571b34df829aab8f6#f80bc236de98c28574ea54e571b34df829aab8f6"
 dependencies = [
  "moonframe-core",
  "rusqlite",
@@ -5742,6 +5746,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "notify"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5482d5bd11b91a337521980e5d52fe115bdccfb4c217099daaf0abd69159dc4e"
+dependencies = [
+ "bitflags 2.13.2",
+ "inotify",
+ "kqueue",
+ "libc",
+ "log",
+ "mio",
+ "notify-types",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "notify-rust"
 version = "4.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5757,9 +5781,9 @@ dependencies = [
 
 [[package]]
 name = "notify-types"
-version = "2.2.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a437a9308232ce794b1e7fdf540d38ea37efc3c73492640c13b4c8568b8f108"
+checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -6027,6 +6051,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-application-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-cloud-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6081,6 +6116,7 @@ checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags 2.13.2",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-io-surface",
@@ -6288,6 +6324,16 @@ checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-vision"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
+dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
@@ -8546,7 +8592,7 @@ dependencies = [
 [[package]]
 name = "sheprd-chat-protocol"
 version = "0.1.0"
-source = "git+https://github.com/penso/herdr-gpui?rev=7947567ddc1ede4e6940a2a8d388ba2182249445#7947567ddc1ede4e6940a2a8d388ba2182249445"
+source = "git+https://github.com/penso/herdr-gpui?rev=d68e0cc74f2d54a6e6db43b9f1f5640718e70942#d68e0cc74f2d54a6e6db43b9f1f5640718e70942"
 dependencies = [
  "serde",
  "serde_json",
@@ -11554,6 +11600,12 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "y4m"
