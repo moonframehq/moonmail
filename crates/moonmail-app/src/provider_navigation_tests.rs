@@ -148,7 +148,7 @@ fn keyboard_crosses_pages_and_previous_reverses_group_activity_and_text_sort_key
     }
     archive.ingest(&moonmail_mime::StalwartParser::default(),&FileBlobs::new(dir.path()),moonmail_store::IncomingMessage {account:"you@example.com",mailbox:inbox,origin:"late",epoch:0,uid:None,seen:true,starred:true,received_at:9999,raw:b"From: Peer <peer@example.org>\r\nSubject: Late review\r\nReferences: <0@example.org>\r\nMessage-ID: <late@example.org>\r\n\r\nSynthetic"})?;
     drop(archive);
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
     mail.initialize()?;
     mail.preferences.mark_read = false;
     while mail.index_pending()? {}
@@ -165,34 +165,64 @@ fn keyboard_crosses_pages_and_previous_reverses_group_activity_and_text_sort_key
                 mail.refresh()?;
                 let ids = |mail: &Mail| mail.page.rows.iter().map(|row| row.id).collect::<Vec<_>>();
                 let first = ids(&mail);
-                let last = first[74];
-                mail.select(last, true)?;
-                mail.handle(data(json!({"action":"move","value":"down"})))?;
-                let second = ids(&mail);
-                assert_eq!(
-                    mail.selected.as_ref().context("selection")?.summary.id,
-                    second[0]
-                );
-                mail.handle(data(json!({"action":"move","value":"up"})))?;
-                assert_eq!(ids(&mail), first);
-                assert_eq!(
-                    mail.selected.as_ref().context("selection")?.summary.id,
-                    last
-                );
-                mail.handle(data(json!({"action":"next"})))?;
-                assert_eq!(ids(&mail), second);
-                mail.handle(data(json!({"action":"next"})))?;
-                assert!(mail.page.next.is_none());
-                assert!(
-                    mail.page.last.is_some(),
-                    "terminal pages retain their cursor bounds"
-                );
-                mail.handle(data(json!({"action":"previous"})))?;
-                assert_eq!(ids(&mail), second);
-                mail.handle(data(json!({"action":"previous"})))?;
-                assert_eq!(ids(&mail), first);
-                mail.handle(data(json!({"action":"previous"})))?;
-                assert_eq!(ids(&mail), first);
+                if sort == SortField::Date && ascending {
+                    // Date ascending starts at the newest tail (most recent at the bottom);
+                    // moving up / previous loads older pages, moving down / next returns toward the tail.
+                    let top = first[0];
+                    mail.select(top, true)?;
+                    mail.handle(data(json!({"action":"move","value":"up"})))?;
+                    let older = ids(&mail);
+                    assert_eq!(
+                        mail.selected.as_ref().context("selection")?.summary.id,
+                        *older.last().context("older tail")?
+                    );
+                    mail.handle(data(json!({"action":"move","value":"down"})))?;
+                    assert_eq!(ids(&mail), first);
+                    assert_eq!(mail.selected.as_ref().context("selection")?.summary.id, top);
+                    mail.handle(data(json!({"action":"previous"})))?;
+                    assert_eq!(ids(&mail), older);
+                    mail.handle(data(json!({"action":"previous"})))?;
+                    assert!(mail.page.next.is_none());
+                    assert!(
+                        mail.page.first.is_some(),
+                        "terminal oldest page retains its cursor bounds"
+                    );
+                    mail.handle(data(json!({"action":"next"})))?;
+                    assert_eq!(ids(&mail), older);
+                    mail.handle(data(json!({"action":"next"})))?;
+                    assert_eq!(ids(&mail), first);
+                    mail.handle(data(json!({"action":"next"})))?;
+                    assert_eq!(ids(&mail), first);
+                } else {
+                    let last = first[74];
+                    mail.select(last, true)?;
+                    mail.handle(data(json!({"action":"move","value":"down"})))?;
+                    let second = ids(&mail);
+                    assert_eq!(
+                        mail.selected.as_ref().context("selection")?.summary.id,
+                        second[0]
+                    );
+                    mail.handle(data(json!({"action":"move","value":"up"})))?;
+                    assert_eq!(ids(&mail), first);
+                    assert_eq!(
+                        mail.selected.as_ref().context("selection")?.summary.id,
+                        last
+                    );
+                    mail.handle(data(json!({"action":"next"})))?;
+                    assert_eq!(ids(&mail), second);
+                    mail.handle(data(json!({"action":"next"})))?;
+                    assert!(mail.page.next.is_none());
+                    assert!(
+                        mail.page.last.is_some(),
+                        "terminal pages retain their cursor bounds"
+                    );
+                    mail.handle(data(json!({"action":"previous"})))?;
+                    assert_eq!(ids(&mail), second);
+                    mail.handle(data(json!({"action":"previous"})))?;
+                    assert_eq!(ids(&mail), first);
+                    mail.handle(data(json!({"action":"previous"})))?;
+                    assert_eq!(ids(&mail), first);
+                }
                 assert_eq!(mail.query.mailbox, Some(inbox));
                 assert_eq!(mail.query.filter, ViewFilter::Starred);
             }

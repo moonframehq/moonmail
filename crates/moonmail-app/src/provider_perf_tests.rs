@@ -227,22 +227,19 @@ fn sync_slice_and_frame_zero_optimistic_ui_reconcile_cleanly() -> Result<()> {
             "busy": false
         })),
     );
-    let tree = format!(
-        "{:?}",
-        workspace
-            .shell()
-            .view()
-            .context("No shell view")?
-            .snapshot()
-            .tree
-    );
+    let view = workspace.shell().view().context("No shell view")?;
+    let tree = format!("{:?}", view.snapshot().tree);
     assert!(
         tree.contains("Syncing INBOX…"),
         "app.sync status must render"
     );
     assert!(
-        tree.contains("Stop Sync"),
-        "app.sync syncing button must render"
+        tree.contains("mail-sync-active"),
+        "app.sync unified sync/stop control must render in active state"
+    );
+    assert!(
+        format!("{view:?}").contains("Stop Sync"),
+        "app.sync unified sync/stop tooltip must advertise Stop Sync"
     );
 
     // Frame-0 optimistic click on a non-1 ID (m2.0 == 2), star/unread/archive,
@@ -515,7 +512,7 @@ fn async_search_navigation_expand_previous_seek_and_partitions_work() -> Result<
     }
     drop(archive);
 
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
     mail.initialize()?;
     mail.start_background();
 
@@ -736,5 +733,231 @@ fn select_latency_on_real_archive() -> Result<()> {
             start.elapsed()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn date_ascending_puts_newest_at_bottom_loads_full_inbox_and_correspondence_is_instant()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let mut rare_ids = Vec::new();
+    for n in 1..=250u32 {
+        let sender = if n % 50 == 0 {
+            "rare.peer@example.org"
+        } else {
+            "bulk.sender@example.org"
+        };
+        let raw = format!(
+            "From: {sender}\r\nTo: you@example.com\r\nSubject: Synthetic #{n}\r\nMessage-ID: <m-{n}@example.org>\r\n\r\nSynthetic body {n}"
+        );
+        let id = archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &FileBlobs::new(dir.path()),
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: &format!("seq:{n}"),
+                epoch: 0,
+                uid: Some(n),
+                seen: true,
+                starred: false,
+                received_at: 1_700_000_000 + i64::from(n) * 60,
+                raw: raw.as_bytes(),
+            },
+        )?;
+        if n % 50 == 0 {
+            rare_ids.push(id);
+        }
+    }
+    drop(archive);
+
+    let list_slot = crate::native_list::ListSlot::default();
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_list_slot(list_slot.clone());
+    mail.initialize()?;
+    mail.start_background();
+
+    // All 250 messages load continuously into one virtualized list (not capped at 75).
+    assert_eq!(mail.page.rows.len(), 250);
+    assert!(!mail.query.ascending);
+    let newest_before = mail.page.rows[0].id;
+    let oldest_before = mail.page.rows[249].id;
+
+    // Flip Date sort to ascending (oldest -> newest, most recent at the bottom) in memory.
+    mail.push_list_slot()?;
+    mail.handle(tests::data(json!({"action":"sort","field":"date"})))?;
+    assert!(mail.query.ascending);
+    assert_eq!(mail.page.rows.len(), 250);
+    assert_eq!(mail.page.rows.first().map(|r| r.id), Some(oldest_before));
+    assert_eq!(mail.page.rows.last().map(|r| r.id), Some(newest_before));
+    assert_eq!(mail.scroll_to_row, Some(250));
+
+    // Push list slot (fast-path reverse), then verify clicking a read message does NOT rebuild the list slot.
+    mail.push_list_slot()?;
+    assert_eq!(list_slot.read().rows.len(), 250);
+    assert!(matches!(
+        list_slot.read().rows.first(),
+        Some(crate::native_list::NativeListRow::Message(m)) if m.id == oldest_before.0
+    ));
+    assert!(matches!(
+        list_slot.read().rows.last(),
+        Some(crate::native_list::NativeListRow::Message(m)) if m.id == newest_before.0
+    ));
+    let version_before_click = mail.list_version;
+    let rare_target = rare_ids[0];
+    mail.select(rare_target, true)?;
+    mail.push_list_slot()?;
+    assert_eq!(
+        mail.list_version, version_before_click,
+        "clicking a read message must not rebuild the native list slot"
+    );
+
+    // Indexed Correspondence query completes quickly and caches in LRU for 0ms revisits.
+    let worker_start = Instant::now();
+    wait(&mut mail, |mail| Ok(mail.related_page()?.is_some()))?;
+    assert!(
+        worker_start.elapsed() < Duration::from_secs(1),
+        "correspondence worker should complete quickly"
+    );
+    let related = mail.related_page()?.context("missing related page")?;
+    assert_eq!(related.anchor.id, rare_target);
+    assert_eq!(related.rows.len(), 4);
+
+    // Switch away and back: warm LRU hit is available immediately on Frame 0.
+    mail.select(rare_ids[1], true)?;
+    wait(&mut mail, |mail| Ok(mail.related_page()?.is_some()))?;
+    mail.select(rare_target, true)?;
+    assert_eq!(
+        mail.related_page()?.map(|p| p.anchor.id),
+        Some(rare_target),
+        "revisiting a recent message must hit the Correspondence LRU cache immediately"
+    );
+
+    // A newly arriving message appends at the very bottom in Date-ascending mode.
+    let fresh_raw = b"From: fresh@example.org\r\nTo: you@example.com\r\nSubject: Brand new\r\nMessage-ID: <fresh@example.org>\r\n\r\nFresh body";
+    let stored = moonmail_store::StoredMime::prepare(
+        &moonmail_mime::StalwartParser::default(),
+        &FileBlobs::new(dir.path()),
+        fresh_raw,
+    )?;
+    let fresh_id = mail.write_high("test_ingest_fresh", move |archive| {
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: "seq:251",
+                epoch: 0,
+                uid: Some(251),
+                seen: false,
+                starred: false,
+                received_at: 1_700_100_000,
+                raw: stored,
+            },
+            &[],
+        )
+    })?;
+    mail.refresh()?;
+    assert_eq!(mail.page.rows.len(), 251);
+    assert_eq!(
+        mail.page.rows.last().map(|r| r.id),
+        Some(fresh_id),
+        "new email must append at the bottom when sorted Date ascending"
+    );
+
+    // Persisted sort preference survives restart and selects the newest email at the bottom.
+    drop(mail);
+    let mut reopened = Mail::new(dir.path().to_owned(), true);
+    reopened.initialize()?;
+    assert!(reopened.query.ascending);
+    assert_eq!(
+        reopened.selected.as_ref().map(|d| d.summary.id),
+        Some(fresh_id)
+    );
+    assert_eq!(reopened.scroll_to_row, Some(251));
+    Ok(())
+}
+
+#[test]
+fn unlimited_correspondence_and_native_related_slot_have_no_cap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let blobs = FileBlobs::new(dir.path());
+    let parser = moonmail_mime::StalwartParser::default();
+
+    // Create 520 messages exchanged with the same correspondent (exceeds old 200 and 500 caps).
+    let mut first_id = None;
+    for n in 1..=520u32 {
+        let raw = format!(
+            "From: heavy@example.org\r\nTo: you@example.com\r\nSubject: Heavy #{n}\r\nMessage-ID: <h-{n}@example.org>\r\n\r\nBody {n}"
+        );
+        let id = archive.ingest(
+            &parser,
+            &blobs,
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: &format!("heavy:{n}"),
+                epoch: 0,
+                uid: Some(n),
+                seen: true,
+                starred: false,
+                received_at: 1_700_000_000 + i64::from(n) * 60,
+                raw: raw.as_bytes(),
+            },
+        )?;
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+    }
+    drop(archive);
+
+    let list_slot = crate::native_list::ListSlot::default();
+    let related_slot = crate::native_list::ListSlot::default();
+    let mut mail = Mail::new(dir.path().to_owned(), true)
+        .with_list_slot(list_slot.clone())
+        .with_related_slot(related_slot.clone());
+    mail.initialize()?;
+    mail.start_background();
+
+    assert_eq!(mail.page.rows.len(), 520);
+    assert!(mail.page.next.is_none());
+
+    let anchor_id = first_id.context("missing first id")?;
+    mail.select(anchor_id, true)?;
+    wait(&mut mail, |mail| Ok(mail.related_page()?.is_some()))?;
+
+    let related = mail.related_page()?.context("missing related page")?;
+    assert_eq!(related.anchor.id, anchor_id);
+    assert_eq!(related.rows.len(), 519);
+    assert!(
+        related.next.is_none(),
+        "correspondence must not truncate at 200 or 500"
+    );
+
+    mail.push_list_slot()?;
+    mail.push_related_slot(Some(&related));
+    assert_eq!(list_slot.read().rows.len(), 520);
+    assert_eq!(related_slot.read().rows.len(), 520);
+
+    let snap = mail.snapshot()?;
+    assert_eq!(snap["native_list"], true);
+    assert_eq!(snap["native_related"], true);
+    assert_eq!(snap["related_count"], 520);
+    assert_eq!(snap["related_more"], false);
+    assert!(snap["rows"].as_array().is_some_and(Vec::is_empty));
+    assert!(snap["related"].is_null());
+
+    // Toggling Scramble Mode falls back to bounded Luau rows so it stays fast.
+    mail.handle(tests::data(json!({"action": "toggle_scramble"})))?;
+    let scrambled = mail.snapshot()?;
+    assert_eq!(scrambled["native_list"], false);
+    assert_eq!(scrambled["native_related"], false);
+    assert_eq!(scrambled["rows"].as_array().map(Vec::len), Some(200));
+    assert_eq!(
+        scrambled["related"]["rows"].as_array().map(Vec::len),
+        Some(200)
+    );
     Ok(())
 }

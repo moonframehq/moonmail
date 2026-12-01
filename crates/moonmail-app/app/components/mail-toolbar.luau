@@ -6,8 +6,12 @@
 local function items(mail, ctx)
 	local selected, muted = mail.selected, mail.selected_muted == true
 	local sync = ctx.sync or mail
-	local sync_active = if sync.sync_active ~= nil then sync.sync_active else mail.sync_active
+	local syncing = if sync.syncing ~= nil then sync.syncing else mail.syncing == true
+	local sync_active = if sync.sync_active ~= nil then sync.sync_active else mail.sync_active == true
 	local busy = if sync.busy ~= nil then sync.busy else mail.busy
+	local sync_tip = if syncing and sync_active then "Syncing… · Click to Stop Sync"
+		elseif syncing then "Live sync active · Click to Stop Sync"
+		else "Sync · ⌘R"
 	return {
 		back = { icon = "chevron-left", tip = "Back · ⌘[", msg = { action = "history_back" }, disabled = not mail.history_back, quiet = true },
 		forward = { icon = "chevron-right", tip = "Forward · ⌘]", msg = { action = "history_forward" }, disabled = not mail.history_forward, quiet = true },
@@ -28,17 +32,68 @@ local function items(mail, ctx)
 		unread = { icon = "mail-open", tip = "Mark unread", msg = { action = "unread" }, local_msg = true, disabled = ctx.no_action },
 		threaded = { icon = "list-tree", tip = if mail.threaded then "Show individual messages" else "Group messages into expandable threads", msg = { action = "threaded" },
 			disabled = ctx.outgoing, on = not ctx.outgoing and mail.threaded },
-		sync = { icon = "refresh-cw", tip = if sync_active then "Syncing… · ⌘R" else "Sync · ⌘R", msg = { action = "sync" }, disabled = busy or mail.demo, quiet = true, spin = sync_active == true },
+		sync = {
+			icon = "refresh-cw",
+			tip = sync_tip,
+			msg = if syncing then "stop-sync" else { action = "sync" },
+			local_msg = syncing,
+			disabled = if syncing then false else (busy or mail.demo),
+			quiet = not syncing,
+			spin = sync_active == true,
+			syncing = syncing,
+			sync_active = sync_active,
+			sync_hovered = syncing and ctx.sync_hovered == true,
+		},
 	}
 end
 
 local SIZES = {
-	mailmate = { width = 30, height = 28, class = "mail-tool-flat", font = 15 },
-	mail = { width = 32, height = 30, class = "mail-capsule-btn", font = 15 },
-	moonmail = { width = 28, height = 26, class = "mail-sq-btn", font = 14 },
+	mailmate = { width = 30, height = 28, class = "mail-tool-flat", font = 15, stop_font = 18 },
+	mail = { width = 32, height = 30, class = "mail-capsule-btn", font = 15, stop_font = 18 },
+	moonmail = { width = 28, height = 26, class = "mail-sq-btn", font = 14, stop_font = 16 },
 }
 
+local function sync_button(layout, item)
+	local size = SIZES[layout] or SIZES.mail
+	local show_stop = item.sync_hovered == true
+	local icon_name = if show_stop then "app-stop" else "refresh-cw"
+	local icon_size = if show_stop then size.stop_font else size.font
+	local icon_color = if show_stop then "stop" else "accent"
+	local live_dot = if not item.sync_active and not show_stop then
+		ui.row {
+			width = 6,
+			height = 6,
+			shrink = false,
+			float = { bottom = 3, right = 3 },
+			class = if layout == "moonmail" then "mail-sync-live-dot-moonmail" else "mail-sync-live-dot",
+		}
+	else nil
+	-- Outer row tracks hover so the spinner swaps cleanly to the large stop
+	-- square without interfering with the inner click handler.
+	return ui.row {
+		shrink = false,
+		align = "center",
+		justify = "center",
+		pointer = { sync_hover = true },
+		hover = true,
+		ui.row {
+			width = size.width,
+			height = size.height,
+			shrink = false,
+			align = "center",
+			justify = "center",
+			class = size.class .. " mail-sync-active",
+			state = if show_stop then "stop" else nil,
+			tooltip = item.tip,
+			msg = item.msg,
+			ui.icon { name = icon_name, spin = item.sync_active == true and not show_stop, style = { font_size = icon_size, color = icon_color } },
+			live_dot,
+		},
+	}
+end
+
 local function button(layout, item)
+	if item.syncing then return sync_button(layout, item) end
 	local size = SIZES[layout] or SIZES.mail
 	local to = if item.local_msg then nil else "provider:mail"
 	local color = item.color or (if layout == "mailmate" and item.quiet then "muted-foreground" else nil)

@@ -700,7 +700,6 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "rich",
         "thread",
         "links",
-        "searches",
         "mailbox-chooser",
         "move-chooser",
         "copy-chooser",
@@ -2372,6 +2371,139 @@ fn outbox_browses_frozen_messages_without_touching_the_inbox_selection() -> Resu
     workspace.take_outbox();
     workspace.send("shell", "shell", data(json!({"action":"archive_messages"})));
     assert!(workspace.take_outbox().iter().any(|(_,_,msg)| msg.get("action").and_then(Data::as_str)==Some("archive_messages")));
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    Ok(())
+}
+
+#[test]
+fn activity_bar_and_operations_table_shell_behavior() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    moonmail_store::seed_demo(&mut archive, &FileBlobs::new(dir.path()))?;
+    let inbox = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "INBOX")
+        .context("demo INBOX")?
+        .id;
+    let trash = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "Trash")
+        .context("demo Trash")?
+        .id;
+    let messages = archive.page(
+        &MailQuery {
+            mailbox: Some(inbox),
+            ..Default::default()
+        },
+        10,
+    )?;
+    let first = messages.rows[0].id;
+    let second = messages.rows[1].id;
+    drop(archive);
+
+    let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,11,'failed','Destination folder disappeared')",
+        rusqlite::params![first.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,12,'queued','')",
+        rusqlite::params![second.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO keyword_operations(mailbox_id,epoch,uid,keyword,value,state,detail) VALUES (?1,7,11,'$label1',1,'blocked','Server rejected keyword')",
+        [inbox],
+    )?;
+    drop(db);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    let snapshot = mail.snapshot()?;
+    assert_eq!(snapshot["unresolved_operations"], 3);
+    assert_eq!(
+        snapshot["all_keyword_operations"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot["all_keyword_operations"][0]["account"],
+        "you@example.com"
+    );
+
+    let mut workspace = bundled_workspace()?;
+    workspace.set_host("mail", data(snapshot));
+
+    // Saved searches screen is removed; "searches" does not change pane.
+    workspace.send("shell", "shell", "searches".into());
+    let mail_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(!mail_tree.contains("Saved Searches"));
+    assert!(mail_tree.contains("Contacts"));
+    assert!(mail_tree.contains("Drafts"));
+    assert!(mail_tree.contains("Outbox"));
+
+    // Operations screen renders unified table + right inspector.
+    workspace.send("shell", "shell", "operations".into());
+    let ops_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(ops_tree.contains("Mail Operations"));
+    assert!(ops_tree.contains("3 operations shown"));
+    assert!(ops_tree.contains("Destination folder disappeared"));
+    assert!(ops_tree.contains("Cancel failed operation"));
+    assert!(ops_tree.contains("Server ID"));
+    assert!(ops_tree.contains("Folder / Route"));
+    assert!(ops_tree.contains("Account"));
+
+    // Narrow table widths progressively hide secondary columns so Subject never collapses.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":480,"height":600})),
+    );
+    let narrow_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(narrow_tree.contains("Subject / Item"));
+    assert!(!narrow_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":640,"height":600})),
+    );
+    let medium_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(medium_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":900,"height":600})),
+    );
+
+    // Filtering, sorting, selection, and bulk cancel work cleanly.
+    workspace.send("shell", "shell", data(json!({"ops_filter":"queued"})));
+    let queued_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(queued_tree.contains("1 operation shown"));
+
+    workspace.send("shell", "shell", data(json!({"ops_filter":"all"})));
+    workspace.send("shell", "shell", data(json!({"ops_sort":"subject"})));
+    workspace.send("shell", "shell", data(json!({"ops_select":"keyword:1"})));
+    let kw_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(kw_tree.contains("Retry keyword edit"));
+    assert!(kw_tree.contains("Discard local intent"));
+
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_bulk_cancel":[{"action":"cancel_move","id":1},{"action":"cancel_move","id":2}]})),
+    );
+    let cancels: Vec<_> = workspace
+        .take_outbox()
+        .into_iter()
+        .filter(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("cancel_move"))
+        .collect();
+    assert_eq!(cancels.len(), 2);
+
     assert!(
         workspace.problems().is_empty(),
         "{:?}",
