@@ -26,6 +26,7 @@ jobs:
           set -euo pipefail
           cargo run --locked --release -p moonmail-app -- bundle target/bundle
           app=target/bundle/Moonmail.app
+          plutil -replace NSAppleEventsUsageDescription -string "Moonmail uses SpamSieve to filter incoming mail and train on your Junk and Not Junk corrections." "$app/Contents/Info.plist"
           if [[ -n "${GOOGLE_DESKTOP_CLIENT_JSON:-}" ]]; then
             tmp=$(mktemp)
             trap 'rm -f "$tmp"' EXIT

@@ -19,7 +19,7 @@ use {
     std::{
         path::{Path, PathBuf},
         sync::{
-            Arc,
+            Arc, Condvar, Mutex,
             atomic::{AtomicU64, Ordering},
             mpsc::{self, RecvTimeoutError},
         },
@@ -65,6 +65,7 @@ pub(super) enum Request {
     Related {
         generation: u64,
         query: RelatedQuery,
+        limit: usize,
     },
 }
 
@@ -98,7 +99,8 @@ pub(super) enum Reply {
 
 pub(super) struct Worker {
     queries: mpsc::Sender<Request>,
-    related: mpsc::Sender<(u64, RelatedQuery)>,
+    related: mpsc::Sender<(u64, RelatedQuery, usize)>,
+    related_done: Arc<(Mutex<u64>, Condvar)>,
     search: mpsc::Sender<SearchRequest>,
     search_latest: Arc<AtomicU64>,
     smart: mpsc::Sender<()>,
@@ -119,12 +121,21 @@ impl Worker {
         let (backfill, backfill_inbox) = mpsc::channel();
         let (outbox, replies) = mpsc::channel();
         let search_latest = Arc::new(AtomicU64::new(0));
+        let related_done = Arc::new((Mutex::new(0u64), Condvar::new()));
 
         let related_outbox = outbox.clone();
         let related_root = root.clone();
+        let related_done_worker = Arc::clone(&related_done);
         std::thread::Builder::new()
             .name("moonmail-related".into())
-            .spawn(move || run_related(&related_root, &related_inbox, &related_outbox))?;
+            .spawn(move || {
+                run_related(
+                    &related_root,
+                    &related_inbox,
+                    &related_outbox,
+                    &related_done_worker,
+                );
+            })?;
 
         let query_outbox = outbox.clone();
         let query_root = root.clone();
@@ -161,6 +172,7 @@ impl Worker {
         Ok(Self {
             queries,
             related,
+            related_done,
             search,
             search_latest,
             smart,
@@ -169,12 +181,36 @@ impl Worker {
         })
     }
 
+    /// Briefly wait for `moonmail-related` to complete `generation` so fast
+    /// indexed Correspondence queries land on the very first rendered frame.
+    pub fn wait_related(&self, generation: u64, timeout: Duration) {
+        let (lock, cvar) = &*self.related_done;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *done < generation {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, wait) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = next;
+            if wait.timed_out() {
+                break;
+            }
+        }
+    }
+
     /// False once the worker has stopped; the caller then works inline.
     pub fn send(&self, request: Request) -> bool {
         match request {
-            Request::Related { generation, query } => {
-                self.related.send((generation, query)).is_ok()
-            },
+            Request::Related {
+                generation,
+                query,
+                limit,
+            } => self.related.send((generation, query, limit)).is_ok(),
             request => self.queries.send(request).is_ok(),
         }
     }
@@ -216,23 +252,35 @@ fn open_read_only(root: &Path, what: &str) -> Option<Archive> {
 /// Correspondence and Reply Thread pages, latest request only.
 fn run_related(
     root: &Path,
-    inbox: &mpsc::Receiver<(u64, RelatedQuery)>,
+    inbox: &mpsc::Receiver<(u64, RelatedQuery, usize)>,
     outbox: &mpsc::Sender<Reply>,
+    related_done: &(Mutex<u64>, Condvar),
 ) {
     let Some(archive) = open_read_only(root, "related") else {
         return;
     };
     while let Ok(first) = inbox.recv() {
-        let Some((generation, query)) = std::iter::once(first).chain(inbox.try_iter()).last()
+        let Some((generation, query, limit)) =
+            std::iter::once(first).chain(inbox.try_iter()).last()
         else {
             continue;
         };
         let start = Instant::now();
-        let result = archive.related_page(&query, 50).map_err(|e| e.to_string());
+        let result = archive
+            .related_page(&query, limit)
+            .map_err(|e| e.to_string());
         crate::perf::reader("worker.related", start);
         if outbox.send(Reply::Related { generation, result }).is_err() {
             return;
         }
+        let (lock, cvar) = related_done;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if generation > *done {
+            *done = generation;
+        }
+        cvar.notify_all();
     }
 }
 
@@ -279,7 +327,7 @@ fn run_search_reader(
                     if latest.load(Ordering::Acquire) != generation {
                         return Ok(None);
                     }
-                    let page = archive.page(&request.query, request.limit)?;
+                    let page = super::fetch_page(&archive, &request.query, request.limit)?;
                     if latest.load(Ordering::Acquire) != generation {
                         return Ok(None);
                     }

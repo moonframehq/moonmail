@@ -654,3 +654,60 @@ fn sessions_without_mail_or_submission_are_explicit() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn report_junk_delivers_to_the_fastmail_learning_mailbox_after_keyword_rejection() -> Result {
+    let (url, worker) = server(12, |n, base, r| match n {
+        0 => session(base),
+        1 => {
+            let mut boxes = folders();
+            boxes["list"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"learn","name":"Learn spam","role":null}));
+            method(&r, "Mailbox/get", boxes)
+        },
+        2 => method(&r, "Email/get", json!({"state":"s1","list":[]})),
+        3 => page(&r, 0, &["message"], vec![email("in")]),
+        4 => Reply(200, MIME.into()),
+        5 => page(&r, 1, &[], vec![]),
+        6 => delta(&r, "s1", "s1", vec![], vec![]),
+        7 | 8 => {
+            let patch = &r.json()["methodCalls"][0][1]["update"]["message"];
+            let expected = if n == 7 {
+                json!({"keywords/$junk":true})
+            } else {
+                json!({"keywords/$notjunk":null})
+            };
+            assert_eq!(patch, &expected);
+            method(
+                &r,
+                "Email/set",
+                json!({"notUpdated":{"message":{"type":"invalidProperties","properties":["keywords"]}}}),
+            )
+        },
+        9 => method(&r, "Email/get", json!({"state":"s1","list":[email("in")]})),
+        10 => {
+            assert_eq!(
+                r.json()["methodCalls"][0][1]["update"]["message"],
+                json!({"mailboxIds/in":null,"mailboxIds/learn":true})
+            );
+            method(&r, "Email/set", json!({"updated":{"message":null}}))
+        },
+        _ => delta(&r, "s1", "s2", vec![email("learn")], vec![]),
+    });
+    let client = Client::discover(&url, "fixture".into())?;
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut archive = Archive::open(dir.path())?;
+    client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false)?;
+    let id = archive.jmap_message(ACCOUNT, "message")?.unwrap();
+    let folder = archive.mailbox(ACCOUNT, "Learn spam")?;
+    archive.set_junk_report_folder(ACCOUNT, Some(folder))?;
+    assert_eq!(archive.set_junk(&[id], None, false, true)?.moved, 1);
+    client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false)?;
+    assert!(archive.keyword_operations(ACCOUNT, 0)?.is_empty());
+    assert!(archive.remote_image_policy(id)?.0);
+    worker.join().unwrap();
+    Ok(())
+}

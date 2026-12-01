@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "searches", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
     args = parser.parse_args()
     protected_draft = args.view == "security-compose"
     if protected_draft:
@@ -92,6 +92,8 @@ def main():
         env.pop("MOONFRAME_CAPTURE", None)
         subprocess.run([binary, "seed-demo"], env=env, check=True, timeout=30)
         if args.view == "inbox":
+            (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native"}))
+        if args.view == "safety-reader":
             (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native"}))
         if args.view == "toolbar-custom":
             toolbar = ["back", "forward", "separator", "compose", "separator", "reply", "reply_all", "forward_message", "separator", "archive", "junk", "not_junk", "mute", "separator", "flag", "unread"]
@@ -202,8 +204,8 @@ def main():
         marker = 'pane = "mail", rich ='
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
-        settings_views = ("settings", "fonts", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
-        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        settings_views = ("settings", "fonts", "junk-settings", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
+        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
         if args.view.startswith("calendars"):
             pane = "calendars"
             folder = root / "Calendars"
@@ -211,12 +213,12 @@ def main():
             # Two published files exercise source colors and overlapping all-day bars.
             for filename in ("studio.ics", "observatory.ics"):
                 shutil.copyfile(repo / "fixtures/caldav" / filename, folder / filename)
-        if args.view == "inbox":
-            subprocess.run([binary, "capture-snapshot", "inbox"], env=env, check=True, stdout=subprocess.DEVNULL)
-        if args.view in ("inbox", "outbox", "outbox-top"):
-            pane = "mail" if args.view == "inbox" else "outbox"
-            open_action = "inbox" if args.view == "inbox" else "outbox_open"
-            ready = "msg.value.rows" if args.view == "inbox" else "msg.value.outbox"
+        if args.view in ("inbox", "safety-reader"):
+            subprocess.run([binary, "capture-snapshot", args.view], env=env, check=True, stdout=subprocess.DEVNULL)
+        if args.view in ("inbox", "safety-reader", "outbox", "outbox-top"):
+            pane = "mail" if args.view in ("inbox", "safety-reader") else "outbox"
+            open_action = "inbox" if args.view in ("inbox", "safety-reader") else "outbox_open"
+            ready = "msg.value.rows" if args.view in ("inbox", "safety-reader") else "msg.value.outbox"
             # Drive the same open action as the sidebar so the native reader
             # gets its document in the process that renders the capture.
             source = source.replace("return mod {", 'return mod { subscribe = { "provider/mail" },', 1)
@@ -236,6 +238,10 @@ def main():
                     state.capture_fonts = true
                     return open_fonts(state)
                 end''', 1)
+            elif args.view == "junk-settings":
+                with sqlite3.connect(root / "archive.sqlite3") as db:
+                    db.execute("UPDATE spamsieve_settings SET enabled=1")
+                settings = settings.replace('page = "appearance", values', 'page = "junk", values', 1)
             elif args.view == "sync-settings":
                 settings = settings.replace('page = "appearance", values', 'page = "sync", values', 1)
             elif args.view == "column-settings":
@@ -259,7 +265,7 @@ def main():
             mod.mkdir(parents=True)
             (mod / "main.luau").write_text(settings)
             shutil.copytree(repo / "crates/moonmail-app/app/mods/settings/icons", mod / "icons")
-        if args.view not in settings_views and args.view not in ("feedback", "inbox", "outbox", "outbox-top"):
+        if args.view not in settings_views and args.view not in ("feedback", "inbox", "safety-reader", "outbox", "outbox-top"):
             snapshot = json.loads(subprocess.check_output([binary, "capture-snapshot", args.view], env=env, text=True, timeout=30))
             if args.view == "assistant":
                 snapshot.setdefault("agent", {})["approvals"] = [{
@@ -278,10 +284,16 @@ def main():
                 source = (repo / "crates/moonmail-app/app/mods/mail-composer/main.luau").read_text()
                 source = source.replace('min_size = { width = 620, height = 520 }, ', '', 1)
                 marker = None
+            if args.view in ("safety-verified", "safety-route", "safety-unsafe"):
+                source = (repo / "crates/moonmail-app/app/mods/message-safety/main.luau").read_text()
+                source = source.replace('min_size = { width = 520, height = 480 }, ', '', 1)
+                if args.view == "safety-route":
+                    source = source.replace('tab = "overview"', 'tab = "route"', 1)
+                marker = None
             source = source.replace("local mail = app.mail or {}", "local mail = " + luau(snapshot), 1)
             if args.view == "from-menu":
                 source = source.replace("local window = composer {", "state.from_open = true; state.from_index = 1\n\t\tlocal window = composer {", 1)
-            if args.view in ("searches", "search-results"):
+            if args.view == "search-results":
                 source = source.replace('query = "", email = "",', 'query = ' + luau(snapshot["search"]) + ', email = "",', 1)
             if args.view in ("mailbox-chooser", "move-chooser", "copy-chooser"):
                 source = source.replace('query = "", email = "",', 'query = "", email = "", chooser_query = "Projects", chooser_index = 2,', 1)

@@ -14,6 +14,7 @@ pub enum Field {
     Subject,
     Date,
     Recipients,
+    SpamsieveScore,
 }
 
 impl Field {
@@ -22,6 +23,7 @@ impl Field {
             "sender" => Ok(Self::Sender),
             "subject" => Ok(Self::Subject),
             "date" => Ok(Self::Date),
+            "spamsieve_score" => Ok(Self::SpamsieveScore),
             "recipients" => Ok(Self::Recipients),
             _ => bail!("Unknown message column"),
         }
@@ -36,8 +38,34 @@ pub struct Column {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Vec<Column>", into = "Vec<Column>")]
 pub struct Columns(pub Vec<Column>);
+
+impl From<Columns> for Vec<Column> {
+    fn from(columns: Columns) -> Self {
+        columns.0
+    }
+}
+
+impl TryFrom<Vec<Column>> for Columns {
+    type Error = anyhow::Error;
+    fn try_from(mut columns: Vec<Column>) -> Result<Self> {
+        if columns.len() == 4 && columns.iter().all(|col| col.field != Field::SpamsieveScore) {
+            columns.push(score_column());
+        }
+        let result = Self(columns);
+        result.validate()?;
+        Ok(result)
+    }
+}
+
+fn score_column() -> Column {
+    Column {
+        field: Field::SpamsieveScore,
+        width: 115,
+        visible: false,
+    }
+}
 
 impl Default for Columns {
     fn default() -> Self {
@@ -62,6 +90,7 @@ impl Default for Columns {
                 width: 220,
                 visible: false,
             },
+            score_column(),
         ])
     }
 }
@@ -69,8 +98,8 @@ impl Default for Columns {
 impl Columns {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.0.len() == 4,
-            "Message layout must contain all four columns"
+            self.0.len() == 5,
+            "Message layout must contain all five columns"
         );
         for (index, column) in self.0.iter().enumerate() {
             ensure!(
@@ -155,6 +184,9 @@ mod tests {
         ] {
             assert!(columns.edit(operation, field, width).is_err());
         }
+        let legacy = &columns.0[..4];
+        let upgraded: Columns = serde_json::from_value(serde_json::to_value(legacy)?)?;
+        assert_eq!(upgraded, columns);
         let mut invalid = columns.clone();
         invalid.0[0] = invalid.0[1].clone();
         assert!(invalid.validate().is_err());

@@ -43,12 +43,11 @@ bundle google_client="" identity="-":
     if [[ -n "$client" && ! -f "$client" ]]; then echo "Google desktop client file missing" >&2; exit 1; fi
     cargo run --locked --release -p moonmail-app -- bundle target/bundle
     app=target/bundle/Moonmail.app
+    plutil -replace NSAppleEventsUsageDescription -string "Moonmail uses SpamSieve to filter incoming mail and train on your Junk and Not Junk corrections." "$app/Contents/Info.plist"
     if [[ -n "$client" ]]; then
         install -m 0644 -- "$client" "$app/Contents/Resources/google-desktop-client.json"
     fi
-    if [[ -n "$client" || "$identity" != "-" ]]; then
-        codesign --force --deep --sign "$identity" "$app"
-    fi
+    codesign --force --deep --sign "$identity" "$app"
     codesign --verify --strict --deep "$app"
 
 check:

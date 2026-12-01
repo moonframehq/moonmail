@@ -113,6 +113,12 @@ impl Archive {
             resolved.push((*id, Some(destination)));
         }
         let transaction = self.connection.transaction()?;
+        let train_moves = !copy
+            && transaction.query_row(
+                "SELECT enabled AND train FROM spamsieve_settings",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
         let mut count = 0;
         for (id, destination) in resolved {
             let source = match source {
@@ -139,6 +145,9 @@ impl Archive {
                 count += 1;
                 continue;
             };
+            if train_moves {
+                crate::spamsieve::train_move(&transaction, id, source, destination)?;
+            }
             count += usize::from(transfer_one(&transaction, id, source, destination, copy)?);
         }
         transaction.commit()?;

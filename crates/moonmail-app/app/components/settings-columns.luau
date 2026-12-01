@@ -1,4 +1,4 @@
-local LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
+local LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To", spamsieve_score = "SpamSieve Score" }
 
 return component { title = "Message columns", example = { mail = {} }, build = function(props)
 	local mail = props.mail
@@ -6,7 +6,7 @@ return component { title = "Message columns", example = { mail = {} }, build = f
 	local function button(label, operation, column, disabled, width)
 		return ui.button { label = label, small = true, disabled = disabled, msg = { action = "columns_edit", base = mail.columns_key, operation = operation, field = column and column.field, width = width }, to = "provider:mail" }
 	end
-	local items = { ui.text { "Message columns", weight = "semibold" }, ui.text { "Changes apply immediately to the main list. Subject fills the remaining space. To is display-only; From, Subject and Date support sorting.", tone = "muted", size = "small" } }
+	local items = { ui.text { "Message columns", weight = "semibold" }, ui.text { "Applies to the Top (MailMate-style) message list layout. Subject fills the remaining space. From, Subject and Date support sorting.", tone = "muted", size = "small" } }
 	for index, column in layout do
 		table.insert(items, ui.column { padding = "normal", shrink = false,
 			ui.row { align = "center", ui.column { grow = true, ui.text { LABELS[column.field], weight = "semibold" } },

@@ -226,6 +226,21 @@ fn remote_image_consent_follows_selection_and_saved_settings_in_both_readers() -
         mail.select(ids[1], true)?;
         assert!(!mail.poll_images()?);
         assert_eq!(visible(&mail)?, 0);
+
+        let id = ids[1];
+        mail.preferences.trusted_remote_images = true;
+        mail.write_high("trust_test_mail", move |a| {
+            a.set_junk(&[id], None, false, false)
+        })?;
+        mail.refresh_image_policy()?;
+        finish(&mut mail)?;
+        assert_eq!(visible(&mail)?, 1);
+        mail.write_high("report_test_mail", move |a| {
+            a.set_junk(&[id], None, false, true)
+        })?;
+        mail.refresh_image_policy()?;
+        assert_eq!(visible(&mail)?, 0);
+        assert!(mail.handle(load(id)).is_err());
     }
     Ok(())
 }

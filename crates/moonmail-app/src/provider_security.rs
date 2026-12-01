@@ -147,6 +147,32 @@ impl SecurityState {
     pub(super) fn protecting(&self) -> bool {
         self.protect.is_some()
     }
+
+    pub(super) fn message(&self) -> Option<MessageId> {
+        self.message
+    }
+
+    pub(super) fn report(&self) -> &SecurityReport {
+        &self.report
+    }
+
+    pub(super) fn error(&self) -> &str {
+        &self.error
+    }
+
+    pub(super) fn checking(&self) -> bool {
+        self.checking
+    }
+
+    pub(super) fn decrypting(&self) -> bool {
+        self.decrypting
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_checking_for_test(&mut self, id: MessageId) {
+        self.message = Some(id);
+        self.checking = true;
+    }
 }
 
 impl Mail {

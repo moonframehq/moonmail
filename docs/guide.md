@@ -68,7 +68,7 @@ Development builds on a branch also show Moonframe’s checkout label below the 
 
 The MailMate-style layout has a full-height mailbox sidebar, a dense message table
 across the top, **Correspondence below-left**, and the message reader below-right.
-Choose **View → Message List on Top** or **Message List on Left** to set the reading direction independently of the toolbar and sidebar preset. **Settings → Appearance → Message list position** has the same choices. **Preset** restores the preset’s default. Moonmail remembers the choice when reopened.
+Use the **Left / Top layout switcher** in the toolbar, press **⇧⌘L**, or choose **View → Message List on Left** / **Message List on Top** to switch between the vertical list beside the reader (Mail.app style) and the horizontal table above the reader (MailMate style) independently of the toolbar and sidebar preset. **Settings → Appearance → Message list layout** (and **Reading & Lists**) have the same choices, with an option to follow the window layout’s default. Moonmail remembers the choice when reopened.
 Drag the dividers to resize the panes. Tables use compact, striped rows; the reader
 has a small From/Subject/Date/To header and follows the system light/dark appearance.
 Select a related message without losing the original correspondence anchor.
@@ -501,7 +501,7 @@ shortcut, and the shortcut works wherever the item does.
 | Message | Move to Mailbox…, Copy to Mailbox… | ⇧⌘M, ⌥⌘M |
 | Message | Archive, Mark as Unread | ⇧⌘A, ⇧⌘U |
 | Message | Next/Previous Message, Unread, Thread | ⌘↓/↑, ⌥⌘↓/↑, ⇧⌘↓/↑ |
-| Message | Mark as Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
+| Message | Report Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
 | Message | Mute Thread | ⌃⌘M |
 | Window | Minimize | ⌘M |
 
@@ -518,19 +518,49 @@ and `--release` or `--dev` overrides the choice for one run.
 
 ### Junk, muting, history, and the toolbar
 
-**Message → Mark as Junk** (⇧⌘J) acts on the checked messages, or the selected one.
-It adds the IMAP keyword `$Junk`, removes `$NotJunk`, and moves the message to its
-account's Junk folder. **Mark as Not Junk (Move Out of Junk)** (⌥⇧⌘J) does the
-opposite. A message in Junk moves back to the Inbox. A message elsewhere only
-changes keywords. Keyword edits and moves use the same durable queues as Tags,
-Archive, and Trash. They upload on the next Sync, and failures appear in
-**Mail operations**. The message stays where it is in three cases: the account
-has no single Junk folder (set one in **Move & Folders**), or no single Inbox, or
-a cross-folder view finds the message in several folders and none is the Inbox.
-The status line reports how many messages moved. Moonmail sets the keywords a
-server-side junk filter can learn from, but has no junk classifier of its own.
-A server that refuses custom keywords blocks the keyword edit, and the move
-waits until you retry or discard it in **Tags & keywords**.
+Click **Report Junk** beside **Archive**, or use **Message → Report Junk**
+(⇧⌘J), to report the checked messages or the selected message. Moonmail queues
+the report immediately and syncs it to each message’s account. A customized
+toolbar can add **Report Junk** through **Customize Toolbar**.
+
+The default destination is the account’s Junk mailbox. Gmail identifies its
+Spam mailbox over IMAP even when its name is localized. For Fastmail, enable
+spam learning on a folder in Fastmail and select that folder under **Settings →
+Junk Mail → Report Junk destination**. The same setting works for other IMAP
+and JMAP accounts. How a provider uses a report for training depends on its
+server settings. [Fastmail’s spam learning instructions](https://www.fastmail.help/hc/en-us/articles/1500000278142-Improving-spam-protection)
+
+Moonmail sets `$Junk`, clears `$NotJunk`, and files the message. A server
+that rejects the junk keywords can still accept the folder move. Without
+a usable destination, Moonmail applies the keywords and reports that it left
+the message in place. For ambiguous source folders, open the message in its
+source mailbox and report it there. **Mark as Not Junk** (⌥⇧⌘J) reverses the
+keywords and moves a message from Junk or the reporting folder into Inbox.
+Pending and failed server operations appear in **Mail operations**.
+
+On macOS, install SpamSieve and enable **Settings → Junk Mail → Use SpamSieve**.
+Allow Moonmail to control SpamSieve when macOS asks. **Filter new mail in**
+defaults to all Inboxes. You can select a physical mailbox or a saved smart
+mailbox, including one that searches message text. Newly synchronized messages
+are eligible during initial sync and later syncs. Existing mail can be checked
+with **Message → Evaluate with SpamSieve**. A score of 50 or higher files mail
+in Junk. The per-account reporting destination is for explicit reports.
+
+The reader shows the latest score. Enable **SpamSieve Score** under **Settings →
+Reading & Lists** to see it beside each message. **Recompute SpamSieve Score**
+refreshes a score without starting a new filing operation. A filing already
+in progress completes normally.
+
+**Train on corrections** sends explicit Junk and Not Junk commands to SpamSieve.
+Moving mail into Junk also trains it as spam. Moving mail out trains it as good,
+except when moving it to Trash. **Mark as Not Junk below** optionally applies
+the server keyword to low scores. Under **Settings → Reading & Lists**, **Load images
+for Not Junk messages** allows automatic remote images in trusted messages.
+Junk, Trash and the spam-learning folder block remote images, including manual
+loads. Both score-based trust and automatic loading of trusted images default
+to off. If filtering pauses, fix the reported error in **Settings → Junk Mail**
+and click **Retry**. Queued work survives restarts. Disabling SpamSieve clears
+its queue.
 
 **Message → Mute Thread** (⌃⌘M) mutes the selected message's whole thread in its
 account and marks its unread messages read. New replies to a muted message
@@ -1483,8 +1513,10 @@ live views; original bytes remain in the archive.
   Both backends sanitize HTML with Ammonia. WebKit also enforces a restrictive CSP. Scripts, forms, navigation,
   and external stylesheets are blocked. Remote images are off by default.
   **Load images** allows downloads for the selected email until you leave it.
-  **Settings → Reading & Lists → Automatically load remote images** applies to each
-  email you open. Fetching an image can reveal your IP address and read time to the sender.
+  In **Settings → Reading & Lists**, choose automatic loading for eligible mail or
+  only for messages marked Not Junk. Messages marked Junk, in Junk or Trash, or in
+  the reporting folder always block remote images. Fetching an image can reveal
+  your IP address and read time to the sender.
   Both renderers receive locally decoded PNGs. Downloads use public HTTP(S) image
   sources on standard ports, omit cookies and referrers, and skip private networks.
   Moonmail checks the first 512 KiB of HTML for up to 16 distinct image sources.

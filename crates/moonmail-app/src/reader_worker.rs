@@ -118,7 +118,7 @@ fn run(
             continue;
         }
         let start = Instant::now();
-        let outcome = load_message(&archive, &blobs, &request, latest);
+        let outcome = load_message(root, &archive, &blobs, &request, latest);
         crate::perf::record("worker.reader", start);
         if let Some(result) = outcome
             && outbox.send(ReaderReply { generation, result }).is_err()
@@ -131,6 +131,7 @@ fn run(
 /// Load, inspect, and render one message off `provider:mail`. Returns `None`
 /// when a newer click superseded `request.generation` mid-flight.
 fn load_message(
+    root: &Path,
     archive: &Archive,
     blobs: &FileBlobs,
     request: &ReaderRequest,
@@ -170,10 +171,14 @@ fn load_message(
         .html
         .as_deref()
         .is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
+    let trusted_auth = archive
+        .message_account(request.id)
+        .ok()
+        .map(|account| reader_message::trusted_auth_domains(root, &account))
+        .unwrap_or_default();
     let inspection = match (&raw, outgoing) {
-        (Ok(bytes), Ok(outgoing)) => {
-            reader_message::read(bytes, outgoing, cid).map_err(|error| format!("{error:#}"))
-        },
+        (Ok(bytes), Ok(outgoing)) => reader_message::read(bytes, outgoing, cid, &trusted_auth)
+            .map_err(|error| format!("{error:#}")),
         (Err(error), _) => Err(error.clone()),
         (_, Err(error)) => Err(format!("{error:#}")),
     };

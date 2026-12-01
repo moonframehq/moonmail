@@ -8,8 +8,8 @@ use {
     std::time::{Duration, Instant},
 };
 
-/// Counts stop here; the UI shows a capped figure as "10000+".
-pub(super) const COUNT_CAP: u64 = 10_000;
+/// Counts stop here; the UI shows a capped figure as "10000000+".
+pub(super) const COUNT_CAP: u64 = 10_000_000;
 /// Smart mailbox counts re-run their searches at most this often.
 const SMART_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -496,7 +496,7 @@ mod tests {
         }
         let stray = add(&mut archive, dir.path(), other, 100, "")?;
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(json!({"action":"folder","id":inbox})))?;
@@ -551,7 +551,7 @@ mod tests {
             add(&mut archive, dir.path(), inbox, n, list)?;
         }
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(
@@ -601,7 +601,7 @@ mod tests {
             )?;
         }
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(
@@ -736,7 +736,7 @@ mod tests {
         let folder = archive.mailbox("you@example.com", "cardinalmercier")?;
         add(&mut archive, dir.path(), inbox, 1, "")?;
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         mail.handle(data(json!({"action":"folder","id":folder})))?;
         let folder_scope = mail.count_scope_key();

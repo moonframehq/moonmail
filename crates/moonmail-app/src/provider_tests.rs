@@ -532,6 +532,7 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "appearance",
         "fonts",
         "reading",
+        "junk",
         "sync",
         "account",
         "storage",
@@ -543,6 +544,29 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             workspace.problems()
         );
     }
+    workspace.send("shell", "settings", data(json!({"page":"junk"})));
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "settings",
+        data(json!({"report_picker":"you@example.com"})),
+    );
+    workspace.send("shell", "settings", data(json!({"report_folder":"0"})));
+    workspace.send("shell", "settings", data(json!({"sieve_folder":"smart:7"})));
+    let actions = workspace.take_outbox();
+    assert!(
+        actions
+            .iter()
+            .any(
+                |(_, _, m)| m.get("action").and_then(Data::as_str) == Some("junk_report_folder")
+                    && m.get("mailbox").and_then(Data::as_i64) == Some(0)
+            )
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|(_, _, m)| m.get("smart_mailbox").and_then(Data::as_i64) == Some(7))
+    );
     workspace.send("shell", "settings", data(json!({"page":"account"})));
     for message in [
         json!("add-account"),
@@ -676,7 +700,6 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "rich",
         "thread",
         "links",
-        "searches",
         "mailbox-chooser",
         "move-chooser",
         "copy-chooser",
@@ -1996,9 +2019,17 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
         crate::layout::Layout::Moonmail,
         "other settings preserve chosen layout"
     );
-    for (name, position) in [
-        ("top", crate::layout::ListPosition::Top),
-        ("left", crate::layout::ListPosition::Left),
+    for (name, position, marker) in [
+        (
+            "top",
+            crate::layout::ListPosition::Top,
+            "mail-table-heading",
+        ),
+        (
+            "left",
+            crate::layout::ListPosition::Left,
+            "mail-list-header",
+        ),
     ] {
         mail.handle(data(json!({"action":"list_position","value":name})))?;
         let saved = crate::fonts::Preferences::load(dir.path())?;
@@ -2010,13 +2041,81 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
             "{:?}",
             workspace.problems()
         );
+        let shell_tree = format!(
+            "{:?}",
+            workspace
+                .shell()
+                .view()
+                .context("Missing shell")?
+                .snapshot()
+                .tree
+        );
+        assert!(
+            shell_tree.contains("mail-layout-switch-moonmail"),
+            "toolbar layout switcher missing in {name} mode"
+        );
+        assert!(
+            shell_tree.contains(marker),
+            "expected {marker} in {name} mode"
+        );
     }
+    assert!(
+        mail.handle(data(json!({"action":"list_position","value":"bottom"})))
+            .is_err()
+    );
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Top
+    );
+    assert_eq!(mail.status, "Message list on top");
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    assert_eq!(mail.status, "Message list on left");
     mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mailmate"})))?;
     assert_eq!(
         mail.preferences.list_position,
         crate::layout::ListPosition::Left
     );
     assert_eq!(mail.preferences.layout, crate::layout::Layout::MailMate);
+    // Restore Defaults resets list_position when passed explicitly.
+    mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mail","list_position":"automatic"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    assert_eq!(
+        crate::fonts::Preferences::load(dir.path())?.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    // Verify the Settings mod renders the visual list layout chooser cleanly.
+    workspace.set_host("mail", data(mail.snapshot()?));
+    let settings_tree = format!(
+        "{:?}",
+        workspace
+            .slot("settings")
+            .context("Missing settings slot")?
+            .view()
+            .context("Missing settings view")?
+            .snapshot()
+            .tree
+    );
+    assert!(
+        settings_tree.contains("mm-layout-choice"),
+        "Settings Appearance should render visual layout chooser"
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "settings problems: {:?}",
+        workspace.problems()
+    );
     Ok(())
 }
 
@@ -2348,6 +2447,139 @@ fn outbox_browses_frozen_messages_without_touching_the_inbox_selection() -> Resu
     workspace.take_outbox();
     workspace.send("shell", "shell", data(json!({"action":"archive_messages"})));
     assert!(workspace.take_outbox().iter().any(|(_,_,msg)| msg.get("action").and_then(Data::as_str)==Some("archive_messages")));
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    Ok(())
+}
+
+#[test]
+fn activity_bar_and_operations_table_shell_behavior() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    moonmail_store::seed_demo(&mut archive, &FileBlobs::new(dir.path()))?;
+    let inbox = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "INBOX")
+        .context("demo INBOX")?
+        .id;
+    let trash = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "Trash")
+        .context("demo Trash")?
+        .id;
+    let messages = archive.page(
+        &MailQuery {
+            mailbox: Some(inbox),
+            ..Default::default()
+        },
+        10,
+    )?;
+    let first = messages.rows[0].id;
+    let second = messages.rows[1].id;
+    drop(archive);
+
+    let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,11,'failed','Destination folder disappeared')",
+        rusqlite::params![first.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,12,'queued','')",
+        rusqlite::params![second.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO keyword_operations(mailbox_id,epoch,uid,keyword,value,state,detail) VALUES (?1,7,11,'$label1',1,'blocked','Server rejected keyword')",
+        [inbox],
+    )?;
+    drop(db);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    let snapshot = mail.snapshot()?;
+    assert_eq!(snapshot["unresolved_operations"], 3);
+    assert_eq!(
+        snapshot["all_keyword_operations"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot["all_keyword_operations"][0]["account"],
+        "you@example.com"
+    );
+
+    let mut workspace = bundled_workspace()?;
+    workspace.set_host("mail", data(snapshot));
+
+    // Saved searches screen is removed; "searches" does not change pane.
+    workspace.send("shell", "shell", "searches".into());
+    let mail_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(!mail_tree.contains("Saved Searches"));
+    assert!(mail_tree.contains("Contacts"));
+    assert!(mail_tree.contains("Drafts"));
+    assert!(mail_tree.contains("Outbox"));
+
+    // Operations screen renders unified table + right inspector.
+    workspace.send("shell", "shell", "operations".into());
+    let ops_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(ops_tree.contains("Mail Operations"));
+    assert!(ops_tree.contains("3 operations shown"));
+    assert!(ops_tree.contains("Destination folder disappeared"));
+    assert!(ops_tree.contains("Cancel failed operation"));
+    assert!(ops_tree.contains("Server ID"));
+    assert!(ops_tree.contains("Folder / Route"));
+    assert!(ops_tree.contains("Account"));
+
+    // Narrow table widths progressively hide secondary columns so Subject never collapses.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":480,"height":600})),
+    );
+    let narrow_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(narrow_tree.contains("Subject / Item"));
+    assert!(!narrow_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":640,"height":600})),
+    );
+    let medium_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(medium_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":900,"height":600})),
+    );
+
+    // Filtering, sorting, selection, and bulk cancel work cleanly.
+    workspace.send("shell", "shell", data(json!({"ops_filter":"queued"})));
+    let queued_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(queued_tree.contains("1 operation shown"));
+
+    workspace.send("shell", "shell", data(json!({"ops_filter":"all"})));
+    workspace.send("shell", "shell", data(json!({"ops_sort":"subject"})));
+    workspace.send("shell", "shell", data(json!({"ops_select":"keyword:1"})));
+    let kw_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(kw_tree.contains("Retry keyword edit"));
+    assert!(kw_tree.contains("Discard local intent"));
+
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_bulk_cancel":[{"action":"cancel_move","id":1},{"action":"cancel_move","id":2}]})),
+    );
+    let cancels: Vec<_> = workspace
+        .take_outbox()
+        .into_iter()
+        .filter(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("cancel_move"))
+        .collect();
+    assert_eq!(cancels.len(), 2);
+
     assert!(
         workspace.problems().is_empty(),
         "{:?}",
