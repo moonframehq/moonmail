@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Moonmail · Activity Bar &amp; Mail Operations</title>
+    <link rel="stylesheet" href="operations.css" />
+    <script src="operations.js" defer></script>
+  </head>
+  <body class="dark">
+    <header class="presentation">
+      <div class="brand">
+        <span class="moon"></span> moonmail
+        <span class="edition">DESIGN STUDY / 02 · ACTIVITY BAR &amp; OPERATIONS</span>
+      </div>
+      <div class="intro">
+        <div>
+          <h1>Mail operations, built like the mail list.</h1>
+          <p>
+            A quieter activity bar with Contacts moved up, and a one-row-per-operation
+            table for moves, folders, tags, uploads, and deletes.
+          </p>
+        </div>
+        <div class="header-controls">
+          <button
+            id="reset-demo"
+            class="theme-button"
+            aria-label="Reset sample operations"
+          >
+            Reset sample data
+          </button>
+          <button
+            id="theme"
+            class="theme-button"
+            aria-label="Switch to light appearance"
+          >
+            Light appearance
+          </button>
+        </div>
+      </div>
+      <div class="navigation">
+        <nav aria-label="Design directions">
+          <button class="active" data-view="split-right">
+            01 <b>Table + Right Inspector</b><span>Recommended</span>
+          </button>
+          <button data-view="full-table">
+            02 <b>Full Table + Inline Actions</b>
+          </button>
+          <button data-view="split-bottom">
+            03 <b>Table + Bottom Inspector</b>
+          </button>
+        </nav>
+        <button id="pick" class="pick">
+          Choose this direction <span>↗</span>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="stage" aria-label="Interactive Moonmail operations mockup">
+        <div id="canvas" class="canvas"></div>
+      </section>
+
+      <section class="design-notes">
+        <div>
+          <span id="note-number">01 / TABLE + RIGHT INSPECTOR</span>
+          <h2 id="note-title">Full action table, inspector on the right.</h2>
+          <p id="note-body">
+            Every operation is a single scannable row with full mail-table columns
+            (action, target, route, account, status, time). The right pane stays full
+            height for failure details and safe recovery actions.
+          </p>
+        </div>
+
+        <div class="rail-diff">
+          <span>ACTIVITY BAR CHANGES</span>
+          <div class="rail-compare">
+            <div class="rail-col">
+              <small>Before</small>
+              <div class="mini-rail before" id="mini-rail-before"></div>
+            </div>
+            <div class="rail-arrow" aria-hidden="true">→</div>
+            <div class="rail-col">
+              <small>After</small>
+              <div class="mini-rail after" id="mini-rail-after"></div>
+            </div>
+            <ul class="rail-legend">
+              <li><b class="tag-moved">Moved up</b> Contacts / People icon joins top rail</li>
+              <li><b class="tag-removed">Removed</b> Saved Searches icon &amp; screen</li>
+              <li><b class="tag-removed">Removed</b> Drafts &amp; Outbox icons</li>
+              <li><b class="tag-kept">Bottom</b> Settings stays anchored at bottom</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="try">
+          <span>TRY THE MOCKUP</span>
+          <p>
+            Select rows (or use ↑ ↓), filter by status, check multiple queued items for
+            bulk cancel, or press <b>Sync now</b> to watch the queue drain and badges
+            update.
+          </p>
+          <label>
+            Row density
+            <select id="density">
+              <option value="compact">Compact · 26px (MailMate)</option>
+              <option value="comfortable">Comfortable · 32px</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <footer>
+        Visual prototype · synthetic operations · all actions simulate local state
+        <span>Use Annotate to pin notes, or choose a direction above.</span>
+      </footer>
+
+      <div id="feedback" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>

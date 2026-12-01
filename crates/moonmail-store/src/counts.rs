@@ -27,14 +27,23 @@ impl Archive {
         let Some(scope) = self.scope(query)? else {
             return Ok(ScopeCount::default());
         };
-        let cap = cap.clamp(1, 1_000_000);
-        let matching = format!(
-            "{}matching AS (SELECT m.id,m.account,{} AS thread_key,{} AS unread FROM messages m WHERE {})",
-            scope.prefix,
-            crate::thread_graph::KEY,
-            scope.unread_flag,
-            scope.clauses.join(" AND ")
-        );
+        let cap = cap.clamp(1, 10_000_000);
+        let matching = if query.threaded {
+            format!(
+                "{}matching AS (SELECT m.id,m.account,{} AS thread_key,{} AS unread FROM messages m WHERE {})",
+                scope.prefix,
+                crate::thread_graph::KEY,
+                scope.unread_flag,
+                scope.clauses.join(" AND ")
+            )
+        } else {
+            format!(
+                "{}matching AS (SELECT {} AS unread FROM messages m WHERE {})",
+                scope.prefix,
+                scope.unread_flag,
+                scope.clauses.join(" AND ")
+            )
+        };
         let unread_only = if query.unread_only {
             "WHERE unread=1"
         } else {
@@ -123,7 +132,7 @@ impl Archive {
                 .replace("FROM search_terms", "FROM count_terms")
         ));
         scope.arguments.extend(compiled.arguments);
-        let cap = cap.clamp(1, 1_000_000);
+        let cap = cap.clamp(1, 10_000_000);
         let sql = format!(
             "WITH {}matching AS (SELECT {} AS unread FROM messages m WHERE {})
              SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM matching LIMIT ?)),

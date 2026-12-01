@@ -1,9 +1,10 @@
 -- One reader row for S/MIME and OpenPGP status. main.luau shows it only for
 -- protected mail (see security_notice_visible).
+local layout_button = use "layout-button"
 local tones = { valid = "accent", invalid = "danger", signer_mismatch = "danger", unknown_key = "warning", untrusted = "warning" }
 
 local function build(props)
-	local security, selected = props.mail.security or {}, props.selected
+	local security, selected, layout = props.mail.security or {}, props.selected, props.layout or "mail"
 	local label = security.label or ""
 	if security.decrypting then
 		label = "Decrypting… gpg or the keychain may ask for your passphrase"
@@ -14,14 +15,14 @@ local function build(props)
 	end
 	local tone = if security.error and security.error ~= "" then "danger" else tones[security.verdict or ""] or "muted"
 	local icon = if security.encrypted then (if security.decrypted then "lock-open" else "lock") else "shield"
-	return ui.row { class = "reader-notice", height = 30, shrink = false, align = "center",
+	return ui.row { class = "reader-notice", height = 32, shrink = false, align = "center",
 		ui.icon { name = icon, size = "small", tone = tone },
 		ui.text { label, size = "small", tone = tone, truncate = true, tooltip = label }, ui.spacer {},
-		ui.button { label = "Safety…", small = true, variant = "ghost", tooltip = "Inspect DMARC, DKIM, SPF, route gates & signature details",
+		layout_button { layout = layout, compact = true, variant = "ghost", label = "Safety…", tooltip = "Inspect DMARC, DKIM, SPF, route gates & signature details",
 			msg = "open", to = "message-safety" },
-		if security.can_decrypt then ui.button { label = "Decrypt", small = true, tooltip = "Decrypt in memory only; nothing is saved or indexed",
+		if security.can_decrypt then layout_button { layout = layout, compact = true, variant = "accent", label = "Decrypt", tooltip = "Decrypt in memory only; nothing is saved or indexed",
 			msg = { action = "reader_decrypt", message = selected.summary.id } } else nil,
 	}
 end
 
-return component { title = "Message security notice", example = { mail = { security = { message = 1, label = "Valid S/MIME signature by Alice", verdict = "valid" } }, selected = { summary = { id = 1 } } }, build = build }
+return component { title = "Message security notice", example = { mail = { security = { message = 1, label = "Valid S/MIME signature by Alice", verdict = "valid" } }, selected = { summary = { id = 1 } }, layout = "mail" }, build = build }

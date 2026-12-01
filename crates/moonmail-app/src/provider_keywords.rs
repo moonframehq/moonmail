@@ -64,10 +64,12 @@ impl Mail {
             self.keyword_after = 0;
             return Ok(());
         }
-        anyhow::ensure!(
-            self.tag_account()? == account,
-            "Tag account changed; reopen Tags"
-        );
+        if !matches!(action, "keyword_retry" | "keyword_discard") {
+            anyhow::ensure!(
+                self.tag_account()? == account,
+                "Tag account changed; reopen Tags"
+            );
+        }
         match action {
             "gmail_label_set" | "keyword_set" => {
                 let ids = self.move_selection();
