@@ -194,11 +194,12 @@ end
 
 local function route_view(safety)
 	local hops = safety.hops or {}
+	local route_summary = if safety.route_summary and safety.route_summary ~= "" then safety.route_summary else "No Received routing headers recorded"
 	local items = {
 		ui.row {
 			class = "ms-route-banner", shrink = false, align = "center",
 			status_mark(safety.route_verdict or "neutral"),
-			ui.text { safety.route_summary or "No routing headers", size = "small", wrap = true },
+			ui.text { route_summary, size = "small", wrap = true },
 		},
 	}
 	if #hops == 0 then
@@ -254,7 +255,7 @@ end
 
 return mod {
 	title = "Message Safety",
-	window = { size = { width = 580, height = 650 }, min_size = { width = 480, height = 460 }, titlebar = "hidden", traffic_lights = { x = 16, y = 16 } },
+	window = { size = { width = 640, height = 680 }, min_size = { width = 520, height = 480 }, titlebar = "hidden", traffic_lights = { x = 16, y = 16 } },
 	subscribe = { "provider/mail" },
 	init = function()
 		return { tab = "overview", expanded = "dmarc", last_message = nil }
