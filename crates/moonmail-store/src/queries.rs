@@ -182,7 +182,7 @@ impl MailRepository for Archive {
     }
 
     fn page(&self, query: &MailQuery, limit: usize) -> Result<MailPage> {
-        let limit = limit.clamp(1, 200);
+        let limit = limit.max(1);
         let Some(Scope {
             prefix,
             unread_flag,
@@ -200,20 +200,30 @@ impl MailRepository for Archive {
         };
         // Group and page metadata first; enrich only the bounded IDs. Thread
         // members respect the same folder/filter/search scope as their header.
-        let matching = format!(
-            "SELECT m.id,m.account,{} AS thread_key,m.date,m.sender,m.subject,
-             EXISTS(SELECT 1 FROM thread_edges e WHERE e.source=m.id AND e.kind='reference') AS has_parent
-             ,{unread_flag} AS unread
-             FROM messages m WHERE {}",
-            crate::thread_graph::KEY,
-            clauses.join(" AND ")
-        );
-        let groups = if query.threaded {
-            "SELECT id,sender,subject,MAX(date) OVER w AS activity,COUNT(*) OVER w AS members,MAX(unread) OVER w AS unread,
-             ROW_NUMBER() OVER (PARTITION BY account,thread_key ORDER BY has_parent,date,id) AS rank
-             FROM matching WINDOW w AS (PARTITION BY account,thread_key)"
+        // Skip thread-graph subqueries when rendering an unthreaded flat list.
+        let (matching, groups) = if query.threaded {
+            (
+                format!(
+                    "SELECT m.id,m.account,{} AS thread_key,m.date,m.sender,m.subject,
+                     EXISTS(SELECT 1 FROM thread_edges e WHERE e.source=m.id AND e.kind='reference') AS has_parent
+                     ,{unread_flag} AS unread
+                     FROM messages m WHERE {}",
+                    crate::thread_graph::KEY,
+                    clauses.join(" AND ")
+                ),
+                "SELECT id,sender,subject,MAX(date) OVER w AS activity,COUNT(*) OVER w AS members,MAX(unread) OVER w AS unread,
+                 ROW_NUMBER() OVER (PARTITION BY account,thread_key ORDER BY has_parent,date,id) AS rank
+                 FROM matching WINDOW w AS (PARTITION BY account,thread_key)",
+            )
         } else {
-            "SELECT id,sender,subject,date AS activity,1 AS members,1 AS rank,unread FROM matching"
+            (
+                format!(
+                    "SELECT m.id,m.date,m.sender,m.subject,{unread_flag} AS unread
+                     FROM messages m WHERE {}",
+                    clauses.join(" AND ")
+                ),
+                "SELECT id,sender,subject,date AS activity,1 AS members,1 AS rank,unread FROM matching",
+            )
         };
         let text = match query.sort {
             SortField::Date => "''",
@@ -238,7 +248,12 @@ impl MailRepository for Archive {
         } else {
             String::new()
         };
-        arguments.push(((limit + 1) as i64).into());
+        let sql_limit: i64 = if limit == usize::MAX {
+            -1
+        } else {
+            i64::try_from(limit.saturating_add(1)).unwrap_or(-1)
+        };
+        arguments.push(sql_limit.into());
         let enrichment = SUMMARY
             .replace(
                 ",1 FROM messages m",
@@ -279,8 +294,10 @@ impl MailRepository for Archive {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
+        let more = limit < usize::MAX && rows.len() > limit;
+        if limit < usize::MAX {
+            rows.truncate(limit);
+        }
         let first = rows.first().map(|(_, cursor)| cursor.clone());
         let last = rows.last().map(|(_, cursor)| cursor.clone());
         let next = more
@@ -313,7 +330,8 @@ impl MailRepository for Archive {
     }
 
     fn correspondence(&self, id: MessageId, limit: usize) -> Result<Vec<MailSummary>> {
-        let limit = limit.clamp(1, 200);
+        let limit = limit.max(1);
+        let extra = limit.saturating_sub(1);
         let page = self.related_page(
             &moonmail_core::RelatedQuery {
                 anchor: id,
@@ -322,10 +340,12 @@ impl MailRepository for Archive {
                 ascending: false,
                 before: None,
             },
-            limit - 1,
+            extra.max(1),
         )?;
         let mut rows = page.rows;
-        rows.truncate(limit - 1);
+        if extra < usize::MAX {
+            rows.truncate(extra);
+        }
         rows.push(page.anchor);
         rows.sort_by_key(|row| std::cmp::Reverse((row.date, row.id)));
         Ok(rows)
@@ -336,9 +356,10 @@ impl MailRepository for Archive {
             "{SUMMARY} WHERE {LIVE} AND {} ORDER BY m.date DESC,m.id DESC LIMIT ?2",
             crate::thread_graph::relation("?1")
         );
+        let sql_limit = i64::try_from(limit.max(1)).unwrap_or(-1);
         let mut statement = self.connection.prepare_cached(&sql)?;
         Ok(statement
-            .query_map(params![id.0 as i64, limit.clamp(1, 200) as i64], summary)?
+            .query_map(params![id.0 as i64, sql_limit], summary)?
             .collect::<rusqlite::Result<_>>()?)
     }
 

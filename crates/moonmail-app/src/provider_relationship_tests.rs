@@ -31,7 +31,7 @@ fn expanded_threads_page_all_members_skip_controls_and_reject_stale_pages() -> R
         }
     }
     drop(archive);
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_related_page_size(50);
     mail.initialize()?;
     mail.query.mailbox = Some(inbox);
     mail.query.threaded = true;
@@ -141,7 +141,7 @@ fn related_navigation_keeps_anchor_and_resets_cursors_on_query_changes() -> Resu
         )?;
     }
     drop(archive);
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_related_page_size(50);
     mail.initialize()?;
     let anchor = mail.anchor.context("missing anchor")?;
     let first = mail

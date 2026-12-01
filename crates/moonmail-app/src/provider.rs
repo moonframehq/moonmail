@@ -115,6 +115,42 @@ enum QueueSource {
     CalendarReply,
 }
 
+/// Default message list window size: unlimited (`usize::MAX`) so All Messages,
+/// Inbox, folders, and searches show every message like MailMate via GPUI's
+/// native virtualized `uniform_list`.
+pub const DEFAULT_PAGE_SIZE: usize = usize::MAX;
+
+/// Match SQLite's built-in `COLLATE NOCASE` (ASCII case-insensitive byte comparison).
+fn cmp_nocase(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Fetch a message list page. When sorting Date ascending (oldest → newest,
+/// most recent at the bottom like MailMate), query the newest `limit` rows
+/// descending and reverse them so the newest messages always sit at the bottom
+/// and newly arrived mail appends at the bottom.
+pub(super) fn fetch_page(
+    archive: &Archive,
+    query: &MailQuery,
+    limit: usize,
+) -> moonmail_store::Result<MailPage> {
+    if query.sort == SortField::Date && query.ascending {
+        let mut tail_query = query.clone();
+        tail_query.ascending = false;
+        let mut page = archive.page(&tail_query, limit)?;
+        page.rows.reverse();
+        std::mem::swap(&mut page.first, &mut page.last);
+        return Ok(page);
+    }
+    archive.page(query, limit)
+}
+
 pub struct Mail {
     root: PathBuf,
     demo: bool,
@@ -200,6 +236,21 @@ pub struct Mail {
     reader_worker: Option<crate::reader_worker::ReaderWorker>,
     /// Lightweight shared sync status slice backing `provider:sync` (`app.sync`).
     sync_slice: Option<crate::sync_slice::SyncSlice>,
+    /// Zero-copy shared slot backing the native GPUI `mail-list` view.
+    list_slot: Option<crate::native_list::ListSlot>,
+    /// Zero-copy shared slot backing the native GPUI `mail-related-list` view.
+    related_slot: Option<crate::native_list::ListSlot>,
+    page_size: usize,
+    related_page_size: usize,
+    list_version: u64,
+    list_dirty: bool,
+    list_reverse_only: bool,
+    related_version: u64,
+    related_dirty: bool,
+    related_slot_key: String,
+    related_slot_loaded: bool,
+    scroll_seq: u64,
+    scroll_to_row: Option<usize>,
     counts_generation: u64,
     search_generation: u64,
     reader_generation: u64,
@@ -296,6 +347,19 @@ impl Mail {
             search_indexer: None,
             reader_worker: None,
             sync_slice: None,
+            list_slot: None,
+            related_slot: None,
+            page_size: DEFAULT_PAGE_SIZE,
+            related_page_size: usize::MAX,
+            list_version: 0,
+            list_dirty: true,
+            list_reverse_only: false,
+            related_version: 0,
+            related_dirty: true,
+            related_slot_key: String::new(),
+            related_slot_loaded: false,
+            scroll_seq: 0,
+            scroll_to_row: None,
             counts_generation: 0,
             search_generation: 0,
             reader_generation: 0,
@@ -322,6 +386,343 @@ impl Mail {
     pub fn with_sync_slice(mut self, slice: crate::sync_slice::SyncSlice) -> Self {
         self.sync_slice = Some(slice);
         self
+    }
+
+    pub fn with_list_slot(mut self, slot: crate::native_list::ListSlot) -> Self {
+        self.list_slot = Some(slot);
+        self
+    }
+
+    pub fn with_related_slot(mut self, slot: crate::native_list::ListSlot) -> Self {
+        self.related_slot = Some(slot);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_page_size(mut self, size: usize) -> Self {
+        self.page_size = size.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_related_page_size(mut self, size: usize) -> Self {
+        self.related_page_size = size.max(1);
+        self
+    }
+
+    pub(super) fn is_date_ascending(&self) -> bool {
+        self.query.sort == SortField::Date && self.query.ascending
+    }
+
+    pub(super) fn newest_row(&self) -> Option<&moonmail_core::MailSummary> {
+        if self.is_date_ascending() {
+            self.page.rows.last()
+        } else {
+            self.page.rows.first()
+        }
+    }
+
+    pub(super) fn mark_list_dirty(&mut self) {
+        self.list_dirty = true;
+        self.list_reverse_only = false;
+    }
+
+    pub(super) fn scroll_to_row_index(&mut self, row: Option<usize>) {
+        self.scroll_to_row = row;
+        if row.is_some() {
+            self.scroll_seq = self.scroll_seq.wrapping_add(1);
+            self.list_dirty = true;
+        }
+    }
+
+    pub(super) fn scroll_to_edge(&mut self) {
+        let target = if self.page.rows.is_empty() {
+            None
+        } else if self.is_date_ascending() {
+            Some(self.page.rows.len())
+        } else {
+            Some(1)
+        };
+        self.scroll_to_row_index(target);
+    }
+
+    pub(super) fn scroll_to_message(&mut self, id: MessageId) {
+        let row = self.visible_row_position(id);
+        self.scroll_to_row_index(row);
+    }
+
+    fn visible_row_position(&self, id: MessageId) -> Option<usize> {
+        if !self.query.threaded || self.expanded.is_empty() {
+            return self
+                .page
+                .rows
+                .iter()
+                .position(|r| r.id == id)
+                .map(|idx| idx + 1);
+        }
+        let mut idx = 0usize;
+        for summary in &self.page.rows {
+            idx += 1;
+            if summary.id == id {
+                return Some(idx);
+            }
+            if self.expanded.contains_key(&summary.id) {
+                let query = self.expanded_query(summary.id);
+                let Ok(archive) = self.archive() else {
+                    return None;
+                };
+                let Ok(children) = archive.page(&query, 100) else {
+                    return None;
+                };
+                if children.next.is_some() || query.before.is_some() {
+                    idx += 1;
+                }
+                let mut outlined = Vec::new();
+                if self
+                    .outline_native_rows(summary.id, &children.rows, &mut outlined)
+                    .is_ok()
+                {
+                    for row in outlined {
+                        idx += 1;
+                        if matches!(row, crate::native_list::NativeListRow::Message(m) if m.id == id.0)
+                        {
+                            return Some(idx);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn visible_message_ids(&self) -> Result<Vec<MessageId>> {
+        if !self.query.threaded || self.expanded.is_empty() {
+            return Ok(self.page.rows.iter().map(|r| r.id).collect());
+        }
+        let mut ids = Vec::with_capacity(self.page.rows.len());
+        for summary in &self.page.rows {
+            ids.push(summary.id);
+            if self.expanded.contains_key(&summary.id) {
+                let query = self.expanded_query(summary.id);
+                let children = self.archive()?.page(&query, 100)?;
+                let mut outlined = Vec::new();
+                self.outline_native_rows(summary.id, &children.rows, &mut outlined)?;
+                for row in outlined {
+                    if let crate::native_list::NativeListRow::Message(m) = row {
+                        ids.push(MessageId(m.id));
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn is_visible_message(&self, id: MessageId) -> Result<bool> {
+        if self.page.rows.iter().any(|r| r.id == id) {
+            return Ok(true);
+        }
+        if !self.query.threaded || self.expanded.is_empty() {
+            return Ok(false);
+        }
+        for summary in &self.page.rows {
+            if self.expanded.contains_key(&summary.id) {
+                let query = self.expanded_query(summary.id);
+                let children = self.archive()?.page(&query, 100)?;
+                let mut outlined = Vec::new();
+                self.outline_native_rows(summary.id, &children.rows, &mut outlined)?;
+                if outlined
+                    .iter()
+                    .any(|row| matches!(row, crate::native_list::NativeListRow::Message(m) if m.id == id.0))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_visible_branch(&self, group: MessageId, id: MessageId) -> Result<bool> {
+        if !self.query.threaded
+            || !self.expanded.contains_key(&group)
+            || !self.page.rows.iter().any(|r| r.id == group)
+        {
+            return Ok(false);
+        }
+        let query = self.expanded_query(group);
+        let children = self.archive()?.page(&query, 100)?;
+        let mut outlined = Vec::new();
+        self.outline_native_rows(group, &children.rows, &mut outlined)?;
+        Ok(outlined.iter().any(|row| {
+            matches!(
+                row,
+                crate::native_list::NativeListRow::Message(m)
+                    if m.group == group.0 && m.id == id.0 && m.branch
+            )
+        }))
+    }
+
+    fn compute_list_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut list_hash = std::hash::DefaultHasher::new();
+        format!("{:?}-{}", self.query, self.search).hash(&mut list_hash);
+        // Hash column visibility and order, but not pixel widths, so resizing a
+        // column does not reset the message list scroll position on commit.
+        for column in &self.preferences.columns.0 {
+            (column.field as u8, column.visible).hash(&mut list_hash);
+        }
+        let mut expanded: Vec<_> = self
+            .expanded
+            .iter()
+            .map(|(id, cursor)| (id.0, cursor.as_ref().map(|cursor| cursor.id.0)))
+            .collect();
+        expanded.sort_unstable();
+        expanded.hash(&mut list_hash);
+        self.collapsed_branches.hash(&mut list_hash);
+        format!("{:016x}", list_hash.finish())
+    }
+
+    fn push_list_slot(&mut self) -> Result<()> {
+        let Some(slot) = &self.list_slot else {
+            return Ok(());
+        };
+        if !self.list_dirty {
+            return Ok(());
+        }
+        let rows = if self.list_reverse_only && !self.query.threaded {
+            let prev = slot.read();
+            if prev.rows.len() == self.page.rows.len() {
+                let mut reversed = prev.rows.clone();
+                reversed.reverse();
+                reversed
+            } else {
+                self.build_native_list_rows()?
+            }
+        } else {
+            self.build_native_list_rows()?
+        };
+        self.list_version = self.list_version.wrapping_add(1);
+        slot.replace(crate::native_list::NativeListData {
+            revision: self.list_version,
+            key: self.compute_list_key(),
+            rows,
+            threaded: self.query.threaded,
+            date_ascending: self.is_date_ascending(),
+            scroll_to_row: self.scroll_to_row,
+            scroll_seq: self.scroll_seq,
+        });
+        self.list_dirty = false;
+        self.list_reverse_only = false;
+        Ok(())
+    }
+
+    fn build_native_list_rows(&self) -> Result<Vec<crate::native_list::NativeListRow>> {
+        let mut rows = Vec::with_capacity(self.page.rows.len());
+        for summary in &self.page.rows {
+            let expanded = self.query.threaded && self.expanded.contains_key(&summary.id);
+            rows.push(crate::native_list::NativeListRow::Message(
+                crate::native_list::NativeMessageRow {
+                    id: summary.id.0,
+                    sender: summary.sender.clone().into(),
+                    subject: summary.subject.clone().into(),
+                    recipients: summary.recipients.clone().into(),
+                    date: summary.date,
+                    unread: summary.unread,
+                    starred: summary.starred,
+                    attachments: summary.attachments,
+                    checked: self.checked.contains(&summary.id),
+                    thread_count: summary.thread_count,
+                    depth: 0,
+                    group: summary.id.0,
+                    branch: false,
+                    expanded,
+                },
+            ));
+            if expanded {
+                let query = self.expanded_query(summary.id);
+                let children = self.archive()?.page(&query, 100)?;
+                if children.next.is_some() || query.before.is_some() {
+                    rows.push(crate::native_list::NativeListRow::ThreadPager {
+                        id: summary.id.0,
+                        thread_more: children.next.is_some(),
+                        thread_cursor: query.before.as_ref().map_or(0, |cursor| cursor.id.0),
+                    });
+                }
+                self.outline_native_rows(summary.id, &children.rows, &mut rows)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn compute_related_key(&self) -> String {
+        format!(
+            "{:x}-{:x}-{:?}-{}-{}",
+            self.anchor.map_or(0, |id| id.0),
+            self.related_before.as_ref().map_or(0, |cursor| cursor.id.0),
+            self.related_sort,
+            u8::from(self.related_ascending),
+            u8::from(self.relationship == Relationship::Thread),
+        )
+    }
+
+    fn is_related_date_ascending(&self) -> bool {
+        self.related_sort == SortField::Date && self.related_ascending
+    }
+
+    fn push_related_slot(&mut self, related: Option<&moonmail_core::RelatedPage>) {
+        let Some(slot) = &self.related_slot else {
+            return;
+        };
+        let key = self.compute_related_key();
+        let loaded = related.is_some();
+        if !self.related_dirty && self.related_slot_key == key && self.related_slot_loaded == loaded
+        {
+            return;
+        }
+        let date_ascending = self.is_related_date_ascending();
+        let to_row = |summary: &moonmail_core::MailSummary| {
+            crate::native_list::NativeListRow::Message(crate::native_list::NativeMessageRow {
+                id: summary.id.0,
+                sender: summary.sender.clone().into(),
+                subject: summary.subject.clone().into(),
+                recipients: summary.recipients.clone().into(),
+                date: summary.date,
+                unread: summary.unread,
+                starred: summary.starred,
+                attachments: summary.attachments,
+                checked: false,
+                thread_count: summary.thread_count,
+                depth: 0,
+                group: summary.id.0,
+                branch: false,
+                expanded: false,
+            })
+        };
+        let rows = if let Some(page) = related {
+            let mut out = Vec::with_capacity(page.rows.len() + 1);
+            if date_ascending {
+                out.extend(page.rows.iter().map(to_row));
+                out.push(to_row(&page.anchor));
+            } else {
+                out.push(to_row(&page.anchor));
+                out.extend(page.rows.iter().map(to_row));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.related_version = self.related_version.wrapping_add(1);
+        slot.replace(crate::native_list::NativeListData {
+            revision: self.related_version,
+            key: key.clone(),
+            rows,
+            threaded: false,
+            date_ascending,
+            scroll_to_row: None,
+            scroll_seq: 0,
+        });
+        self.related_slot_key = key;
+        self.related_slot_loaded = loaded;
+        self.related_dirty = false;
     }
 
     pub(super) fn push_sync_slice(&self) {
@@ -409,6 +810,33 @@ impl Mail {
             .as_ref()
             .and_then(|archive| archive.data_version().ok());
         let result = handle.write_high_labeled(label, op)?;
+        if !matches!(
+            label,
+            "record_attachments"
+                | "cache_reply_headers"
+                | "save_draft"
+                | "discard_draft"
+                | "save_draft_attachments"
+                | "save_identity"
+                | "delete_identity"
+                | "save_search"
+                | "delete_search"
+                | "set_search_partition"
+                | "save_keyword_rule"
+                | "delete_keyword_rule"
+                | "folder_sync"
+                | "set_mute_archives"
+                | "expire_request"
+                | "settle_request"
+                | "deny_agent_request"
+                | "settle_agent_send"
+                | "settle_protected_send"
+                | "save_unsubscribe_draft"
+                | "reindex"
+        ) {
+            self.related_cache.invalidate();
+            self.related_dirty = true;
+        }
         let after_gen = handle.generation();
         if before_dv == Some(self.outside.version)
             && after_gen == before_gen + 1
@@ -491,8 +919,9 @@ impl Mail {
             self.ensure_prepared_search()?;
         }
         let start = std::time::Instant::now();
-        self.page = self.archive()?.page(&self.query, 75)?;
+        self.page = fetch_page(self.archive()?, &self.query, self.page_size)?;
         crate::perf::reader("refresh.page", start);
+        self.mark_list_dirty();
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
@@ -513,7 +942,7 @@ impl Mail {
                 generation: self.search_generation,
                 predicate,
                 query: self.query.clone(),
-                limit: 75,
+                limit: self.page_size,
                 retarget_reader,
             };
             if worker.search(request) {
@@ -633,6 +1062,8 @@ impl Mail {
                     match result {
                         Ok((page, scope)) => {
                             self.page = page;
+                            self.mark_list_dirty();
+                            self.scroll_to_edge();
                             self.apply_search_scope(scope);
                             self.expanded
                                 .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
@@ -767,16 +1198,17 @@ impl Mail {
         anchor: bool,
         laps: &mut crate::perf::Laps,
     ) -> Result<()> {
+        let mut was_unread = false;
         if self.preferences.mark_read && !self.archive()?.has_pending_move(id)? {
-            let was_unread = self
+            was_unread = self
                 .archive()?
                 .live_summary(id)?
                 .is_some_and(|summary| summary.unread);
-            self.write_high("select_mark_read", move |archive| {
-                archive.set_flag(id, "seen", true)
-            })?;
-            self.flush_messages(&[id])?;
             if was_unread {
+                self.write_high("select_mark_read", move |archive| {
+                    archive.set_flag(id, "seen", true)
+                })?;
+                self.flush_messages(&[id])?;
                 // Shown at once; the background recount confirms it.
                 self.counted_read(id);
             }
@@ -846,7 +1278,19 @@ impl Mail {
                     }
                     self.anchor = Some(id);
                 }
-                return self.refresh();
+                if was_unread && (self.query.filter == ViewFilter::Unread || self.query.threaded) {
+                    return self.refresh();
+                }
+                if was_unread {
+                    if let Some(row) = self.page.rows.iter_mut().find(|row| row.id == id) {
+                        row.unread = false;
+                        self.mark_list_dirty();
+                    }
+                    self.request_related();
+                    return self.count_scope();
+                }
+                self.request_related();
+                return Ok(());
             }
             tracing::warn!("reader worker stopped; loading inline");
             self.reader_worker = None;
@@ -915,33 +1359,54 @@ impl Mail {
         self.plain_url.clear();
     }
 
+    #[cfg(any(test, feature = "capture"))]
     fn snapshot(&self) -> Result<serde_json::Value> {
+        self.snapshot_with_related(self.related_page()?)
+    }
+
+    fn snapshot_with_related(
+        &self,
+        mut related: Option<moonmail_core::RelatedPage>,
+    ) -> Result<serde_json::Value> {
         let mut laps = crate::perf::Laps::new("snapshot");
         let archive = self.archive()?;
         let outbox = archive.outbox_view(self.outbox_before, 50, self.outbox_show_history)?;
         laps.lap("outbox");
-        let related = self.related_page()?;
-        laps.lap("related");
         let mailboxes = self.sidebar_mailboxes()?;
         laps.lap("mailboxes");
-        use std::hash::{Hash, Hasher};
-        let mut list_hash = std::hash::DefaultHasher::new();
-        format!("{:?}-{}", self.query, self.search).hash(&mut list_hash);
-        // Hash column visibility and order, but not pixel widths, so resizing a
-        // column does not reset the message list scroll position on commit.
-        for column in &self.preferences.columns.0 {
-            (column.field as u8, column.visible).hash(&mut list_hash);
+        let list_key = self.compute_list_key();
+        let native_list = self.list_slot.is_some() && !self.scrambled;
+        let native_related = self.related_slot.is_some() && !self.scrambled;
+        let rows = if native_list {
+            Vec::new()
+        } else if self.scrambled && self.list_slot.is_some() {
+            self.listing_bounded(Some(200))?
+        } else {
+            self.listing()?
+        };
+        let related_count = related.as_ref().map_or(0, |page| page.rows.len() + 1);
+        let related_loading = related.is_none() && self.anchor.is_some();
+        let related_more = related.as_ref().is_some_and(|page| page.next.is_some());
+        if self.scrambled
+            && self.related_slot.is_some()
+            && let Some(page) = &mut related
+            && page.rows.len() > 200
+        {
+            if self.is_related_date_ascending() {
+                let start = page.rows.len() - 200;
+                page.rows.drain(0..start);
+            } else {
+                page.rows.truncate(200);
+            }
         }
-        let mut expanded: Vec<_> = self
-            .expanded
-            .iter()
-            .map(|(id, cursor)| (id.0, cursor.as_ref().map(|cursor| cursor.id.0)))
-            .collect();
-        expanded.sort_unstable();
-        expanded.hash(&mut list_hash);
-        self.collapsed_branches.hash(&mut list_hash);
+        let related_payload = if native_related { None } else { related };
+        let (more, previous) = if self.is_date_ascending() {
+            (self.query.before.is_some(), self.page.next.is_some())
+        } else {
+            (self.page.next.is_some(), self.query.before.is_some())
+        };
         let mut snapshot = json!({
-            "rows":self.listing()?,"more":self.page.next.is_some(),"previous":self.query.before.is_some(),"mailboxes":mailboxes,
+            "rows":rows,"more":more,"previous":previous,"mailboxes":mailboxes,
             "folder_tree":crate::navigation::folders(&mailboxes),
             "sort":self.query.sort,"ascending":self.query.ascending,"threaded":self.query.threaded,
             "page_count":self.page.rows.len(),
@@ -949,12 +1414,12 @@ impl Mail {
             "move_operations":archive.move_operations()?,
             "unresolved_operations":archive.unresolved_move_count()? + archive.unresolved_folder_count()? + archive.unresolved_keyword_count()? + archive.unresolved_remote_count()?,
             "selected_moving":self.selected.as_ref().map(|detail|archive.has_pending_move(detail.summary.id)).transpose()?.unwrap_or(false),
-            "list_key":format!("{:016x}",list_hash.finish()),"anchor":self.anchor,
+            "list_key":list_key,"anchor":self.anchor,
             "selected":self.selected.as_ref().map(|detail| {
                 let effective = self.security.view(detail);
                 let has_html = effective.as_ref().unwrap_or(detail).html.is_some();
                 json!({"summary":detail.summary,"html":has_html})
-            }),"related":related,
+            }),"related":related_payload,
             "mailbox":self.query.mailbox,"search":self.search,"draft":self.draft,"outbox":outbox.rows,
             "drafts":archive.drafts(self.draft_before.as_ref(),50)?,"draft_count":archive.draft_count()?,
             "attachments":self.attachments,"attachment_message":self.attachment_message,
@@ -979,6 +1444,15 @@ impl Mail {
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
         snapshot["google_oauth_packaged"] = json!(moonmail_network::has_packaged_google_client());
+        snapshot["native_list"] = json!(native_list);
+        snapshot["list_version"] = json!(self.list_version);
+        snapshot["native_related"] = json!(native_related);
+        snapshot["related_version"] = json!(self.related_version);
+        snapshot["related_count"] = json!(related_count);
+        snapshot["related_loading"] = json!(related_loading);
+        snapshot["related_more"] = json!(related_more);
+        snapshot["scroll_to_row"] = json!(self.scroll_to_row);
+        snapshot["scroll_seq"] = json!(self.scroll_seq);
         snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
         snapshot["scrambled"] = json!(self.scrambled);
         snapshot["account"] = json!(self.query.account);
@@ -1138,6 +1612,7 @@ impl Mail {
         snapshot["identity_new_id"] = json!(self.identity_new_id);
         snapshot["related_sort"] = json!(self.related_sort);
         snapshot["related_ascending"] = json!(self.related_ascending);
+        snapshot["related_previous"] = json!(self.related_before.is_some());
         snapshot["related_thread"] = json!(self.relationship == Relationship::Thread);
         snapshot["related_key"] = json!(format!(
             "{:x}-{:x}-{:?}-{}",
@@ -1151,8 +1626,22 @@ impl Mail {
     }
 
     fn listing(&self) -> Result<Vec<serde_json::Value>> {
+        self.listing_bounded(None)
+    }
+
+    fn listing_bounded(&self, limit: Option<usize>) -> Result<Vec<serde_json::Value>> {
         let mut rows = Vec::new();
-        for summary in &self.page.rows {
+        let slice = match limit {
+            Some(max) if self.page.rows.len() > max => {
+                if self.is_date_ascending() {
+                    &self.page.rows[self.page.rows.len() - max..]
+                } else {
+                    &self.page.rows[..max]
+                }
+            },
+            _ => &self.page.rows[..],
+        };
+        for summary in slice {
             let expanded = self.query.threaded && self.expanded.contains_key(&summary.id);
             let mut row = serde_json::to_value(summary)?;
             row["expanded"] = json!(expanded);
@@ -1187,7 +1676,10 @@ impl Mail {
         let mut laps = crate::perf::Laps::new("publish");
         self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         self.push_sync_slice();
-        let snapshot = self.snapshot()?;
+        self.push_list_slot()?;
+        let related = self.related_page()?;
+        self.push_related_slot(related.as_ref());
+        let snapshot = self.snapshot_with_related(related)?;
         laps.lap("snapshot");
         host.publish_json(&snapshot);
         laps.lap("publish_json");
@@ -1357,6 +1849,7 @@ impl Mail {
                 self.draft = self.archive()?.draft(&id)?;
             }
         }
+        let had_checked = !self.checked.is_empty();
         if matches!(
             action.as_str(),
             "folder" | "filter" | "next" | "previous" | "first" | "sort" | "threaded" | "expand"
@@ -1494,11 +1987,7 @@ impl Mail {
                         .filter(|id| *id > 0)
                         .context("Choose a visible message")? as u64,
                 );
-                if !self
-                    .listing()?
-                    .iter()
-                    .any(|row| row["id"].as_u64() == Some(id.0))
-                {
+                if !self.is_visible_message(id)? {
                     bail!("Choose a visible message");
                 }
                 if !self.checked.remove(&id) {
@@ -1507,8 +1996,12 @@ impl Mail {
                     }
                     self.checked.insert(id);
                 }
+                self.mark_list_dirty();
             },
-            "clear_selection" => self.checked.clear(),
+            "clear_selection" => {
+                self.checked.clear();
+                self.mark_list_dirty();
+            },
             "archive_messages" | "trash_messages" | "move_messages" | "choose_move"
             | "choose_copy" | "copy_messages" => {
                 let ids = self.move_selection();
@@ -1691,6 +2184,7 @@ impl Mail {
                     self.workers.clear_focus();
                 }
                 self.set_search(String::new(), None, false)?;
+                self.scroll_to_edge();
                 if self.selected.as_ref().is_some_and(|detail| {
                     !self.page.rows.iter().any(|row| row.id == detail.summary.id)
                 }) {
@@ -1714,12 +2208,14 @@ impl Mail {
                     _ => ViewFilter::All,
                 };
                 self.refresh()?;
+                self.scroll_to_edge();
                 self.retarget_reader();
             },
             "search" => {
                 // A search from a view with no mail list (Outbox, Drafts,
                 // People…) searches All Messages; see docs/guide.md.
                 self.set_search(text("value"), None, text("scope") == "all")?;
+                self.scroll_to_edge();
             },
             "search_save" | "search_open" | "search_delete" => {
                 self.handle_search(&action, &message)?;
@@ -1736,6 +2232,7 @@ impl Mail {
                 self.expanded.clear();
                 self.query.before = None;
                 self.refresh()?;
+                self.scroll_to_edge();
             },
             "sort" => {
                 let sort = match text("field").as_str() {
@@ -1743,14 +2240,50 @@ impl Mail {
                     "subject" => SortField::Subject,
                     _ => SortField::Date,
                 };
-                self.query.ascending = if sort == self.query.sort {
+                let same_field = sort == self.query.sort;
+                let full_in_memory = self.page.next.is_none() && self.query.before.is_none();
+                self.query.ascending = if same_field {
                     !self.query.ascending
                 } else {
                     sort != SortField::Date
                 };
                 self.query.sort = sort;
                 self.query.before = None;
-                self.refresh()?;
+                self.preferences.sort = self.query.sort;
+                self.preferences.sort_ascending = self.query.ascending;
+                let _ = self.preferences.save(&self.root);
+                if full_in_memory && same_field {
+                    self.page.rows.reverse();
+                    std::mem::swap(&mut self.page.first, &mut self.page.last);
+                    self.list_dirty = true;
+                    self.list_reverse_only = !self.query.threaded && !had_checked;
+                } else if full_in_memory && !self.query.threaded {
+                    let ascending = self.query.ascending;
+                    self.page.rows.sort_by(|a, b| {
+                        let base = match sort {
+                            SortField::Date => a.date.cmp(&b.date),
+                            SortField::Sender => cmp_nocase(&a.sender, &b.sender),
+                            SortField::Subject => cmp_nocase(&a.subject, &b.subject),
+                        }
+                        .then_with(|| a.id.cmp(&b.id));
+                        if ascending { base } else { base.reverse() }
+                    });
+                    let cursor_for = |row: &moonmail_core::MailSummary| PageCursor {
+                        date: row.date,
+                        id: row.id,
+                        text: match sort {
+                            SortField::Date => String::new(),
+                            SortField::Sender => row.sender.clone(),
+                            SortField::Subject => row.subject.clone(),
+                        },
+                    };
+                    self.page.first = self.page.rows.first().map(cursor_for);
+                    self.page.last = self.page.rows.last().map(cursor_for);
+                    self.mark_list_dirty();
+                } else {
+                    self.refresh()?;
+                }
+                self.scroll_to_edge();
             },
             "threaded" => {
                 self.query.threaded = !self.query.threaded;
@@ -1760,6 +2293,7 @@ impl Mail {
                 self.collapsed_branches.clear();
                 self.expanded.clear();
                 self.refresh()?;
+                self.scroll_to_edge();
             },
             "expand" => {
                 if let Some(id) = message
@@ -1778,6 +2312,7 @@ impl Mail {
                         self.ensure_prepared_search()?;
                         self.expanded.insert(id, None);
                     }
+                    self.mark_list_dirty();
                 }
             },
             "thread_branch" => {
@@ -1794,17 +2329,19 @@ impl Mail {
                         .context("Missing branch")? as u64,
                 );
                 anyhow::ensure!(
-                    self.listing()?.iter().any(|row| row["group"] == group.0
-                        && row["id"] == id.0
-                        && row["branch"] == true),
+                    self.has_visible_branch(group, id)?,
                     "This thread branch is no longer visible"
                 );
                 if !self.collapsed_branches.remove(&(group, id)) {
                     self.collapsed_branches.insert((group, id));
                 }
                 self.checked.clear();
+                self.mark_list_dirty();
             },
-            "thread_first" | "thread_next" => self.handle_thread_page(&action, &message)?,
+            "thread_first" | "thread_next" => {
+                self.handle_thread_page(&action, &message)?;
+                self.mark_list_dirty();
+            },
             "columns_edit" => {
                 anyhow::ensure!(
                     text("base") == serde_json::to_string(&self.preferences.columns)?,
@@ -1881,6 +2418,9 @@ impl Mail {
                         .get("threaded")
                         .and_then(Data::as_bool)
                         .unwrap_or(false),
+                    sort: self.preferences.sort,
+                    sort_ascending: self.preferences.sort_ascending,
+                    related_ascending: self.preferences.related_ascending,
                     mark_read: message
                         .get("mark_read")
                         .and_then(Data::as_bool)
@@ -2152,6 +2692,9 @@ impl Mail {
         self.preferences = crate::fonts::Preferences::load(&self.root)?;
 
         self.query.threaded = self.preferences.threaded;
+        self.query.sort = self.preferences.sort;
+        self.query.ascending = self.preferences.sort_ascending;
+        self.related_ascending = self.preferences.related_ascending;
         self.index = Some(crate::local::open_index_with_writer(&self.root, &handle)?);
         self.boxes.styles = crate::mailbox_styles::Styles::load(&self.root)?;
         self.draft = archive.latest_draft()?;
@@ -2172,9 +2715,10 @@ impl Mail {
                 .tempdir_in(&self.root)?,
         );
         self.refresh()?;
-        if let Some(row) = self.page.rows.first() {
-            self.select(row.id, true)?;
+        if let Some(id) = self.newest_row().map(|row| row.id) {
+            self.select(id, true)?;
         }
+        self.scroll_to_edge();
         self.record_history();
         if let Err(error) = self.prewarm_calendar() {
             self.error = format!("Could not restore calendar source: {error:#}");
@@ -2280,6 +2824,18 @@ impl Native for Mail {
             self.error = format!("{error:#}");
         }
         laps.lap("handle");
+        // Give the dedicated Correspondence worker a brief rendezvous (up to 15 ms)
+        // so fast indexed queries land on the very first rendered frame.
+        if self.related_cache.has_pending()
+            && let Some(worker) = &self.background
+        {
+            worker.wait_related(
+                self.related_cache.pending_generation(),
+                std::time::Duration::from_millis(15),
+            );
+            let _ = self.poll_background();
+        }
+        laps.lap("related rendezvous");
         let defer_close = window == Some("close")
             && self.security.protecting()
             && matches!(action_name.as_str(), "queue" | "queue_only");
@@ -2558,6 +3114,8 @@ impl Native for Mail {
                     self.last_calendar_mail_publish = Some(std::time::Instant::now());
                 }
                 let start = std::time::Instant::now();
+                self.related_cache.invalidate();
+                self.related_dirty = true;
                 let refreshed = self.refresh();
                 crate::perf::ui("tick.refresh", start);
                 if let Err(error) = refreshed.and_then(|()| self.publish(host)) {
