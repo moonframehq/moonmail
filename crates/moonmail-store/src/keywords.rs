@@ -9,6 +9,7 @@ use {
 #[derive(Debug, Serialize)]
 pub struct KeywordOperation {
     pub id: i64,
+    pub account: String,
     pub gmail: bool,
     pub mailbox: String,
     pub epoch: u32,
@@ -147,21 +148,21 @@ impl Archive {
 
     /// Keyset-page unresolved operations, including blocked diagnostics.
     pub fn keyword_operations(&self, account: &str, after: i64) -> Result<Vec<KeywordOperation>> {
-        let mut statement=self.connection.prepare("SELECT f.id,b.name,f.epoch,f.uid,f.keyword,f.value,f.state,f.detail,f.gmail FROM keyword_operations f JOIN mailboxes b ON b.id=f.mailbox_id WHERE b.account=?1 AND f.id>?2 ORDER BY f.id LIMIT 100")?;
+        let mut statement=self.connection.prepare("SELECT f.id,b.account,b.name,f.epoch,f.uid,f.keyword,f.value,f.state,f.detail,f.gmail FROM keyword_operations f JOIN mailboxes b ON b.id=f.mailbox_id WHERE b.account=?1 AND f.id>?2 ORDER BY f.id LIMIT 100")?;
         Ok(statement
-            .query_map(params![account, after], |r| {
-                Ok(KeywordOperation {
-                    id: r.get(0)?,
-                    gmail: r.get(8)?,
-                    mailbox: r.get(1)?,
-                    epoch: r.get(2)?,
-                    uid: r.get(3)?,
-                    keyword: r.get(4)?,
-                    value: r.get(5)?,
-                    state: r.get(6)?,
-                    detail: r.get(7)?,
-                })
-            })?
+            .query_map(params![account, after], keyword_operation_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to 100 unresolved keyword operations across all accounts, blocked first.
+    pub fn all_keyword_operations(&self) -> Result<Vec<KeywordOperation>> {
+        let mut statement = self.connection.prepare(
+            "SELECT f.id,b.account,b.name,f.epoch,f.uid,f.keyword,f.value,f.state,f.detail,f.gmail
+             FROM keyword_operations f JOIN mailboxes b ON b.id=f.mailbox_id
+             ORDER BY f.state!='blocked',f.id DESC LIMIT 100",
+        )?;
+        Ok(statement
+            .query_map([], keyword_operation_row)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -198,6 +199,21 @@ impl Archive {
         }
         Ok(())
     }
+}
+
+fn keyword_operation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KeywordOperation> {
+    Ok(KeywordOperation {
+        id: r.get(0)?,
+        account: r.get(1)?,
+        mailbox: r.get(2)?,
+        epoch: r.get(3)?,
+        uid: r.get(4)?,
+        keyword: r.get(5)?,
+        value: r.get(6)?,
+        state: r.get(7)?,
+        detail: r.get(8)?,
+        gmail: r.get(9)?,
+    })
 }
 
 /// Shared by explicit bulk edits and atomic folder-entry rules. Caller owns the

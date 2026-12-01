@@ -6,7 +6,7 @@ local function build(props)
 		ui.text { "Automatic partitions", class = "title" },
 		ui.text { mail.partition_name or "Open partitions from a saved search", weight = "semibold" },
 		ui.text { "Groups cover the entire saved query, including nested sources. Counts are distinct messages, not thread rows. A message can belong to multiple groups; empty values are omitted.", tone = "muted" },
-		ui.row { ui.button { label = "Saved searches", small = true, msg = "searches" }, ui.button { label = "Back to mail", small = true, msg = "mail" } },
+		ui.row { ui.button { label = "Back to mail", small = true, msg = "mail" } },
 	}
 	local choices = {}
 	for _, field in { { "sender", "Sender address" }, { "recipient", "To / Cc address" }, { "keyword", "Keyword" }, { "none", "No partitions" } } do

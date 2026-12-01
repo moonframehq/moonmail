@@ -1537,6 +1537,7 @@ impl Mail {
         }
         snapshot["deletion_folders"] = json!(deletion_folders);
         snapshot["folder_operations"] = json!(archive.folder_operations()?);
+        snapshot["all_keyword_operations"] = json!(archive.all_keyword_operations()?);
         laps.lap("operations");
         let saved_searches = archive.saved_searches()?;
         self.keyword_snapshot(&mut snapshot)?;

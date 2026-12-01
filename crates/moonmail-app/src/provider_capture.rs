@@ -78,7 +78,7 @@ impl Mail {
                 })
             })?;
         }
-        if matches!(view, "searches" | "search-results") {
+        if view == "search-results" {
             while mail.index_pending()? {}
             for (name, source) in [
                 ("Unread mail", "is:unread"),

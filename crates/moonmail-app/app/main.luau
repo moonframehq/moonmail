@@ -37,6 +37,7 @@ local mailbox_views = use "mailbox-views"
 local mail_toolbar = use "mail-toolbar"
 local toolbar_editor = use "toolbar-editor"
 local security_notice = use "security-notice"
+local mail_operations = use "mail-operations"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To" }
 local COLUMN_DEFAULTS = { sender = 220, date = 156, recipients = 220 }
@@ -377,18 +378,16 @@ local function rail_btn(icon, tip, selected, msg)
 end
 
 local function mail_activity_bar(pane, mail, total_unread)
+	local active = if pane == "calendars" or pane == "people" or pane == "operations" or pane == "settings" then pane else "mail"
 	return activity_bar {
-		selected = pane,
+		selected = active,
 		items = {
 			{ id = "mail", icon = "mails", tooltip = "Mail", count = total_unread, msg = "mail" },
 			{ id = "calendars", icon = "calendar", tooltip = "Calendars", msg = "calendars" },
-			{ id = "drafts", icon = "file-text", tooltip = "Drafts", count = mail.draft_count or 0, msg = "drafts" },
-			{ id = "outbox", icon = "send", tooltip = "Outbox", count = mail.outbox_pending_count or 0, msg = "outbox" },
-			{ id = "searches", icon = "search", tooltip = "Saved searches", msg = "searches" },
+			{ id = "people", icon = "users", tooltip = "Contacts", msg = "people" },
 			{ id = "operations", icon = "list-checks", tooltip = "Mail operations", count = mail.unresolved_operations or 0, msg = "operations" },
 		},
 		bottom = {
-			{ id = "people", icon = "users", tooltip = "People you write to most", msg = "people" },
 			{ id = "settings", icon = "settings", tooltip = "Settings", msg = "settings" },
 		},
 	}
@@ -404,12 +403,6 @@ end
 -- A count from the provider's capped scope counts: "10000+" past the cap.
 local function scope_number(count, more)
 	return tostring(count or 0) .. (if more then "+" else "")
-end
-
--- MailMate's search bar Save: name the current search as a smart mailbox.
-local function search_save(mail, layout)
-	if (mail.search or "") == "" or mail.active_saved_search then return nil end
-	return layout_button { layout = layout, label = "Save", variant = "default", tooltip = "Save this search as a smart mailbox", msg = "save-search" }
 end
 
 local folder_icons = { INBOX = "inbox", Inbox = "inbox", Sent = "send", ["Sent Mail"] = "send", Archive = "archive", Drafts = "file-text", Junk = "ban", Spam = "ban", Trash = "trash-2" }
@@ -774,7 +767,6 @@ return mod {
 			{ label = "Sync", msg = { action = "sync" }, to = "provider:mail", shortcut = "secondary-r" },
 			{ label = "Stop Sync", msg = { action = "cancel_sync" }, to = "provider:mail" },
 			"-",
-			{ label = "Saved Searches…", msg = "searches" },
 			{ label = "Mailing Lists", msg = "lists" },
 			{ label = "Manage Folders…", msg = "folders" },
 			{ label = "Tags & Keywords…", msg = "tags" },
@@ -854,15 +846,14 @@ return mod {
 		elseif msg == "outbox" then
 			state.pane = "outbox"
 			return state, { { to = "provider:mail", msg = { action = "outbox_open" } } }
-		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "searches" or msg == "folders" then
+		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "folders" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } } }
 		elseif msg == "lists" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } }, { to = "provider:mail", msg = { action = "mailing_lists" } } }
 		elseif msg == "mailbox-style" then state.pane = msg
-		elseif msg == "save-search" then
-			state.pane = "searches"; state.search_name = state.query or ""; state.search_sources = {}
+		elseif msg == "ops-clear-checked" then state.ops_checked = {}
 		elseif msg == "people" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } }, { to = "provider:mail", msg = { action = "people" } } }
@@ -972,6 +963,11 @@ return mod {
 				if state.calendar_width ~= w or state.calendar_height ~= h then
 					state.calendar_width = w; state.calendar_height = h
 				end
+			elseif msg.ops_measure then
+				local w = math.floor(msg.width or 0)
+				if w > 0 and state.ops_table_width ~= w then
+					state.ops_table_width = w
+				end
 			elseif msg.calendar_mode then
 				state.calendar_pending = { mode = msg.calendar_mode, revision = msg.revision or "" }
 				return state, { { to = "provider:calendar", msg = { action = "calendar_jump", mode = msg.calendar_mode } } }
@@ -996,12 +992,30 @@ return mod {
 			elseif msg.msg == "folder-value" then state.folder_value = msg.value
 			elseif msg.msg == "chooser-query" then state.chooser_query = msg.value; state.chooser_index = 1
 			elseif msg.chooser_step then state.chooser_index = math.clamp((state.chooser_index or 1) + msg.chooser_step, 1, math.max(msg.count or 0, 1))
-			elseif msg.msg == "search-name" then state.search_name = msg.value
-			elseif msg.search_source then
-				state.search_sources = state.search_sources or {}
-				local found = table.find(state.search_sources, msg.search_source)
-				if found then table.remove(state.search_sources, found) else table.insert(state.search_sources, msg.search_source) end
-			elseif msg.clear_search_sources then state.search_sources = {}
+			elseif msg.ops_select then state.ops_selected = msg.ops_select
+			elseif msg.ops_filter then state.ops_filter = msg.ops_filter
+			elseif msg.ops_sort then
+				if (state.ops_sort or "severity") == msg.ops_sort then
+					state.ops_asc = not (state.ops_asc ~= false)
+				else
+					state.ops_sort = msg.ops_sort; state.ops_asc = true
+				end
+			elseif msg.msg == "ops-query" then state.ops_query = msg.value
+			elseif msg.ops_toggle then
+				state.ops_checked = state.ops_checked or {}
+				state.ops_checked[msg.ops_toggle] = if state.ops_checked[msg.ops_toggle] then nil else true
+			elseif msg.ops_toggle_all then
+				state.ops_checked = state.ops_checked or {}
+				for _, key in msg.ops_toggle_all do
+					state.ops_checked[key] = if msg.value then true else nil
+				end
+			elseif msg.ops_bulk_cancel then
+				state.ops_checked = {}
+				local cmds = {}
+				for _, item in msg.ops_bulk_cancel do
+					table.insert(cmds, { to = "provider:mail", msg = item })
+				end
+				return state, cmds
 			elseif msg.edit_identity then state.identity_edit = table.clone(msg.edit_identity)
 			elseif msg.identity_field and state.identity_edit then state.identity_edit[msg.identity_field] = msg.value
 			elseif msg.attach_draft then
@@ -1021,8 +1035,8 @@ return mod {
 				if msg.action == "partition_choose" then state.pane = "mail" end
 				if msg.action == "choose_move" or msg.action == "choose_copy" then state.pane = "mail" end
 				if msg.action == "search_open" then
-					state.pane = if msg.edit then "searches" else "mail"
-					state.query = msg.source or ""; state.search_name = msg.name or ""; state.search_sources = table.clone(msg.sources or {})
+					state.pane = "mail"
+					state.query = msg.source or ""
 				end
 				if msg.action == "outbox_sent" then state.pane = "mail" end
 				if msg.action == "reader_images" or msg.action == "reader_remote_images" then state.rich = true end
@@ -1116,7 +1130,10 @@ return mod {
 		for _, saved in mail.saved_searches or {} do
 			if saved.id == mail.active_saved_search then title = saved.name .. (if mail.partition_value then " · " .. mail.partition_value else "") end
 		end
-		if outgoing then title = "Outbox" end
+		if outgoing then title = "Outbox"
+		elseif state.pane == "operations" then title = "Mail Operations"
+		elseif state.pane == "drafts" then title = "Drafts"
+		elseif state.pane == "people" then title = "Contacts" end
 		local layout = (mail.preferences or {}).layout or "mail"
 		local row_height = (mail.preferences or {}).folder_row_height or 20
 		local label_class = if layout == "mailmate" then "sidebar-label" else "sidebar-label-mail"
@@ -1151,7 +1168,6 @@ return mod {
 			table.insert(sidebar, mailbox_row(layout, row_height, "Unread", "mail", "accent", nil, nil, state.pane == "mail" and nav_mail.filter == "unread", { action = "filter", value = "unread" }))
 			table.insert(sidebar, mailbox_row(layout, row_height, "Flagged", "flag", "#f59e0b", "#f28b35", nil, state.pane == "mail" and nav_mail.filter == "starred", { action = "filter", value = "starred" }))
 			table.insert(sidebar, mailbox_row(layout, row_height, "Mailing Lists", "list", "muted-foreground", nil, nil, state.pane == "lists", "lists"))
-			table.insert(sidebar, mailbox_row(layout, row_height, "Saved Searches", "search", "muted-foreground", nil, #(mail.saved_searches or {}), state.pane == "searches", "searches"))
 			if #(mail.smart_mailboxes or {}) > 0 then
 				table.insert(sidebar, ui.text { "Smart Mailboxes", class = label_class })
 				for _, smart in mail.smart_mailboxes do
@@ -1247,39 +1263,7 @@ return mod {
 			end
 			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 		elseif state.pane == "operations" then
-			local items = { ui.text { "Mail operations", class = "title" },
-				ui.text { "Queued moves survive restart. Sync processes up to 100 per run. Uncertain moves are never automatically repeated.", class = "muted" },
-				ui.text { tostring(mail.unresolved_operations or 0) .. " unresolved · showing up to 100 records per group, unresolved first", class = "muted" },
-				ui.row { lbtn(layout, { label = "Sync now", variant = "primary", icon = "refresh-cw", disabled = mail.busy or mail.demo, msg = { action = "sync" }, to = "provider:mail" }), lbtn(layout, { label = "Tags & keyword recovery", msg = "tags" }), lbtn(layout, { label = "Back to mail", msg = "mail" }) },
-			}
-			for _, item in mail.remote_operations or {} do
-				table.insert(items, ui.row { align = "center", ui.text { item.kind .. (if item.subject and item.subject ~= "" then " · " .. item.subject else "") .. " · " .. item.account .. " · " .. item.mailbox .. (if item.uid > 0 then " · UID " .. tostring(item.uid) else "") .. " · " .. item.state },
-					if item.kind == "Draft upload" then lbtn(layout, { label = "I checked Drafts for this copy — retry", disabled = mail.busy, msg = { action = "retry_draft_upload", message_id = item.message_id }, to = "provider:mail" }) else nil,
-					if item.kind == "Delete" and item.state == "stale" then action(layout, "Dismiss changed UIDVALIDITY", "expunge_dismiss", { id = item.id }) else nil,
-					if item.kind == "Delete" and (item.state == "unknown" or item.state == "unsupported") then action(layout, "Retry verified UID", "expunge_retry", { id = item.id }) else nil,
-				})
-			end
-			for _, item in mail.move_operations or {} do
-				table.insert(items, ui.column { padding = "normal", gap = "small",
-					ui.text { item.subject, weight = "semibold" },
-					ui.text { (if item.kind == "copy" then "Copy · " else "Move · ") .. item.account .. " · " .. item.source .. " → " .. item.destination },
-					ui.text { item.state .. (if item.detail ~= "" then " · " .. item.detail else " · Waiting for Sync"), tone = if item.state == "unknown" or item.state == "failed" then "accent" else "muted" },
-					if item.state == "queued" or item.state == "failed" then action(layout, "Cancel", "cancel_move", { id = item.id }, { variant = "ghost" }) else nil,
-					if item.state == "unknown" then action(layout, "I checked both folders — dismiss", "dismiss_move", { id = item.id }) else nil,
-				})
-			end
-			for _, item in mail.folder_operations or {} do
-				local change = item.change
-				table.insert(items, ui.column { padding = "normal", gap = "small",
-					ui.text { "Folder " .. change.kind .. " · " .. item.account, weight = "semibold" },
-					ui.text { if change.kind == "rename" then change.source .. " → " .. change.destination else change.name },
-					ui.text { item.state .. " · " .. (if item.detail ~= "" then item.detail else "Waiting for Sync"), tone = if item.state == "unknown" or item.state == "failed" then "accent" else "muted" },
-					if item.state == "queued" or item.state == "failed" then action(layout, "Cancel folder change", "folder_cancel", { id = item.id }, { variant = "ghost" }) else nil,
-					if item.state == "unknown" then action(layout, "I inspected the folder outcome — dismiss", "folder_dismiss", { id = item.id }) else nil,
-				})
-			end
-			if #(mail.remote_operations or {}) == 0 and #(mail.move_operations or {}) == 0 and #(mail.folder_operations or {}) == 0 then table.insert(items, ui.text { "No transfer or folder operations yet. Keyword edits are shown in Tags.", tone = "muted" }) end
-			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
+			reader = mail_operations { mail = mail, state = state, row_height = math.max(24, ROW) }
 		elseif outgoing then
 			local preview = mail.outbox_reader or {}
 			local item
@@ -1384,31 +1368,6 @@ return mod {
 				} else ui.column { grow = true, padding = "large", align = "center", justify = "center", ui.text { "No one yet: people appear once you have written to them and they have written back", tone = "muted" } },
 				ui.row { class = "mail-table-footer", height = 30, shrink = false, align = "center", ui.text { "Ranked by messages exchanged both ways · Junk and Trash ignored · click a person to see your mail with them", size = "small", tone = "muted" } },
 			}
-		elseif state.pane == "searches" then
-			local items = { ui.text { "Saved searches", class = "title" },
-				ui.text { "Search fields: subject:, body:, from:, to:, cc:, account:, in:, keyword:, tag:, sender-address:, recipient-address:, is:unread/read/starred, after:YYYY-MM-DD, before:YYYY-MM-DD.", tone = "muted" },
-				ui.text { 'Use uppercase AND, OR, NOT and parentheses. Adjacent terms mean AND. Double quotes keep phrases together. Dates use UTC midnight; after is inclusive, before exclusive.', tone = "muted" },
-				ui.text { "Current query: " .. (mail.search or ""), weight = "semibold" },
-				ui.input { id = "saved-search-name", value = state.search_name or "", placeholder = "Name this query", change = "search-name" },
-				ui.row { action(layout, "Save query", "search_save", { name = state.search_name or "", sources = state.search_sources or {} }, { variant = "primary" }), lbtn(layout, { label = "Back to mail", msg = "mail" }) },
-				ui.text { "Saving the same name replaces its query and sources. Selected sources are combined with OR, then filtered by this query. No sources means all mail.", tone = "muted" },
-				ui.row { align = "center", ui.text { tostring(#(state.search_sources or {})) .. " sources selected for saving", tone = "muted" }, lbtn(layout, { label = "Clear sources", variant = "ghost", msg = { clear_search_sources = true } }) },
-			}
-			for _, saved in mail.saved_searches or {} do
-				local source_names = {}
-				for _, id in saved.sources or {} do
-					for _, source in mail.saved_searches or {} do if source.id == id then table.insert(source_names, source.name) end end
-				end
-				table.insert(items, ui.row { padding = "normal", shrink = false, align = "center",
-					ui.column { grow = true, ui.text { saved.name, weight = "semibold", truncate = true }, ui.text { saved.source, tone = "muted", truncate = true }, ui.text { "Sources: " .. (if #source_names == 0 then "All mail" else table.concat(source_names, " OR ")), tone = "muted", truncate = true } },
-					lbtn(layout, { label = if table.find(state.search_sources or {}, saved.id) then "Source ✓" else "Use source", variant = if table.find(state.search_sources or {}, saved.id) then "accent" else "default", msg = { search_source = saved.id } }),
-					lbtn(layout, { label = "Open", msg = { action = "search_open", id = saved.id, source = saved.source, name = saved.name, sources = saved.sources } }),
-					lbtn(layout, { label = "Partitions", msg = { action = "partition_open", id = saved.id } }),
-					lbtn(layout, { label = "Edit", msg = { action = "search_open", id = saved.id, source = saved.source, name = saved.name, sources = saved.sources, edit = true } }),
-					action(layout, "Remove", "search_delete", { id = saved.id }, { variant = "danger" }),
-				})
-			end
-			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 		elseif state.pane == "identities" then
 			reader = identities_view(state, mail, layout)
 		else
@@ -1466,7 +1425,9 @@ return mod {
 		local scope_unread = scope.unread or 0
 		if not outgoing then count = scope.total or 0 end
 		local count_label = if outgoing then tostring(count) else scope_number(scope.total, scope.total_more)
-		local count_summary = if outgoing then count_label .. (if count == 1 then " message" else " messages") else count_label .. (if mail.threaded then (if count == 1 then " thread" else " threads") elseif count == 1 then " message" else " messages") .. (if scope_unread > 0 then " · " .. scope_number(scope_unread, scope.unread_more) .. " unread" else "")
+		local count_summary = if state.pane == "operations" then tostring(mail.unresolved_operations or 0) .. " unresolved"
+			elseif outgoing then count_label .. (if count == 1 then " message" else " messages")
+			else count_label .. (if mail.threaded then (if count == 1 then " thread" else " threads") elseif count == 1 then " message" else " messages") .. (if scope_unread > 0 then " · " .. scope_number(scope_unread, scope.unread_more) .. " unread" else "")
 		-- Panes own one inset border each. Split handles still resize, but
 		-- their overlay hairlines would double borders and disappear behind WebKit.
 		local position = (mail.preferences or {}).list_position or "automatic"
@@ -1708,16 +1669,16 @@ return mod {
 						if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 					},
 					ui.spacer {},
-					search_field("mail-search-box", 210, 28, "Search messages", state), search_save(mail, layout),
+					search_field("mail-search-box", 210, 28, "Search messages", state),
 					flat_tool("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 					ui.mount "feedback",
 				},
 				alerts,
 				ui.row { grow = true, gap = "none",
 					ui.column { width = 44, shrink = false, align = "center", class = "rail-compact",
-						rail_btn("mails", "Mail", state.pane == "mail" or state.pane == "drafts" or state.pane == "outbox" or state.pane == "searches" or state.pane == "organize", "mail"),
+						rail_btn("mails", "Mail", state.pane ~= "calendars" and state.pane ~= "people" and state.pane ~= "operations" and state.pane ~= "settings", "mail"),
 						rail_btn("calendar", "Calendars", state.pane == "calendars", "calendars"),
-						rail_btn("users", "People you write to most", state.pane == "people", "people"),
+						rail_btn("users", "Contacts", state.pane == "people", "people"),
 						rail_btn("list-checks", "Mail operations", state.pane == "operations", "operations"),
 						ui.spacer {},
 						rail_btn("settings", "Settings · ⌘,", state.pane == "settings", "settings"),
@@ -1757,7 +1718,7 @@ return mod {
 								if mail.demo then ui.text { "Demo", class = "muted" } else nil,
 								ui.spacer {},
 								mail_toolbar { mail = mail, sync = sync, layout = "moonmail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing, sync_hovered = state.sync_hovered == true },
-								search_field("mail-search-sq", 185, 30, "Search", state), search_save(mail, layout),
+								search_field("mail-search-sq", 185, 30, "Search", state),
 								sq_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open, "muted-foreground"),
 								ui.mount "feedback",
 							},
@@ -1796,7 +1757,7 @@ return mod {
 								},
 								ui.spacer {},
 								mail_toolbar { mail = mail, sync = sync, layout = "mail", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing, sync_hovered = state.sync_hovered == true },
-								search_field("mail-search-pill", 190, 32, "Search", state), search_save(mail, layout),
+								search_field("mail-search-pill", 190, 32, "Search", state),
 								circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
 								ui.mount "feedback",
 							},
