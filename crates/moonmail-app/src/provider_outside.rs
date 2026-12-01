@@ -338,8 +338,8 @@ impl Mail {
             "selected": self.selected.as_ref().map(|detail| &detail.summary),
             "related": self.related_page()?.map(|page| json!({
                 "mode": self.relationship, "anchor": related_row(&page.anchor),
-                "rows": page.rows.iter().map(related_row).collect::<Vec<_>>(),
-                "more": page.next.is_some()
+                "rows": page.rows.iter().take(200).map(related_row).collect::<Vec<_>>(),
+                "more": page.next.is_some() || page.rows.len() > 200
             })),
             "checked": self.checked.iter().collect::<Vec<_>>(),
             "draft": self.draft,
