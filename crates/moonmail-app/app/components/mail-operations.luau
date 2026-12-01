@@ -1,6 +1,10 @@
 -- Mail Operations: mail-listing-style table (one row = one operation) paired
 -- with a right-hand inspector pane for failure details and safe recovery.
 
+local layout_button = use "layout-button"
+local layout_segmented = use "layout-segmented"
+local layout_search = use "layout-search"
+
 local SEVERITY = {
 	failed = 0,
 	unknown = 1,
@@ -275,6 +279,7 @@ end
 local function build(props)
 	local mail = props.mail or {}
 	local state = props.state or {}
+	local layout = props.layout or (mail.preferences or {}).layout or "mail"
 	local row_height = props.row_height or 24
 	local all_rows = collect_operations(mail)
 
@@ -353,17 +358,6 @@ local function build(props)
 		selected_op = filtered[1]
 	end
 
-	local function filter_tab(id, label, count)
-		local active = filter == id
-		return ui.row {
-			height = 24, shrink = false, align = "center", gap = "small",
-			class = if active then "ops-seg-btn ops-seg-btn-active" else "ops-seg-btn",
-			msg = { ops_filter = id },
-			ui.text { label, size = "small", weight = if active then "semibold" else "normal" },
-			ui.text { tostring(count), size = "small", tone = if active then "accent" else "muted" },
-		}
-	end
-
 	local table_w = state.ops_table_width or 820
 	local show_route = table_w >= 580
 	local show_account = table_w >= 740
@@ -372,29 +366,45 @@ local function build(props)
 	local account_w = if table_w >= 860 then 148 else 124
 	local status_w = if table_w >= 720 then 100 else 88
 
-	local top_bar = ui.row { height = 40, shrink = false, align = "center", class = "ops-bar",
-		ui.row { shrink = false, align = "center", class = "ops-seg",
-			filter_tab("all", "All", #all_rows),
-			filter_tab("attention", "Needs attention", attention_count),
-			filter_tab("queued", "Queued", queued_count),
-			filter_tab("done", "Done", done_count),
+	local top_bar = ui.row { height = if layout == "mailmate" then 40 else 44, shrink = false, align = "center", class = if layout == "moonmail" then "ops-bar-moonmail" else "ops-bar",
+		layout_segmented {
+			layout = layout,
+			selected = filter,
+			options = {
+				{ id = "all", label = "All", count = #all_rows, msg = { ops_filter = "all" } },
+				{ id = "attention", label = "Needs attention", count = attention_count, msg = { ops_filter = "attention" } },
+				{ id = "queued", label = "Queued", count = queued_count, msg = { ops_filter = "queued" } },
+				{ id = "done", label = "Done", count = done_count, msg = { ops_filter = "done" } },
+			},
 		},
 		if show_account then ui.text { tostring(attention_count) .. " need attention · " .. tostring(queued_count) .. " queued", size = "small", tone = "muted" } else nil,
 		ui.spacer {},
-		ui.button { label = if queued_count > 0 then "Sync now (" .. tostring(queued_count) .. ")" else "Sync now", icon = "refresh-cw", small = true, variant = if queued_count > 0 then "primary" else nil, disabled = mail.busy or mail.demo, msg = { action = "sync" }, to = "provider:mail" },
-		ui.button { label = "Tags…", small = true, variant = "ghost", msg = "tags" },
-		ui.row { width = if show_account then 185 else 140, height = 28, shrink = false, align = "center", class = "mail-search-box",
-			ui.icon { name = "search", style = { font_size = 13, color = "muted-foreground" } },
-			ui.input { id = "ops-filter-input", class = "mail-search-input", grow = true, value = state.ops_query or "", placeholder = "Filter operations…", change = "ops-query" },
+		layout_button {
+			layout = layout,
+			label = if queued_count > 0 then "Sync now (" .. tostring(queued_count) .. ")" else "Sync now",
+			icon = "refresh-cw",
+			variant = if queued_count > 0 then "primary" else "default",
+			disabled = mail.busy or mail.demo,
+			msg = { action = "sync" },
+			to = "provider:mail",
+		},
+		layout_button { layout = layout, label = "Tags…", variant = "ghost", msg = "tags" },
+		layout_search {
+			layout = layout,
+			id = "ops-filter-input",
+			width = if show_account then 185 else 140,
+			value = state.ops_query or "",
+			placeholder = "Filter operations…",
+			change = "ops-query",
 		},
 	}
 
 	local bulk_bar = if #checked_msgs > 0 then
-		ui.row { height = 30, shrink = false, align = "center", class = "ops-bulk-bar",
+		ui.row { height = 34, shrink = false, align = "center", class = "ops-bulk-bar",
 			ui.text { tostring(#checked_msgs) .. (if #checked_msgs == 1 then " operation checked" else " operations checked"), size = "small", tone = "accent", weight = "semibold" },
 			ui.spacer {},
-			ui.button { label = "Cancel selected (" .. tostring(#checked_msgs) .. ")", small = true, msg = { ops_bulk_cancel = checked_msgs } },
-			ui.button { label = "Clear selection", small = true, variant = "ghost", msg = "ops-clear-checked" },
+			layout_button { layout = layout, compact = true, variant = "danger", label = "Cancel selected (" .. tostring(#checked_msgs) .. ")", msg = { ops_bulk_cancel = checked_msgs } },
+			layout_button { layout = layout, compact = true, variant = "ghost", label = "Clear selection", msg = "ops-clear-checked" },
 		}
 	else nil
 
@@ -482,10 +492,15 @@ local function build(props)
 		end
 		local action_buttons = {}
 		for _, act in selected_op.actions do
-			table.insert(action_buttons, ui.button {
+			local variant = if act.primary then "primary"
+				elseif act.danger then "danger"
+				elseif act.warn then "warn"
+				else "default"
+			table.insert(action_buttons, layout_button {
+				layout = layout,
+				compact = true,
 				label = act.label,
-				small = true,
-				variant = if act.primary then "primary" else nil,
+				variant = variant,
 				disabled = act.disabled == true,
 				msg = act.msg,
 				to = act.to,

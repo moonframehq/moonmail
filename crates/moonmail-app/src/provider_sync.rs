@@ -512,10 +512,20 @@ mod tests {
         mail.initialize()?;
         let mut workspace = super::super::tests::ui_workspace()?;
 
-        for (layout_name, expected_class) in [
-            ("mail", "mm-btn-mail"),
-            ("mailmate", "mm-btn-mailmate"),
-            ("moonmail", "mm-btn-moonmail"),
+        for (layout_name, expected_btn, expected_seg, expected_search) in [
+            ("mail", "mm-btn-mail", "mm-seg-mail", "mail-search-pill"),
+            (
+                "mailmate",
+                "mm-btn-mailmate",
+                "mm-seg-mailmate",
+                "mail-search-box",
+            ),
+            (
+                "moonmail",
+                "mm-btn-moonmail",
+                "mm-seg-moonmail",
+                "mail-search-sq",
+            ),
         ] {
             mail.handle(data(json!({"action":"layout","value":layout_name})))?;
             let mut snapshot = mail.snapshot()?;
@@ -529,9 +539,37 @@ mod tests {
                 shell.view().context("No shell view")?.snapshot().tree
             );
             assert!(
-                tree.contains(expected_class),
-                "layout {layout_name} should render {expected_class}"
+                tree.contains(expected_btn),
+                "layout {layout_name} should render {expected_btn}"
             );
+
+            // Switch to Mail Operations and verify the segment bar, Sync now
+            // button, and Filter operations field all adapt to the layout.
+            workspace.send("shell", "shell", "operations".into());
+            let ops_diag = workspace.shell().view_diagnostics("shell");
+            anyhow::ensure!(ops_diag.is_empty(), "{layout_name} ops: {ops_diag:?}");
+            let ops_tree = format!(
+                "{:?}",
+                workspace
+                    .shell()
+                    .view()
+                    .context("No ops view")?
+                    .snapshot()
+                    .tree
+            );
+            assert!(
+                ops_tree.contains(expected_btn),
+                "operations {layout_name} should render {expected_btn}"
+            );
+            assert!(
+                ops_tree.contains(expected_seg),
+                "operations {layout_name} should render {expected_seg}"
+            );
+            assert!(
+                ops_tree.contains(expected_search),
+                "operations {layout_name} should render {expected_search}"
+            );
+            workspace.send("shell", "shell", "mail".into());
         }
         Ok(())
     }
