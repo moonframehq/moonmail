@@ -31,6 +31,8 @@ pub(super) struct ReaderView {
     unsubscribe: Option<(MessageId, Receiver<std::result::Result<u16, String>>)>,
     unsubscribe_status: String,
     inspecting: Option<(MessageId, Receiver<Inspection>)>,
+    safety_copied: bool,
+    safety_copy_error: String,
 }
 
 impl Default for ReaderView {
@@ -44,6 +46,8 @@ impl Default for ReaderView {
             unsubscribe: None,
             unsubscribe_status: String::new(),
             inspecting: None,
+            safety_copied: false,
+            safety_copy_error: String::new(),
         }
     }
 }
@@ -64,6 +68,31 @@ impl ReaderView {
 
     pub(super) fn set_notice(&mut self, notice: impl Into<String>) {
         self.notice = notice.into();
+    }
+
+    pub(super) fn message(&self) -> &ReaderMessage {
+        &self.message
+    }
+
+    pub(super) fn safety_copied(&self) -> bool {
+        self.safety_copied
+    }
+
+    pub(super) fn safety_copy_error(&self) -> &str {
+        &self.safety_copy_error
+    }
+
+    pub(super) fn set_safety_copy_result(&mut self, result: std::result::Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.safety_copied = true;
+                self.safety_copy_error.clear();
+            },
+            Err(error) => {
+                self.safety_copied = false;
+                self.safety_copy_error = error;
+            },
+        }
     }
 }
 
@@ -87,22 +116,45 @@ impl Mail {
     pub(super) fn inspect_message(&mut self, detail: &MailDetail, raw: Result<Arc<[u8]>>) {
         let id = detail.summary.id;
         self.view.inspecting = None;
-        let prepared = (|| -> Result<(Arc<[u8]>, bool, bool)> {
+        struct PreparedInspect {
+            raw: Arc<[u8]>,
+            outgoing: bool,
+            cid: bool,
+            trusted_auth: Vec<String>,
+        }
+        let prepared = (|| -> Result<PreparedInspect> {
             let raw = raw?;
-            let outgoing = self.archive()?.in_outgoing_mailbox(id)?;
+            let archive = self.archive()?;
+            let outgoing = archive.in_outgoing_mailbox(id)?;
+            let trusted_auth = archive
+                .message_account(id)
+                .ok()
+                .map(|account| reader_message::trusted_auth_domains(&self.root, &account))
+                .unwrap_or_default();
             let cid = detail
                 .html
                 .as_deref()
                 .is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
-            Ok((raw, outgoing, cid))
+            Ok(PreparedInspect {
+                raw,
+                outgoing,
+                cid,
+                trusted_auth,
+            })
         })();
         self.view.reply = None;
-        let (raw, outgoing, cid) = match prepared {
+        let PreparedInspect {
+            raw,
+            outgoing,
+            cid,
+            trusted_auth,
+        } = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return self.apply_inspection(id, Err(format!("{error:#}"))),
         };
         if self.background.is_none() || raw.len() <= INLINE_INSPECT {
-            let result = reader_message::read(&raw, outgoing, cid).map_err(|e| format!("{e:#}"));
+            let result = reader_message::read(&raw, outgoing, cid, &trusted_auth)
+                .map_err(|e| format!("{e:#}"));
             return self.apply_inspection(id, result);
         }
         // The body is already in the reader; files and extra headers follow.
@@ -115,8 +167,8 @@ impl Mail {
             .name("moonmail-inspect".into())
             .spawn(move || {
                 let start = std::time::Instant::now();
-                let result =
-                    reader_message::read(&raw, outgoing, cid).map_err(|e| format!("{e:#}"));
+                let result = reader_message::read(&raw, outgoing, cid, &trusted_auth)
+                    .map_err(|e| format!("{e:#}"));
                 crate::perf::record("worker.inspect", start);
                 let _ = send.send(result);
             });

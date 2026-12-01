@@ -5,6 +5,7 @@ mod keywords;
 mod mail;
 mod mime;
 mod predicate;
+mod safety;
 mod search;
 
 pub use {
@@ -17,5 +18,9 @@ pub use {
     },
     mime::{MailboxAddress, MimeParser, ParsedMessage, ReplyAddresses, ReplyHeaders},
     predicate::{MailPredicate, TextField, TextTerm},
+    safety::{
+        HopChip, HopTransport, MessageSafety, RawSafetyHeader, RouteHop, SafetyCheck, SafetyGroup,
+        SafetyPill, SafetyVerdict,
+    },
     search::{IndexChange, MessageId, SearchDocument, SearchIndex, SearchQuery},
 };

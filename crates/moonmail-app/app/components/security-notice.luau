@@ -18,6 +18,8 @@ local function build(props)
 	return ui.row { class = "reader-notice", height = 32, shrink = false, align = "center",
 		ui.icon { name = icon, size = "small", tone = tone },
 		ui.text { label, size = "small", tone = tone, truncate = true, tooltip = label }, ui.spacer {},
+		layout_button { layout = layout, compact = true, variant = "ghost", label = "Safety…", tooltip = "Inspect DMARC, DKIM, SPF, route gates & signature details",
+			msg = "open", to = "message-safety" },
 		if security.can_decrypt then layout_button { layout = layout, compact = true, variant = "accent", label = "Decrypt", tooltip = "Decrypt in memory only; nothing is saved or indexed",
 			msg = { action = "reader_decrypt", message = selected.summary.id } } else nil,
 	}

@@ -75,6 +75,8 @@ mod reader_view;
 mod relationships;
 #[path = "provider_rules.rs"]
 mod rules;
+#[path = "provider_safety.rs"]
+mod safety;
 #[path = "provider_search.rs"]
 mod search;
 #[path = "provider_security.rs"]
@@ -1582,6 +1584,7 @@ impl Mail {
         self.reader_view_snapshot(&mut snapshot);
         laps.lap("reader view");
         snapshot["security"] = self.security.snapshot();
+        snapshot["safety"] = self.safety_snapshot();
         snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
         snapshot["draft_protections"] = self.security.drafts_snapshot();
         snapshot["thread_warnings"] = json!(
@@ -2535,6 +2538,7 @@ impl Mail {
             "reader_zoom" | "reader_source" | "reader_unsubscribe" => {
                 self.handle_reader_view(&action, &message)?
             },
+            "copy_safety_report" => self.copy_safety_report()?,
             "reader_decrypt" | "draft_protection" => self.handle_security(&action, &message)?,
             "related_first" | "related_next" | "related_sort" | "related_mode" => {
                 self.handle_relationship(&action, &message)?
