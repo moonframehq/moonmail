@@ -519,7 +519,7 @@ mod tests {
         ] {
             mail.handle(data(json!({"action":"layout","value":layout_name})))?;
             let mut snapshot = mail.snapshot()?;
-            snapshot["search"] = json!("from:alice");
+            snapshot["more"] = json!(true);
             workspace.set_host("mail", data(snapshot));
             let shell = workspace.shell();
             let diagnostics = shell.view_diagnostics("shell");

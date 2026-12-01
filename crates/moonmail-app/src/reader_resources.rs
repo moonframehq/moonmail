@@ -1,6 +1,7 @@
 use {
     anyhow::{Context, Result, anyhow},
     base64::{Engine, engine::general_purpose::STANDARD},
+    kuchikiki::traits::TendrilSink as _,
     moonmail_core::MimeAttachments,
     serde::Serialize,
     std::{
@@ -10,10 +11,17 @@ use {
     },
 };
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DeceptiveLink {
+    pub visible: String,
+    pub target: String,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct ReaderLinks {
     pub items: Vec<String>,
     pub truncated: bool,
+    pub deceptive: Vec<DeceptiveLink>,
     #[serde(skip)]
     pub image_urls: Vec<String>,
 }
@@ -80,6 +88,11 @@ pub fn links(text: &str, html: Option<&str>) -> Result<ReaderLinks> {
             .lock()
             .map_err(|_| anyhow!("Reader link collection failed"))?
             .truncated |= end < html.len();
+        let deceptive = collect_deceptive_links(&html[..end]);
+        result
+            .lock()
+            .map_err(|_| anyhow!("Reader link collection failed"))?
+            .deceptive = deceptive;
     }
     let end = text.floor_char_boundary(MAX_SCAN.min(text.len()));
     let mut links = result
@@ -92,6 +105,85 @@ pub fn links(text: &str, html: Option<&str>) -> Result<ReaderLinks> {
     }
     links.truncated |= end < text.len();
     Ok(links.clone())
+}
+
+fn normalized_link_host(host: &str) -> String {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+fn visible_url_host(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https")
+    {
+        return url.host_str().map(str::to_ascii_lowercase);
+    }
+    // Bare domain text like `paypal.com/verify` or `www.bank.example`.
+    let candidate = trimmed.split(['/', '?', '#']).next().unwrap_or_default();
+    if !candidate.contains('.') || candidate.contains('@') {
+        return None;
+    }
+    let labels: Vec<&str> = candidate.split('.').collect();
+    let tld = labels.last()?;
+    if labels.len() < 2
+        || tld.len() < 2
+        || !tld.chars().all(|c| c.is_ascii_alphabetic())
+        || !labels
+            .iter()
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return None;
+    }
+    Some(candidate.to_ascii_lowercase())
+}
+
+/// Detect HTML `<a>` elements whose visible text looks like a URL/domain on a
+/// different host (modulo leading `www.`) than the actual `href` target.
+fn collect_deceptive_links(html: &str) -> Vec<DeceptiveLink> {
+    const MAX_DECEPTIVE: usize = 16;
+    let document = kuchikiki::parse_html().one(html).document_node;
+    let Ok(anchors) = document.select("a[href]") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for anchor in anchors {
+        if found.len() >= MAX_DECEPTIVE {
+            break;
+        }
+        let attrs = anchor.attributes.borrow();
+        let Some(href) = attrs.get("href") else {
+            continue;
+        };
+        let Some(target) = external_url(href) else {
+            continue;
+        };
+        let Ok(target_url) = url::Url::parse(&target) else {
+            continue;
+        };
+        let Some(target_host) = target_url.host_str() else {
+            continue;
+        };
+        let visible = anchor.as_node().text_contents();
+        let visible = visible.trim();
+        let Some(claimed_host) = visible_url_host(visible) else {
+            continue;
+        };
+        if normalized_link_host(&claimed_host) != normalized_link_host(target_host) {
+            let key = (claimed_host, target.clone());
+            if seen.insert(key) {
+                found.push(DeceptiveLink {
+                    visible: visible.to_string(),
+                    target,
+                });
+            }
+        }
+    }
+    found
 }
 
 #[derive(Default)]

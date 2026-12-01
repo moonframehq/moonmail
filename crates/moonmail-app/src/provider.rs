@@ -77,6 +77,8 @@ mod reader_view;
 mod relationships;
 #[path = "provider_rules.rs"]
 mod rules;
+#[path = "provider_safety.rs"]
+mod safety;
 #[path = "provider_search.rs"]
 mod search;
 #[path = "provider_security.rs"]
@@ -1594,6 +1596,7 @@ impl Mail {
         self.reader_view_snapshot(&mut snapshot);
         laps.lap("reader view");
         snapshot["security"] = self.security.snapshot();
+        snapshot["safety"] = self.safety_snapshot();
         snapshot["draft_protection"] = self.security.draft_snapshot(self.draft.as_ref());
         snapshot["draft_protections"] = self.security.drafts_snapshot();
         snapshot["thread_warnings"] = json!(
@@ -2416,8 +2419,15 @@ impl Mail {
             },
             "list_position" => {
                 let mut settings = self.preferences.clone();
-                settings.list_position = serde_json::from_value(json!(text("value")))?;
+                let value = text("value");
+                let position = if value == "toggle" {
+                    settings.list_position.toggle(settings.layout)
+                } else {
+                    crate::layout::ListPosition::parse(&value)?
+                };
+                settings.list_position = position;
                 settings.save(&self.root)?;
+                self.status = position.status_label(settings.layout);
                 self.preferences = settings;
             },
             "layout" => {
@@ -2485,7 +2495,10 @@ impl Mail {
                         "" => self.preferences.app_icon,
                         name => crate::app_icon::AppIcon::parse(name)?,
                     },
-                    list_position: self.preferences.list_position,
+                    list_position: match text("list_position").as_str() {
+                        "" => self.preferences.list_position,
+                        name => crate::layout::ListPosition::parse(name)?,
+                    },
                     layout: match text("layout").as_str() {
                         "" => self.preferences.layout,
                         name => crate::layout::Layout::parse(name)?,
@@ -2573,6 +2586,7 @@ impl Mail {
             "reader_zoom" | "reader_source" | "reader_unsubscribe" => {
                 self.handle_reader_view(&action, &message)?
             },
+            "copy_safety_report" => self.copy_safety_report()?,
             "reader_decrypt" | "draft_protection" => self.handle_security(&action, &message)?,
             "related_first" | "related_next" | "related_sort" | "related_mode" => {
                 self.handle_relationship(&action, &message)?

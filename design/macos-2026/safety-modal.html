@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Moonmail · Message Safety &amp; Route Modal</title>
+    <link rel="stylesheet" href="safety-modal.css" />
+    <script src="safety-modal.js" defer></script>
+  </head>
+  <body>
+    <header class="presentation">
+      <div class="brand">
+        <span class="moon"></span> moonmail
+        <span class="edition">DESIGN STUDY / MESSAGE SAFETY</span>
+      </div>
+      <div class="intro">
+        <div>
+          <h1>Trust you can actually inspect.</h1>
+          <p>
+            DMARC, DKIM, SPF, ARC, TLS transit, and every host gate a message
+            crossed — clear green/red verdicts up front, raw proof one click
+            away.
+          </p>
+        </div>
+        <button
+          id="theme"
+          class="theme-button"
+          aria-label="Switch to dark appearance"
+        >
+          Dark appearance
+        </button>
+      </div>
+
+      <div class="controls-bar">
+        <nav class="direction-nav" aria-label="Modal design directions">
+          <button class="active" data-direction="sheet">
+            01 <b>Inspector Sheet</b><span>Recommended</span>
+          </button>
+          <button data-direction="split">
+            02 <b>Scorecard + Route Map</b>
+          </button>
+          <button data-direction="popover">
+            03 <b>Anchored Popover</b>
+          </button>
+        </nav>
+
+        <div class="right-controls">
+          <div
+            class="scenario-switch"
+            role="group"
+            aria-label="Test email scenario"
+          >
+            <button class="active" data-scenario="safe">
+              <span class="dot pass"></span>Verified
+            </button>
+            <button data-scenario="warn">
+              <span class="dot warn"></span>Forwarded
+            </button>
+            <button data-scenario="danger">
+              <span class="dot fail"></span>Spoofed
+            </button>
+          </div>
+          <button id="pick" class="pick">
+            Choose this direction <span>↗</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="stage" aria-label="Interactive Moonmail safety modal">
+        <div id="canvas" class="canvas"></div>
+      </section>
+
+      <section class="design-notes">
+        <div>
+          <span id="note-number">01 / INSPECTOR SHEET</span>
+          <h2 id="note-title">Calm verdict first. Gates one tab over.</h2>
+          <p id="note-body">
+            A focused macOS sheet over the dimmed message. Top strip shows the
+            green/red verdict across DMARC, DKIM, SPF, TLS, and Identity; tabs
+            separate the checklist, the hop-by-hop route gates, and raw
+            authentication headers.
+          </p>
+        </div>
+        <div>
+          <span>WHAT IT VERIFIES</span>
+          <ul>
+            <li>
+              <b>Domain &amp; policy gates</b> — DMARC alignment + policy
+              (<code>p=reject</code>), DKIM signature, SPF IP match, ARC chain
+            </li>
+            <li>
+              <b>Routing &amp; host gates</b> — Every <code>Received</code> hop,
+              per-hop TLS/ESMTPS vs plaintext, rDNS vs HELO, trusted receiving
+              MX boundary
+            </li>
+            <li>
+              <b>Identity &amp; content</b> — <code>From</code> vs
+              <code>Return-Path</code> / <code>Reply-To</code>, lookalike
+              domains, S/MIME / PGP, deceptive links &amp; blocked trackers
+            </li>
+          </ul>
+        </div>
+        <div class="try">
+          <span>TRY THE MOCKUP</span>
+          <p>
+            Switch between <b>Verified</b>, <b>Forwarded</b>, and <b>Spoofed</b>
+            above to see green, amber, and red signals. Click checks, tabs, or
+            routing hops inside the modal, or click the safety badge in the
+            reader bar to close and reopen it.
+          </p>
+          <div class="legend">
+            <span><i class="dot pass"></i> Verified / Safe</span>
+            <span><i class="dot warn"></i> Caution / Relay</span>
+            <span><i class="dot fail"></i> Failed / Risk</span>
+          </div>
+        </div>
+      </section>
+
+      <footer>
+        <span
+          >Interactive design study · synthetic headers &amp; hops · no real
+          mail data</span
+        >
+        <span
+          >Use Annotate in Sheprd to pin feedback on any element, or click
+          Choose above.</span
+        >
+      </footer>
+      <div id="feedback" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>
