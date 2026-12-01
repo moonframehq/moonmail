@@ -48,6 +48,7 @@ pub fn default_for(layout: Layout) -> Vec<String> {
             "forward_message",
             SEPARATOR,
             "archive",
+            "junk",
             "trash",
             "move",
             SEPARATOR,
@@ -65,6 +66,7 @@ pub fn default_for(layout: Layout) -> Vec<String> {
             "forward_message",
             SEPARATOR,
             "archive",
+            "junk",
             "trash",
             "move",
             SEPARATOR,
@@ -81,6 +83,7 @@ pub fn default_for(layout: Layout) -> Vec<String> {
             "forward_message",
             SEPARATOR,
             "archive",
+            "junk",
             "trash",
             "move",
             SEPARATOR,
@@ -161,12 +164,14 @@ mod tests {
     #[test]
     fn edits_start_from_the_layout_default_and_reject_duplicates_and_stale_indexes() -> Result<()> {
         for layout in [Layout::Mail, Layout::MailMate, Layout::Moonmail] {
-            validate(&default_for(layout))?;
+            let defaults = default_for(layout);
+            validate(&defaults)?;
+            assert!(defaults.windows(2).any(|pair| pair == ["archive", "junk"]));
         }
-        let items = edit(None, Layout::Mail, "add", "junk", None)?.unwrap_or_default();
+        let items = edit(None, Layout::Mail, "add", "not_junk", None)?.unwrap_or_default();
         assert_eq!(items.first().map(String::as_str), Some("compose"));
-        assert_eq!(items.last().map(String::as_str), Some("junk"));
-        assert!(edit(Some(&items), Layout::Mail, "add", "junk", None).is_err());
+        assert_eq!(items.last().map(String::as_str), Some("not_junk"));
+        assert!(edit(Some(&items), Layout::Mail, "add", "not_junk", None).is_err());
         assert!(edit(Some(&items), Layout::Mail, "add", "rm -rf", None).is_err());
         let items = edit(Some(&items), Layout::Mail, "add", SEPARATOR, None)?.unwrap_or_default();
         let items = edit(Some(&items), Layout::Mail, "add", SEPARATOR, None)?.unwrap_or_default();

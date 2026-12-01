@@ -69,6 +69,32 @@ impl SqliteIndex {
         Ok(Self { connection })
     }
 
+    /// Bounded smart-mailbox lookup. None means this incoming original has
+    /// not reached the projection yet, including during a rebuild.
+    pub fn document_terms(&self, id: MessageId, terms: &[TextTerm]) -> Result<Option<Vec<usize>>> {
+        let db = self.connection.unchecked_transaction()?;
+        let id = sqlite_id(id)?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_documents WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let mut q = db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM documents_fts WHERE rowid=?1 AND documents_fts MATCH ?2)",
+        )?;
+        let mut hits = Vec::new();
+        for (index, term) in terms.iter().enumerate() {
+            if !term.value.trim().is_empty()
+                && q.query_row(params![id, term_expression(term)], |r| r.get::<_, bool>(0))?
+            {
+                hits.push(index);
+            }
+        }
+        Ok(Some(hits))
+    }
+
     /// For contract tests and explicitly labeled non-durable benchmarks.
     pub fn in_memory() -> Result<Self> {
         Self::initialize(Connection::open_in_memory()?)
@@ -152,21 +178,10 @@ impl SearchIndex for SqliteIndex {
                 "SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?1 ORDER BY rowid",
             )?;
             'terms: for (slot, term) in terms.iter().enumerate() {
-                let phrase = expression(&[&term.value]);
-                if phrase.is_empty() {
+                if term.value.trim().is_empty() {
                     continue;
                 }
-                let field = match term.field {
-                    TextField::Any => None,
-                    TextField::Subject => Some("subject"),
-                    TextField::Body => Some("body"),
-                    TextField::From => Some("from_addr"),
-                    TextField::To => Some("to_addr"),
-                    TextField::Cc => Some("cc_addr"),
-                    TextField::Filename => Some("filenames"),
-                };
-                let expression =
-                    field.map_or_else(|| phrase.clone(), |field| format!("{field} : {phrase}"));
+                let expression = term_expression(term);
                 let mut rows = query.query([expression])?;
                 while let Some(row) = rows.next()? {
                     let id: i64 = row.get(0)?;
@@ -264,6 +279,20 @@ impl SearchIndex for SqliteIndex {
         }
         Ok(())
     }
+}
+
+fn term_expression(term: &TextTerm) -> String {
+    let phrase = expression(&[&term.value]);
+    let field = match term.field {
+        TextField::Any => None,
+        TextField::Subject => Some("subject"),
+        TextField::Body => Some("body"),
+        TextField::From => Some("from_addr"),
+        TextField::To => Some("to_addr"),
+        TextField::Cc => Some("cc_addr"),
+        TextField::Filename => Some("filenames"),
+    };
+    field.map_or_else(|| phrase.clone(), |field| format!("{field} : {phrase}"))
 }
 
 fn expression(phrases: &[&str]) -> String {

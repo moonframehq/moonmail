@@ -41,10 +41,10 @@ pub(crate) fn apply<I: IncomingMail>(
                 },
                 KeywordOutcome::Unsupported => {
                     store.write_low("block_keyword", move |archive| {
-                        archive.block_keyword(op_id, "Server does not permit this tag operation")
+                        archive.reject_keyword(op_id, "Server does not permit this tag operation")
                     })?;
                     progress(format!(
-                        "Keyword {} is unsupported in {}; review Tags",
+                        "Server does not support keyword {} in {}",
                         op.keyword, op.mailbox
                     ));
                 },

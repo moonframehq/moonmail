@@ -62,6 +62,7 @@ impl IncomingMail for Server {
                     "INBOX" => Some(MailboxRole::Inbox),
                     "Conserves" => Some(MailboxRole::Archive),
                     "Corbeille" => Some(MailboxRole::Trash),
+                    "[Gmail]/Courrier indésirable" | "Junk" => Some(MailboxRole::Junk),
                     _ => None,
                 },
             })
@@ -563,6 +564,114 @@ fn changed_epoch_missing_destination_unsupported_and_cancelled_moves_never_mutat
         };
         assert_eq!(archive.move_operations()?[0].state, expected, "{scenario}");
         assert_eq!(server.folders["INBOX"], vec![1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn reports_reach_the_server_even_when_junk_keywords_are_unsupported() -> Result {
+    for (folder, custom) in [
+        ("[Gmail]/Courrier indésirable", false),
+        ("Junk", false),
+        ("Learn spam", true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let account = Account::fastmail("me@example.org")?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let mut server = Server::new();
+        server.folders.insert(folder.into(), vec![]);
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        let id = archive.page(&MailQuery::default(), 1)?.rows[0].id;
+        if custom {
+            let report = archive.mailbox(&account.email, folder)?;
+            archive.set_junk_report_folder(&account.email, Some(report))?;
+        }
+        assert_eq!(archive.set_junk(&[id], None, false, true)?.moved, 1);
+        assert!(archive.remote_image_policy(id)?.0);
+        drop(archive);
+        let mut archive = Archive::open(dir.path())?;
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert!(server.folders["INBOX"].is_empty());
+        assert_eq!(server.folders[folder], [101], "{folder}");
+        assert!(archive.keyword_operations(&account.email, 0)?.is_empty());
+        assert_eq!(server.moves, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn junk_correction_moves_sync_both_directions_without_keyword_support() -> Result {
+    let dir = tempfile::tempdir()?;
+    let account = Account::fastmail("me@example.org")?;
+    let mut archive = Archive::open(dir.path())?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut server = Server::new();
+    server.folders.insert("Junk".into(), vec![]);
+    synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+    let mut settings = archive.spamsieve_settings()?;
+    settings.enabled = true;
+    settings.train = true;
+    archive.configure_spamsieve(settings)?;
+
+    for (from, to, spam, uid) in [("INBOX", "Junk", true, 101), ("Junk", "INBOX", false, 201)] {
+        let source = archive.mailbox(&account.email, from)?;
+        let destination = archive.mailbox(&account.email, to)?;
+        let query = MailQuery {
+            mailbox: Some(source),
+            ..Default::default()
+        };
+        let id = archive.page(&query, 1)?.rows[0].id;
+        archive.queue_moves(&[id], Some(source), MoveTarget::Folder(destination))?;
+        let job = archive
+            .next_spamsieve_job()?
+            .ok_or("expected correction training")?;
+        assert_eq!(job.training, Some(spam));
+        archive.finish_spamsieve(job.id, None)?;
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert!(server.folders[from].is_empty());
+        assert_eq!(server.folders[to], [uid]);
+        assert!(archive.keyword_operations(&account.email, 0)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn reports_after_a_learning_folder_disappears_fall_back_to_junk_or_mark_in_place() -> Result {
+    for has_junk in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let account = Account::fastmail("me@example.org")?;
+        let mut archive = Archive::open(dir.path())?;
+        let blobs = FileBlobs::new(dir.path());
+        let mut server = Server::new();
+        server.folders.insert("Learn spam".into(), vec![]);
+        if has_junk {
+            server.folders.insert("Junk".into(), vec![]);
+        }
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        let learning = archive.mailbox(&account.email, "Learn spam")?;
+        archive.set_junk_report_folder(&account.email, Some(learning))?;
+        server.folders.remove("Learn spam");
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert!(archive.junk_report_folders()?.is_empty());
+        let id = archive.page(&MailQuery::default(), 1)?.rows[0].id;
+        let outcome = archive.set_junk(&[id], None, false, true)?;
+        assert_eq!(outcome.marked, 1);
+        assert_eq!(outcome.moved, usize::from(has_junk));
+        assert_eq!(outcome.unmoved, usize::from(!has_junk));
+        assert_eq!(archive.message_keywords(id)?, ["$junk"]);
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        if has_junk {
+            assert_eq!(server.folders["Junk"], [101]);
+        } else {
+            assert_eq!(server.folders["INBOX"], [1]);
+            assert!(
+                archive
+                    .keyword_operations(&account.email, 0)?
+                    .iter()
+                    .any(|op| op.state == "blocked")
+            );
+        }
     }
     Ok(())
 }

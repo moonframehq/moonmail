@@ -165,7 +165,15 @@ impl Client {
                             archive.acknowledge_keyword(op_id)
                         })?;
                     },
-                    Err(JmapError::Rejected | JmapError::NotFound) => {
+                    Err(JmapError::Rejected) => {
+                        store.write_low("reject_keyword", move |archive| {
+                            archive.reject_keyword(
+                                op_id,
+                                "The JMAP server rejected the keyword change",
+                            )
+                        })?;
+                    },
+                    Err(JmapError::NotFound) => {
                         store.write_low("block_keyword", move |archive| {
                             archive
                                 .block_keyword(op_id, "The JMAP server rejected the keyword change")

@@ -27,6 +27,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>launcher</string>
 <key>CFBundleIdentifier</key><string>dev.moonmail.launcher</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>NSAppleEventsUsageDescription</key><string>Moonmail uses SpamSieve to filter incoming mail and train on your Junk and Not Junk corrections.</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
