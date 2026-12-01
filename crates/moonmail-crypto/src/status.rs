@@ -35,6 +35,8 @@ pub enum Verdict {
     SignerMismatch,
     UnknownKey,
     Untrusted,
+    /// Intact and trusted, but it covers only one part of a larger message.
+    Partial,
     Valid,
 }
 
@@ -84,6 +86,9 @@ pub struct SecurityReport {
     pub decrypted: bool,
     /// Scoped notices, in outer-to-inner order, before signature verdicts are aggregated.
     pub part_labels: Vec<String>,
+    /// An encrypted part sits beside unencrypted body text, so it is not
+    /// opened: its plaintext could be hidden behind text the sender chose.
+    pub decryption_refused: bool,
     pub signature: Option<SignatureReport>,
     /// A protocol Moonmail cannot check, such as an unknown `multipart/signed`.
     pub unsupported: Option<String>,
@@ -120,7 +125,11 @@ impl SecurityReport {
         };
         let name = protocol.label();
         let mut parts = Vec::new();
-        if self.encrypted {
+        if self.decryption_refused {
+            parts.push(format!(
+                "Encrypted with {name}; not opened because the message mixes it with unencrypted text"
+            ));
+        } else if self.encrypted {
             parts.push(if self.decrypted {
                 format!("Decrypted {name} message (shown from memory only)")
             } else {
@@ -129,26 +138,33 @@ impl SecurityReport {
         }
         match &self.signature {
             Some(report) => {
+                // The verdict comes first: the signer name is chosen by the
+                // sender and the notice is truncated to one line.
                 let who = if report.signer.is_empty() {
                     String::new()
                 } else {
-                    format!(" by {}", report.signer)
+                    format!(" by {}", bounded(&report.signer))
                 };
                 let name = report.protocol.label();
                 parts.push(match report.verdict {
                     Verdict::Valid => format!("Valid {name} signature{who}"),
+                    Verdict::Partial => {
+                        format!(
+                            "Partly signed: a valid {name} signature{who} covers only this part"
+                        )
+                    },
                     Verdict::Invalid => {
-                        format!("Invalid {name} signature{who}: the message changed after signing")
+                        format!("Invalid {name} signature: the message changed after signing{who}")
                     },
                     Verdict::UnknownKey => {
                         format!("{name} signature from an unknown key; it cannot be checked")
                     },
                     Verdict::Untrusted => {
-                        format!("{name} signature{who} is intact, but the signer is not trusted")
+                        format!("Signer not trusted: {name} signature is intact{who}")
                     },
                     Verdict::SignerMismatch => format!(
-                        "{name} signature{who} does not match the sender ({})",
-                        report.addresses.join(", ")
+                        "Signer does not match the sender: {name} signature{who} ({})",
+                        bounded(&report.addresses.join(", "))
                     ),
                 });
             },
@@ -159,4 +175,16 @@ impl SecurityReport {
         }
         parts.join(" · ")
     }
+}
+
+/// Sender-chosen text in a one-line notice: no control characters, bounded.
+fn bounded(text: &str) -> String {
+    const LIMIT: usize = 64;
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= LIMIT {
+        return clean;
+    }
+    let mut short: String = clean.chars().take(LIMIT - 1).collect();
+    short.push('…');
+    short
 }

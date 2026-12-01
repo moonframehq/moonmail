@@ -1,6 +1,6 @@
 -- One reader row for S/MIME and OpenPGP status. main.luau shows it only for
 -- protected mail (see security_notice_visible).
-local tones = { valid = "accent", invalid = "danger", signer_mismatch = "danger", unknown_key = "warning", untrusted = "warning" }
+local tones = { valid = "accent", partial = "warning", invalid = "danger", signer_mismatch = "danger", unknown_key = "warning", untrusted = "warning" }
 
 local function build(props)
 	local security, selected = props.mail.security or {}, props.selected

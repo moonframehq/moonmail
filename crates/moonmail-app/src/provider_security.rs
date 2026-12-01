@@ -35,6 +35,10 @@ pub(super) struct SecurityState {
     protect: Option<ProtectJob>,
     details: bool,
     auxiliary: Option<Receiver<Result<SecurityAction>>>,
+    /// The quoted text an encrypted reply will carry, by draft ID. It is shown
+    /// in the composer so nothing is sent that the user has not seen, and it
+    /// stays in memory: the draft stores only a reference to the ciphertext.
+    quotes: HashMap<String, String>,
     #[cfg(test)]
     test_protect: Option<ProtectFn>,
 }
@@ -52,9 +56,11 @@ impl SecurityState {
     pub(super) fn reset(&mut self) {
         let protect = self.protect.take();
         let auxiliary = self.auxiliary.take();
+        let quotes = std::mem::take(&mut self.quotes);
         *self = Self {
             protect,
             auxiliary,
+            quotes,
             #[cfg(test)]
             test_protect: self.test_protect,
             ..Self::default()
@@ -77,6 +83,23 @@ impl SecurityState {
         Some((self.report.protocol?, self.opened.as_ref()?.blob.clone()))
     }
 
+    /// The decrypted text the reader shows, which an encrypted reply quotes.
+    pub(super) fn opened_text(&self) -> Option<&str> {
+        self.opened.as_ref().map(|opened| opened.text.as_str())
+    }
+
+    pub(super) fn remember_quote(&mut self, draft: &str, quote: String) {
+        self.quotes.insert(draft.to_owned(), quote);
+    }
+
+    pub(super) fn quote(&self, draft: &str) -> Option<&str> {
+        self.quotes.get(draft).map(String::as_str)
+    }
+
+    pub(super) fn forget_quote(&mut self, draft: &str) {
+        self.quotes.remove(draft);
+    }
+
     pub(super) fn in_memory(&self) -> bool {
         self.opened.is_some()
     }
@@ -90,7 +113,10 @@ impl SecurityState {
             "verdict": verdict,
             "encrypted": self.report.encrypted,
             "decrypted": self.report.decrypted,
-            "can_decrypt": self.report.encrypted && !self.report.decrypted && self.job.is_none(),
+            "can_decrypt": self.report.encrypted
+                && !self.report.decrypted
+                && !self.report.decryption_refused
+                && self.job.is_none(),
             "checking": self.checking,
             "decrypting": self.decrypting,
             "in_memory": self.in_memory(),
@@ -164,7 +190,9 @@ impl Mail {
             return Ok(());
         }
         let from = vec![detail.summary.address.clone()];
-        let lookup = lookup || self.preferences.security.lookup_keys;
+        // Fetching a signer's key tells a sender-chosen key server or WKD
+        // domain that this message was opened, so it happens only when the
+        // user asks with Look up key, never on display.
         let collect = self.preferences.security.collect_certificates;
         let (send, result) = mpsc::channel();
         std::thread::Builder::new()
@@ -261,7 +289,10 @@ impl Mail {
                     self.status = format!("Could not save the signer’s certificate: {error}");
                 }
                 state.report = analysis.report;
-                if let Some(content) = analysis.content
+                let verified = self.preferences.security.verified_rendering;
+                if let Some(content) = analysis
+                    .content
+                    .or(analysis.signed_content.filter(|_| verified))
                     && let Some(selected) = self.selected.clone()
                     && selected.summary.id == id
                 {
@@ -393,22 +424,37 @@ impl Mail {
                     }
                     let unlocked = session_search::SessionSearch::default();
                     let blobs = FileBlobs::new(&root);
+                    let mut failed = 0usize;
                     for (id, hash) in sources {
-                        let raw = blobs.get(&hash)?;
-                        let opened =
-                            moonmail_crypto::analyze(&raw, &[], &AppleSmime::new(), &gpg(), true)?;
-                        anyhow::ensure!(
-                            opened.report.decrypted,
-                            "Could not unlock an included message"
-                        );
-                        let mut inner = moonmail_mime::MailparseParser
-                            .parse(&opened.content.context("No decrypted content")?)?;
-                        unlocked.include(id, &moonmail_store::display_text(&mut inner))?;
+                        // One message whose key is gone must not lock the rest;
+                        // it stays listed and is retried at the next unlock.
+                        let text = (|| -> Result<Option<String>> {
+                            let raw = blobs.get(&hash)?;
+                            let opened = moonmail_crypto::analyze(
+                                &raw,
+                                &[],
+                                &AppleSmime::new(),
+                                &gpg(),
+                                true,
+                            )?;
+                            let Some(content) = opened.content.filter(|_| opened.report.decrypted)
+                            else {
+                                return Ok(None);
+                            };
+                            let mut inner = moonmail_mime::MailparseParser.parse(&content)?;
+                            Ok(Some(moonmail_store::display_text(&mut inner)))
+                        })();
+                        match text {
+                            Ok(Some(text)) => unlocked.include(id, &text)?,
+                            Ok(None) | Err(_) => failed += 1,
+                        }
                     }
                     *search.lock() = std::mem::take(&mut *unlocked.lock());
-                    Ok(SecurityAction::SearchChanged(
-                        "Unlocked encrypted message search",
-                    ))
+                    Ok(SecurityAction::SearchChanged(if failed == 0 {
+                        "Unlocked encrypted message search"
+                    } else {
+                        "Unlocked encrypted message search; some messages could not be decrypted"
+                    }))
                 })?;
             },
             "reader_decrypt" => {
@@ -451,7 +497,10 @@ impl Mail {
                             protection.sign = true;
                         }
                     },
-                    "remove_quote" => draft.quote_blob = None,
+                    "remove_quote" => {
+                        draft.quote_blob = None;
+                        self.security.forget_quote(&draft.id);
+                    },
                     "sign" => protection.sign = !protection.sign,
                     "encrypt" => protection.encrypt = !protection.encrypt,
                     _ => bail!("Unknown security option"),

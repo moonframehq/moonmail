@@ -1115,6 +1115,12 @@ impl Mail {
         snapshot["draft_protection"] = self
             .security
             .draft_snapshot(self.draft.as_ref(), &self.preferences.security);
+        snapshot["draft_quote"] = json!(
+            self.draft
+                .as_ref()
+                .filter(|draft| draft.quote_blob.is_some())
+                .and_then(|draft| self.security.quote(&draft.id))
+        );
         snapshot["thread_warnings"] = json!(
             self.selected
                 .as_ref()
@@ -1852,6 +1858,10 @@ impl Mail {
             "settings_save" => {
                 let settings = crate::fonts::Preferences {
                     security: crate::security_settings::SecuritySettings {
+                        verified_rendering: message
+                            .get("verified_rendering")
+                            .and_then(Data::as_bool)
+                            .unwrap_or(self.preferences.security.verified_rendering),
                         lookup_keys: message
                             .get("lookup_keys")
                             .and_then(Data::as_bool)

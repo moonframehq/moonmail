@@ -95,6 +95,32 @@ fn signed_mail_shows_status_and_unwrapped_content_stays_in_memory() -> Result<()
     Ok(())
 }
 
+/// A detached signature's covered entity is what the reader shows, unless the
+/// user turns that off and keeps the stored body in their own renderer.
+#[cfg(target_os = "macos")]
+#[test]
+fn signed_mail_is_shown_from_the_covered_bytes_when_enabled() -> Result<()> {
+    let raw = fixture("smime-signed.eml")?;
+    for verified in [true, false] {
+        let (dir, mut mail, id) = mail_with(&raw)?;
+        mail.preferences.security.verified_rendering = verified;
+        mail.select(id, true)?;
+        settle(&mut mail)?;
+        assert!(!mail.security.snapshot()["verdict"].is_null());
+        let selected = mail.selected.clone().context("no selection")?;
+        let shown = mail.security.view(&selected);
+        assert_eq!(shown.is_some(), verified);
+        assert_eq!(mail.security.in_memory(), verified);
+        if let Some(shown) = shown {
+            assert!(!shown.text.trim().is_empty());
+            // The verified entity renders natively; no WebKit file is written.
+            assert!(mail.html_url.is_empty() && mail.plain_url.is_empty());
+        }
+        drop(dir);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn encrypted_mail_waits_for_decrypt_and_reports_a_missing_key() -> Result<()> {
@@ -279,6 +305,12 @@ fn decrypted_text_is_searchable_and_quotable_without_persisting_the_body() -> Re
     assert_eq!(draft.quote_blob.as_deref(), Some(opened.blob.as_str()));
     assert!(!draft.body.contains(needle));
     let draft_id = draft.id.clone();
+    // The composer shows the quote the encrypted reply will carry.
+    assert!(
+        mail.snapshot()?["draft_quote"]
+            .as_str()
+            .is_some_and(|quote| quote.contains(&format!("> {needle}")))
+    );
     assert!(
         mail.handle(data(
             json!({"action":"draft_protection","id":draft_id,"field":"encrypt"})
@@ -402,5 +434,35 @@ fn encrypted_reply_round_trip_keeps_recovered_quote_off_disk() -> Result<()> {
             .contains("> confidentialfixturetext")
     );
     assert!(!disk_contains(dir.path(), b"confidentialfixturetext")?);
+    Ok(())
+}
+
+/// A rule that encrypts is recorded on the draft, which keeps it out of the
+/// server's Drafts folder while it is still being written.
+#[test]
+fn rule_encryption_is_pinned_to_the_draft_and_never_uploaded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut mail = Mail::new(dir.path().into(), true);
+    let archive = Archive::open(dir.path())?;
+    mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
+    mail.attach_test_archive(archive)?;
+    mail.preferences.security = serde_json::from_value(
+        json!({"rules":[{"recipient":"*@example.org","protocol":"openpgp","encrypt":true}]}),
+    )?;
+    mail.handle(data(json!({"action":"compose"})))?;
+    let draft = mail.draft.clone().context("draft")?;
+    assert!(draft.protection.is_none());
+    mail.handle(data(
+        json!({"action":"draft","id":draft.id,"field":"recipients","value":"a@example.org"}),
+    ))?;
+    let saved = Archive::open_read_only(dir.path())?
+        .draft(&draft.id)?
+        .context("saved draft")?;
+    assert!(saved.protection.is_some_and(|p| p.encrypt));
+    assert!(
+        Archive::open(dir.path())?
+            .dirty_draft(&saved.account, 0)?
+            .is_none()
+    );
     Ok(())
 }

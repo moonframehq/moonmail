@@ -6,9 +6,12 @@ use {
     std::collections::BTreeMap,
 };
 
-#[derive(Default, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecuritySettings {
+    /// Show a signed message from the bytes its signature covers, in the
+    /// native reader, rather than the stored body in the chosen renderer.
+    pub verified_rendering: bool,
     pub collect_certificates: bool,
     pub lookup_keys: bool,
     pub rules: Vec<Rule>,
@@ -26,6 +29,19 @@ pub struct Rule {
     pub sign: bool,
     #[serde(default)]
     pub encrypt: bool,
+}
+
+impl Default for SecuritySettings {
+    fn default() -> Self {
+        Self {
+            verified_rendering: true,
+            collect_certificates: false,
+            lookup_keys: false,
+            rules: Vec::new(),
+            pgp_keys: BTreeMap::new(),
+            smime_serials: BTreeMap::new(),
+        }
+    }
 }
 
 fn matches(pattern: &str, address: &str) -> bool {
@@ -68,6 +84,19 @@ impl SecuritySettings {
             );
         }
         Ok(())
+    }
+
+    /// Record a rule's encryption on the draft itself. A draft that will be
+    /// encrypted must never be uploaded to the server's Drafts folder, and the
+    /// archive can see only the draft's own choice, not these rules.
+    pub fn pin_encryption(&self, draft: &mut Draft) {
+        if draft.protection.is_some() {
+            return;
+        }
+        let rule = self.protection(draft);
+        if rule.encrypt && rule.protocol.is_some() {
+            draft.protection = Some(rule);
+        }
     }
 
     pub fn protection(&self, draft: &Draft) -> Protection {

@@ -577,6 +577,8 @@ gpg-agent: Moonmail holds no key material.
 shows one of these results:
 
 - **Valid**: the bytes match and the signer is trusted.
+- **Partly signed**: a valid signature covers one MIME part, but the message
+  has other text or attachments the signature does not cover.
 - **Invalid**: the message changed after signing, or the key was revoked.
 - **Unknown key**: no certificate or public key is available, so the
   signature cannot be checked.
@@ -584,22 +586,43 @@ shows one of these results:
   to a trusted authority, or the key is not certified in GnuPG.
 - **Signer mismatch**: the signature is good, but the certificate or key binds
   none of the From addresses. For OpenPGP, only user IDs that GnuPG holds
-  valid (fully, marginally or ultimately) bind an address: a user ID anyone
-  added to their own key without certification does not.
+  fully or ultimately valid bind an address or name the signer: a user ID
+  anyone added to their own key without certification does not, even when it
+  is the key's primary user ID. Marginal validity counts as not trusted.
+
+The notice names the result before the signer, and shortens long signer names,
+so a sender-chosen name cannot push the warning out of view.
 
 Selecting a signed message verifies it on a worker. **Show details** displays
 the S/MIME signer, issuer, validity dates, serial number, certificate chain
 and SHA-256 fingerprint, or the GnuPG signature and
 trust records. S/MIME requires Apple's email certificate policy and a matching
-From address. **Save certificate** adds a verified sender's public certificate
+From address, and checks revocation by OCSP when the certificate names a
+responder (an unreachable responder does not fail the check). **Save certificate** adds a verified sender's public certificate
 to Keychain. For an unknown OpenPGP signing key, **Look up key** retries using
 your GnuPG configuration. GnuPG still evaluates the retrieved key's trust.
+Moonmail never fetches a signing key on its own: the request can tell the
+sender's key server or domain that you opened the message.
 
 The reader handles detached and opaque S/MIME signatures, OpenPGP/MIME,
 and whole-body ASCII-armored encrypted or clear-signed PGP in a text/plain
 part. Under multipart/mixed the notice identifies the MIME part a signature
-covers. A mailing-list footer remains outside that signature. Attached messages
-and files are separate from the displayed body.
+covers and the result is at best **Partly signed**. A mailing-list footer
+remains outside that signature. Attached messages and files are separate from
+the displayed body. An encrypted part is opened only when it is the message's
+only body: beside other text it is reported but not decrypted, because a
+sender could otherwise have you decrypt, and quote in a reply, ciphertext
+hidden behind text they wrote. A message with several Content-Type header
+fields that describe its structure is not checked, since parsers disagree
+about which one applies.
+
+**Show signed messages as signed** (Settings → Reading & Lists, on by default)
+displays a `multipart/signed` message from exactly the entity its signature
+covers, in the native reader. The stored body is shown briefly while the
+signature is checked. Turned off, signed mail uses your chosen renderer and
+stored body, so text outside the signature, or text another MIME parser reads
+differently, could appear beside a valid result. A signed-only message armored as `PGP MESSAGE` asks
+for **Decrypt** like an encrypted one, then shows as signed.
 
 **Decrypting and replying.** Click **Decrypt** or choose **Message → Decrypt
 Message**. GnuPG or Keychain may prompt for access. Moonmail displays the
@@ -609,14 +632,18 @@ original bytes stay in the archive. **Include in search** makes the first
 the selected message IDs on disk. The in-memory index holds the 128 most
 recently included messages and closes at app exit. After restarting, choose
 **Settings → Reading & Lists → Unlock search** to reopen those originals and
-rebuild the index in RAM. **Clear list** removes the selection.
+rebuild the index in RAM. A message that can no longer be decrypted is
+skipped and stays in the list. **Clear list** removes the selection.
 
 Reply, Reply All, and Reply to List on an opened encrypted message create an
 encrypted reply. Its saved draft carries a reference to the original ciphertext.
 At queue time Moonmail opens that original, appends the quoted text, then
-encrypts the outgoing message. Keychain or GnuPG can prompt again after a
-restart. **Remove encrypted quote** drops the reference and allows you to
-disable encryption. Drafts with encrypted quote references stay local.
+encrypts the outgoing message. The composer shows that quoted text, from
+memory only, below the body; after a restart, decrypt the original again to
+see it. Keychain or GnuPG can prompt again after a restart. **Remove encrypted
+quote** drops the reference and allows you to disable encryption. Drafts with
+encrypted quote references, and drafts marked **Encrypt** (by you or by a
+rule), stay local and are not uploaded to the server's Drafts folder.
 
 **Sending.** Choose **S/MIME** or **OpenPGP** in the composer footer, then
 select **Sign**, **Encrypt**, or both. Sign-and-encrypt signs the MIME entity
@@ -648,6 +675,7 @@ present. Recipient matching includes To, Cc and Bcc. Patterns accept a mailbox,
     ],
     "pgp_keys": {"alice@example.org": "0123456789ABCDEF0123456789ABCDEF01234567"},
     "smime_serials": {"alice@example.org": "01234567"},
+    "verified_rendering": true,
     "collect_certificates": false,
     "lookup_keys": false
   }
@@ -657,8 +685,11 @@ present. Recipient matching includes To, Cc and Bcc. Patterns accept a mailbox,
 Replace example identifiers with your full GnuPG fingerprint or certificate
 serial number in hexadecimal. Use lowercase addresses for map keys. Enabling
 `collect_certificates` saves verified signers' public certificates to Keychain.
-Enabling `lookup_keys` permits GnuPG signature-key retrieval and WKD recipient
-discovery. Manual lookup is available with both options off. Moonmail's
+Enabling `lookup_keys` permits WKD recipient-key discovery when sending.
+Signing keys are fetched only with **Look up key**, which works with both
+options off. An S/MIME recipient certificate must pass the email certificate
+policy for that address (trusted chain, unexpired, unrevoked); a certificate
+that merely carries the address is refused. Moonmail's
 composer produces 7-bit MIME for signing. S/MIME uses the Security framework's
 default content cipher.
 
@@ -968,8 +999,9 @@ DMARC are the account's own, and bounces come back to it. Recipients' servers
 may still judge the original From's DMARC policy, so some redirects of mail
 from strict domains can be refused or filed as junk. The original's
 Return-Path and Delivered-To trace headers are dropped (a kept Delivered-To
-can look like a mail loop), and line endings become CRLF. Redirect drafts
-stay local and are not uploaded to the server's Drafts folder. Because a
+can look like a mail loop), and line endings become CRLF. Redirect drafts,
+and drafts that will be encrypted, stay local and are not uploaded to the
+server's Drafts folder. Because a
 redirect keeps the original Message-ID, its Outbox entry does not track a
 sent copy by that ID.
 

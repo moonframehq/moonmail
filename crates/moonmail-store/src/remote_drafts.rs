@@ -13,6 +13,8 @@ pub struct RemoteDraftSource {
 impl Archive {
     /// Read one candidate. The upload claim rejects intervening edits.
     /// Redirects stay local: a server draft could not carry their source.
+    /// Drafts marked for encryption, and encrypted replies, stay local too: the
+    /// server copy would be the plaintext the sender chose to protect.
     pub fn dirty_draft(&mut self, account: &str, after: i64) -> Result<Option<(Draft, i64)>> {
         let candidate = self
             .connection
@@ -20,6 +22,7 @@ impl Archive {
                 "SELECT id,updated
                  FROM drafts
                  WHERE account=?1 AND dirty AND redirect_json IS NULL AND quote_blob IS NULL
+                 AND COALESCE(json_extract(protection_json,'$.encrypt'),0)=0
                  AND updated>?2
                  AND NOT EXISTS(SELECT 1
                  FROM draft_uploads

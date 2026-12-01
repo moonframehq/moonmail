@@ -338,10 +338,16 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
     ]
     .concat();
     let report = analyze(&mixed, &alice(), &smime(), &keys.alice.engine(), false)?.report;
+    assert!(
+        report
+            .label()
+            .starts_with("Only part of this message is signed")
+    );
     assert!(report.label().contains("MIME part 1 only"));
+    // The unsigned footer is not covered, so the message is not shown as valid.
     assert_eq!(
         report.signature.ok_or("no nested signature")?.verdict,
-        Verdict::Valid
+        Verdict::Partial
     );
     let outer = protect(
         &mixed,
@@ -374,6 +380,135 @@ fn inline_armor_and_nested_signature_report_the_covered_text() -> Result {
         notice.contains("MIME part 1 only · Valid OpenPGP signature"),
         "{notice}"
     );
+    Ok(())
+}
+
+/// Ciphertext beside sender-written text is not opened: the reader would show
+/// the sender's text while a reply quoted the decrypted original.
+#[test]
+fn encrypted_parts_beside_other_text_are_not_decrypted() -> Result {
+    let Some(keys) = keys()? else { return Ok(()) };
+    let path = keys.alice.directory.path().join("secret.txt");
+    std::fs::write(&path, b"the secret\n")?;
+    let encrypted = keys.alice.gpg(&[
+        "--armor",
+        "--recipient",
+        "alice@example.test",
+        "--output",
+        "-",
+        "--encrypt",
+        path.to_str().ok_or("path")?,
+    ])?;
+    let mixed = [
+        b"From: mallory@example.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Quick question?</p>\r\n--b\r\nContent-Type: text/plain\r\n\r\n".as_slice(),
+        &encrypted,
+        b"\r\n--b--\r\n",
+    ]
+    .concat();
+    let analysis = analyze(&mixed, &[], &smime(), &keys.alice.engine(), true)?;
+    assert!(analysis.report.decryption_refused);
+    assert!(analysis.report.encrypted && !analysis.report.decrypted);
+    assert!(analysis.content.is_none());
+    assert!(analysis.report.label().contains("not opened"));
+    Ok(())
+}
+
+/// `gpg --sign` output is armored as a `PGP MESSAGE` without encryption.
+#[test]
+fn signed_only_armored_messages_open_as_signed() -> Result {
+    let Some(keys) = keys()? else { return Ok(()) };
+    let path = keys.alice.directory.path().join("signed.txt");
+    std::fs::write(&path, b"signed only\n")?;
+    let armored = keys.alice.gpg(&[
+        "--armor",
+        "--output",
+        "-",
+        "--sign",
+        path.to_str().ok_or("path")?,
+    ])?;
+    let raw = [
+        b"From: alice@example.test\r\nContent-Type: text/plain\r\n\r\n".as_slice(),
+        &armored,
+    ]
+    .concat();
+    let analysis = analyze(&raw, &alice(), &smime(), &keys.alice.engine(), true)?;
+    assert!(!analysis.report.encrypted);
+    assert_eq!(
+        analysis.report.signature.ok_or("no signature")?.verdict,
+        Verdict::Valid
+    );
+    assert!(
+        String::from_utf8_lossy(&analysis.content.ok_or("no content")?).contains("signed only")
+    );
+    Ok(())
+}
+
+/// The name gpg prints is the key's primary user ID, which need not be
+/// certified. Only certified user IDs name the signer or bind an address.
+#[test]
+fn uncertified_primary_user_ids_do_not_name_the_signer() -> Result {
+    let Some(keys) = keys()? else { return Ok(()) };
+    let program = Gpg::discover()?.program().to_owned();
+    let mallory = Home::new(&program)?;
+    mallory.gpg(&[
+        "--quick-gen-key",
+        "Mallory <mallory@evil.test>",
+        "default",
+        "default",
+        "never",
+    ])?;
+    let listing = mallory.gpg(&["--with-colons", "--fingerprint", "mallory@evil.test"])?;
+    let fingerprint = std::str::from_utf8(&listing)?
+        .lines()
+        .find(|l| l.starts_with("fpr:"))
+        .and_then(|l| l.split(':').nth(9))
+        .ok_or("missing fingerprint")?
+        .to_owned();
+    mallory.gpg(&[
+        "--quick-add-uid",
+        &fingerprint,
+        "Bank Support <support@bank.test>",
+    ])?;
+    mallory.gpg(&[
+        "--quick-set-primary-uid",
+        &fingerprint,
+        "Bank Support <support@bank.test>",
+    ])?;
+    let public = keys.alice.directory.path().join("mallory.gpg");
+    std::fs::write(&public, mallory.gpg(&["--export", &fingerprint])?)?;
+    keys.alice
+        .gpg(&["--import", public.to_str().ok_or("path")?])?;
+    keys.alice.gpg(&[
+        "--quick-lsign-key",
+        &fingerprint,
+        "Mallory <mallory@evil.test>",
+    ])?;
+    let path = mallory.directory.path().join("note.txt");
+    std::fs::write(&path, b"pay the invoice\n")?;
+    let signed = mallory.gpg(&[
+        "--armor",
+        "--output",
+        "-",
+        "--clearsign",
+        path.to_str().ok_or("path")?,
+    ])?;
+    let raw = [
+        b"From: support@bank.test\r\nContent-Type: text/plain\r\n\r\n".as_slice(),
+        &signed,
+    ]
+    .concat();
+    let report = analyze(
+        &raw,
+        &["support@bank.test".into()],
+        &smime(),
+        &keys.alice.engine(),
+        false,
+    )?
+    .report;
+    let signature = report.signature.ok_or("no signature")?;
+    assert_eq!(signature.verdict, Verdict::SignerMismatch);
+    assert_eq!(signature.signer, "Mallory <mallory@evil.test>");
+    assert_eq!(signature.addresses, ["mallory@evil.test"]);
     Ok(())
 }
 

@@ -3,6 +3,8 @@ local composer = use "mail-compose-view"
 
 -- Draft text stays in memory. Moonframe persists the table returned by update.
 local bound_draft
+-- The decrypted quote of an encrypted reply; never part of persisted state.
+local bound_quote
 
 local function same_choices(before, after)
 	if #before ~= #after then return false end
@@ -24,6 +26,7 @@ return mod {
 			state.window_name = msg.window_name
 			state.can_send = msg.can_send
 			bound_draft = msg.bound_draft
+			bound_quote = msg.quote
 			state.draft_id = msg.bound_draft.id
 			state.from_choices = msg.choices or {}
 			state.draft_protection = msg.protection
@@ -69,6 +72,7 @@ return mod {
 					if not draft or draft.id ~= state.draft_id then return state end
 					state.draft_protection = mail.draft_protection
 					bound_draft = draft
+					bound_quote = mail.draft_quote
 				end
 				if not draft or draft.id ~= state.draft_id then
 					state.cc = draft ~= nil and (draft.cc ~= "" or draft.bcc ~= ""); state.from_open = false; state.send_options = false
@@ -97,6 +101,7 @@ return mod {
 		if state.window_name then
 			mail = table.clone(mail)
 			mail.draft = bound_draft
+			mail.draft_quote = bound_quote
 			mail.from_accounts = state.from_choices
 			local per_draft = bound_draft and bound_draft.protection
 			local busy = (mail.draft_protection and mail.draft_protection.busy) or false

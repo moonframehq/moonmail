@@ -5,16 +5,23 @@ use {
     std::{io::Write, process::Command},
 };
 
+/// Whether `chain` (leaf first) satisfies the S/MIME policy, optionally for
+/// `address`. Revocation is checked by OCSP where the certificate names a
+/// responder; an unreachable responder does not fail the check, as in Mail.
 pub(crate) fn trusted(
     chain: &[SecCertificate],
     anchors: &[SecCertificate],
+    address: Option<&str>,
 ) -> std::io::Result<bool> {
     if chain.is_empty() {
         return Ok(false);
     }
     let directory = tempfile::tempdir()?;
     let mut command = Command::new("/usr/bin/security");
-    command.args(["verify-cert", "-q", "-L", "-p", "smime"]);
+    command.args(["verify-cert", "-q", "-L", "-R", "ocsp", "-p", "smime"]);
+    if let Some(address) = address {
+        command.arg("-n").arg(address);
+    }
     for (index, (flag, cert)) in chain
         .iter()
         .map(|c| ("-c", c))

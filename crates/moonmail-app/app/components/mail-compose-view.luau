@@ -145,6 +145,12 @@ local function build(props)
 			ui.text { "Redirect resends this message unchanged, with Resent-From, Resent-To and Resent-Date headers. Its sender, subject, body and attachments stay as they are; replies go to its original sender.", tone = "muted" },
 		} else ui.column { class = "compose-writing", grow = true,
 			ui.input { id = "compose-body-" .. draft.id, class = "compose-body", value = draft.body, placeholder = if draft.markdown then "Write your message in Markdown…" else "Write your message…", multiline = true, rows = 6, grow = true, change = { action = "draft", id = draft.id, field = "body" }, to = "provider:mail" },
+			-- The decrypted original is quoted only inside the encrypted reply, so
+			-- show exactly what will be sent; it is never saved with the draft.
+			if draft.quote_blob then ui.column { class = "compose-quote", height = 120, shrink = false, scroll = true, gap = "small",
+				ui.text { "Quoted from the encrypted original; added only to the encrypted message", size = "small", tone = "muted" },
+				ui.text { mail.draft_quote or "Decrypt the original message to preview the quoted text, or remove the quote.", size = "small", wrap = true, tone = if mail.draft_quote then nil else "warning" },
+			} else nil,
 		},
 		if #attachments > 0 then ui.column { class = "compose-attachments", height = math.min(#attachments * 42 + 12, 96), shrink = false, scroll = true, gap = "small", table.unpack(attachments) } else nil,
 		ui.row { class = "compose-footer", height = 45, shrink = false, align = "center",

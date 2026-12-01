@@ -33,6 +33,8 @@ pub enum SmimeError {
     NoIdentity(String),
     #[error("no S/MIME certificate in the keychain for {0}")]
     NoCertificate(String),
+    #[error("the S/MIME certificate for {0} is not trusted for email, has expired or was revoked")]
+    UntrustedCertificate(String),
     #[error("the S/MIME data carries no signature")]
     Unsigned,
 }
@@ -110,20 +112,34 @@ impl AppleSmime {
             .ok_or_else(|| SmimeError::NoIdentity(sender.to_owned()))
     }
 
+    /// A recipient certificate that binds `address` and passes the S/MIME
+    /// policy for it: chained to a trusted anchor, unexpired, unrevoked and
+    /// usable for email. Any certificate can be added to a keychain, so an
+    /// address match alone does not decide whom the message is readable by.
     fn certificate(&self, address: &str) -> Result<SecCertificate, SmimeError> {
-        self.search(ItemClass::certificate())?
+        let candidates: Vec<SecCertificate> = self
+            .search(ItemClass::certificate())?
             .into_iter()
-            .find_map(|reference| match reference {
-                Reference::Certificate(certificate) if self.matches(&certificate, address) => {
-                    Some(certificate)
-                },
-                Reference::Identity(identity) => identity
-                    .certificate()
-                    .ok()
-                    .filter(|certificate| self.matches(certificate, address)),
+            .filter_map(|reference| match reference {
+                Reference::Certificate(certificate) => Some(certificate),
+                Reference::Identity(identity) => identity.certificate().ok(),
                 _ => None,
             })
-            .ok_or_else(|| SmimeError::NoCertificate(address.to_owned()))
+            .filter(|certificate| self.matches(certificate, address))
+            .collect();
+        if candidates.is_empty() {
+            return Err(SmimeError::NoCertificate(address.to_owned()));
+        }
+        for certificate in candidates {
+            if crate::certificate_policy::trusted(
+                std::slice::from_ref(&certificate),
+                &self.anchors,
+                Some(address),
+            )? {
+                return Ok(certificate);
+            }
+        }
+        Err(SmimeError::UntrustedCertificate(address.to_owned()))
     }
 
     fn signer(&self, decoder: &CMSDecoder) -> Result<Verification, SmimeError> {
@@ -197,7 +213,7 @@ impl AppleSmime {
                 }
             }
             let status = if status == SignatureStatus::Valid
-                && !crate::certificate_policy::trusted(&trust.chain(), &self.anchors)?
+                && !crate::certificate_policy::trusted(&trust.chain(), &self.anchors, None)?
             {
                 SignatureStatus::Untrusted
             } else {

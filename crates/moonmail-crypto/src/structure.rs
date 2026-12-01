@@ -26,7 +26,13 @@ pub enum Envelope {
         payload: Vec<u8>,
         encrypted: bool,
     },
-    Mixed(Vec<ProtectedPart>),
+    /// A `multipart/mixed` whose protected parts are listed. `other_bodies`
+    /// counts unprotected parts that are not attachments: body text the
+    /// sender added beside the protected parts.
+    Mixed {
+        parts: Vec<ProtectedPart>,
+        other_bodies: usize,
+    },
     /// `multipart/signed`: the first part exactly as signed (CRLF canonical) and
     /// the decoded detached signature.
     Signed {
@@ -58,7 +64,7 @@ impl Envelope {
     pub fn protocol(&self) -> Option<Protocol> {
         match self {
             Self::Signed { protocol, .. } | Self::Opaque { protocol, .. } => Some(*protocol),
-            Self::Mixed(parts) => parts.iter().find_map(|p| p.envelope.protocol()),
+            Self::Mixed { parts, .. } => parts.iter().find_map(|p| p.envelope.protocol()),
             Self::Inline { .. } => Some(Protocol::OpenPgp),
             Self::Plain | Self::Unsupported(_) => None,
         }
@@ -100,8 +106,24 @@ pub fn envelope(raw: &[u8]) -> Result<Envelope, StructureError> {
 
 fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
     let (headers, body_start) = mailparse::parse_headers(raw)?;
-    let value = headers
-        .get_first_value("Content-Type")
+    let values = headers.get_all_values("Content-Type");
+    // Parsers disagree about which of several Content-Type fields wins (the
+    // reader's uses the last, this one the first), so a signature checked
+    // under one could be displayed under another.
+    if values.len() > 1 {
+        let structural = values.iter().any(|value| {
+            let kind = mailparse::parse_content_type(value).mimetype;
+            kind.starts_with("multipart/") || kind.contains("pkcs7") || kind.contains("pgp")
+        });
+        if structural {
+            return Ok(Envelope::Unsupported(
+                "conflicting Content-Type headers".into(),
+            ));
+        }
+    }
+    let value = values
+        .into_iter()
+        .next()
         .unwrap_or_else(|| "text/plain".into());
     let kind = mailparse::parse_content_type(&value);
     let param = |name: &str| {
@@ -205,6 +227,7 @@ fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
         },
         "multipart/mixed" if depth < 8 => {
             let mut protected = Vec::new();
+            let mut other_bodies = 0;
             for (index, part) in mime_parts(body, &kind, "multipart/mixed")?
                 .into_iter()
                 .enumerate()
@@ -221,7 +244,9 @@ fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
                     continue;
                 }
                 let inner = envelope_at(part, depth + 1)?;
-                if inner != Envelope::Plain {
+                if inner == Envelope::Plain {
+                    other_bodies += 1;
+                } else {
                     // mime_parts always returns subslices of this original.
                     let start = part.as_ptr() as usize - raw.as_ptr() as usize;
                     protected.push(ProtectedPart {
@@ -234,7 +259,10 @@ fn envelope_at(raw: &[u8], depth: usize) -> Result<Envelope, StructureError> {
             if protected.is_empty() {
                 Ok(Envelope::Plain)
             } else {
-                Ok(Envelope::Mixed(protected))
+                Ok(Envelope::Mixed {
+                    parts: protected,
+                    other_bodies,
+                })
             }
         },
         _ => Ok(Envelope::Plain),
@@ -397,6 +425,32 @@ mod tests {
         // A signature over an enveloped layer still needs consent to open.
         let nested = crate::cms::tests::signed_data(&enveloped[4..]);
         assert!(encrypted(message("signed-data", &nested))?);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_content_types_are_not_checked() -> Result<(), StructureError> {
+        let doubled = b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=s\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nshown\r\n--x--\r\n";
+        assert!(matches!(envelope(doubled)?, Envelope::Unsupported(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_counts_unprotected_body_parts() -> Result<(), StructureError> {
+        let mixed = [
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: text/plain\r\n\r\nintro\r\n--outer\r\n".as_slice(),
+            &SIGNED[..SIGNED.len() - 10],
+            b"\r\n--outer\r\nContent-Disposition: attachment\r\n\r\nfile\r\n--outer--\r\n",
+        ]
+        .concat();
+        let Envelope::Mixed {
+            parts,
+            other_bodies,
+        } = envelope(&mixed)?
+        else {
+            panic!("not mixed");
+        };
+        assert_eq!((parts.len(), other_bodies), (1, 1));
         Ok(())
     }
 
