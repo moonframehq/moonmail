@@ -3,6 +3,8 @@ local fonts = use "settings-fonts"
 local accounts = use "settings-accounts"
 local columns = use "settings-columns"
 local dropdown = use "dropdown"
+local layout_button = use "layout-button"
+local layout_segmented = use "layout-segmented"
 
 local function microsoft_smtp(email)
 	local domain = string.lower(string.match(email or "", "@(.+)$") or "")
@@ -73,12 +75,12 @@ local function switch(on, msg, to)
 	return ui.row { class = "mm-switch", selected = on, width = 38, height = 22, shrink = false, align = "center", justify = if on then "end" else "start", msg = msg, to = to,
 		ui.row { class = "mm-switch-knob", width = 18, height = 18, shrink = false } }
 end
-local function segmented(options, current, to, width, field)
-	local segments = {}
+local function segmented(ui_layout, options, current, to, width, field)
+	local items = {}
 	for _, option in options do
-		table.insert(segments, ui.row { class = "mm-segment", selected = current == option[1], width = width or 62, height = 24, align = "center", justify = "center", msg = if to then option[1] else { [field or "layout"] = option[1] }, to = to, ui.text { option[2] } })
+		table.insert(items, { id = option[1], label = option[2], msg = if to then option[1] else { [field or "layout"] = option[1] } })
 	end
-	return ui.row { class = "mm-segments", gap = "none", shrink = false, table.unpack(segments) }
+	return layout_segmented { layout = ui_layout, compact = true, selected = current, item_width = width or 62, to = to, options = items }
 end
 local function hairline() return ui.row { class = "mm-hairline", height = 1, shrink = false } end
 local function group(...) return ui.column { class = "mm-group", shrink = false, ... } end
@@ -165,7 +167,7 @@ local function list_layout_picker(position, layout)
 				ui.text { "Switch anytime from the toolbar or View menu (⇧⌘L).", tone = "muted", size = "small" },
 			},
 			if position == "automatic" then ui.text { "Following " .. preset_name .. " (" .. preset_pos .. ")", size = "small", tone = "muted" }
-			else ui.button { label = "Use " .. preset_name .. " default (" .. preset_pos .. ")", small = true, msg = { list_position = "automatic" } },
+			else layout_button { layout = layout, compact = true, label = "Use " .. preset_name .. " default (" .. preset_pos .. ")", msg = { list_position = "automatic" } },
 		},
 		ui.row { class = "mm-layout-tiles", justify = "center", shrink = false,
 			card("left", "Left", "Beside reader · Mail.app style"),
@@ -194,7 +196,17 @@ local function save(state, also, reset)
 	return state, effects
 end
 local function family(name) return if name == ".AppleSystemUIFont" then "System" else name end
-local function action(label, name) return ui.button { label = label, msg = { action = name }, to = "provider:mail" } end
+local function action(ui_layout, label, name, opts)
+	return layout_button {
+		layout = ui_layout,
+		label = label,
+		compact = if opts and opts.compact ~= nil then opts.compact else false,
+		variant = opts and opts.variant,
+		icon = opts and opts.icon,
+		msg = { action = name },
+		to = "provider:mail",
+	}
+end
 
 return mod {
 	title = "Moonmail Settings",
@@ -342,9 +354,10 @@ return mod {
 		end
 		local title = "Settings"
 		for _, entry in PAGES do if entry[1] == state.page then title = entry[2] end end
+		local ui_layout = v.layout or (mail.preferences or {}).layout or "mail"
 		local content
-		if state.page == "fonts" then content = fonts { state = state, mail = mail }
-		elseif state.page == "account" then content = accounts { state = state, mail = mail, sync = sync, calendar = app.calendar }
+		if state.page == "fonts" then content = fonts { state = state, mail = mail, layout = ui_layout }
+		elseif state.page == "account" then content = accounts { state = state, mail = mail, sync = sync, calendar = app.calendar, layout = ui_layout }
 		elseif state.page == "appearance" then
 			local height = (mail.preferences or {}).folder_row_height or 20
 			local list_position = (mail.preferences or {}).list_position or "automatic"
@@ -353,33 +366,36 @@ return mod {
 			end
 			content = page(
 				group(
-					row("Color scheme", nil, segmented({ { "system", "Auto" }, { "light", "Light" }, { "dark", "Dark" } }, mode, "app:appearance")),
+					row("Color scheme", nil, segmented(ui_layout, { { "system", "Auto" }, { "light", "Light" }, { "dark", "Dark" } }, mode, "app:appearance")),
 					hairline(),
-					row("Window layout", "Toolbar and sidebar style. Also in the View menu (⌘1, ⌘2, ⌘3).", segmented({ { "mailmate", "MailMate" }, { "mail", "Mail.app" }, { "moonmail", "Moonmail" } }, v.layout, nil, 76)),
+					row("Window layout", "Toolbar and sidebar style. Also in the View menu (⌘1, ⌘2, ⌘3).", segmented(ui_layout, { { "mailmate", "MailMate" }, { "mail", "Mail.app" }, { "moonmail", "Moonmail" } }, v.layout, nil, 76)),
 					hairline(),
 					list_layout_picker(list_position, v.layout),
 					hairline(),
 					row("Folder row height", nil, ui.row { align = "center", gap = "small",
-						ui.button { label = "−", small = true, tooltip = "Decrease folder row height", disabled = height <= 20, msg = { action = "folder_spacing", step = -2 }, to = "provider:mail" },
+						layout_button { layout = ui_layout, compact = true, label = "−", tooltip = "Decrease folder row height", disabled = height <= 20, msg = { action = "folder_spacing", step = -2 }, to = "provider:mail" },
 						ui.text { tostring(height) .. " pt" },
-						ui.button { label = "+", small = true, tooltip = "Increase folder row height", disabled = height >= 32, msg = { action = "folder_spacing", step = 2 }, to = "provider:mail" },
+						layout_button { layout = ui_layout, compact = true, label = "+", tooltip = "Increase folder row height", disabled = height >= 32, msg = { action = "folder_spacing", step = 2 }, to = "provider:mail" },
 					}),
 					hairline(),
 					icon_picker(v.app_icon)
 				),
 				ui.text { "Fonts", class = "mm-section-title" },
 				group(font_row("interface_family", "Interface & mailboxes", v.font_size), hairline(), font_row("list_family", "Messages & Correspondence", v.font_size), hairline(), font_row("reader_family", "Message reader", v.reader_size)),
-				ui.row { align = "center", shrink = false, ui.spacer {}, ui.button { label = "Restore Defaults", msg = "defaults" } }
+				ui.row { align = "center", shrink = false, ui.spacer {}, layout_button { layout = ui_layout, label = "Restore Defaults", msg = "defaults" } }
 			)
 		elseif state.page == "reading" then
 			local list_position = (mail.preferences or {}).list_position or "automatic"
 			content = page(
 				group(
-					row("Message list layout", "Left shows cards beside the reader; Top shows a MailMate-style table above the reader.", segmented({ { "left", "Left" }, { "top", "Top" }, { "automatic", "Preset" } }, list_position, nil, 62, "list_position")),
+					row("Message list layout", "Left shows cards beside the reader; Top shows a MailMate-style table above the reader.", segmented(ui_layout, { { "left", "Left" }, { "top", "Top" }, { "automatic", "Preset" } }, list_position, nil, 62, "list_position")),
 					hairline(),
-					row("Message renderer", "Native uses GPUI. WebKit preserves more of the sender’s layout.", ui.row { gap = "small",
-						ui.button { label = "Native", small = true, variant = if v.reader_renderer == "native" then "primary" else nil, msg = { field = "reader_renderer", value = "native" } },
-						ui.button { label = "WebKit", small = true, variant = if v.reader_renderer == "webkit" then "primary" else nil, msg = { field = "reader_renderer", value = "webkit" } },
+					row("Message renderer", "Native uses GPUI. WebKit preserves more of the sender’s layout.", layout_segmented {
+						layout = ui_layout, compact = true, selected = v.reader_renderer, item_width = 68,
+						options = {
+							{ id = "native", label = "Native", msg = { field = "reader_renderer", value = "native" } },
+							{ id = "webkit", label = "WebKit", msg = { field = "reader_renderer", value = "webkit" } },
+						},
 					}),
 					hairline(),
 					row("Automatically load remote images", "Senders can see when you read mail. Junk and Trash always block remote images.", switch(v.load_remote_images, { toggle = "load_remote_images" })),
@@ -392,7 +408,7 @@ return mod {
 					hairline(),
 					row("Look up OpenPGP keys", "Allow GnuPG to fetch missing recipient keys when sending. A signer’s key is fetched only when you choose Look up key, since the lookup can tell the sender you opened the message.", switch(v.lookup_keys, { toggle = "lookup_keys" })),
 					hairline(),
-					row("Encrypted message search", "Unlock the messages you included in search. Their decrypted text stays in memory until you quit.", ui.row {gap = "small", action("Unlock search", "security_unlock_search"), action("Clear list", "security_clear_search")}),
+					row("Encrypted message search", "Unlock the messages you included in search. Their decrypted text stays in memory until you quit.", ui.row { gap = "small", action(ui_layout, "Unlock search", "security_unlock_search", { compact = true }), action(ui_layout, "Clear list", "security_clear_search", { compact = true, variant = "ghost" }) }),
 					hairline(),
 					row("Group messages into threads", "Expand a conversation using its disclosure arrow.", switch(v.threaded, { toggle = "threaded" })),
 					hairline(),
@@ -405,7 +421,7 @@ return mod {
 					row("Menu bar counts", "Unread Inbox and flagged messages beside the clock, with Sync in its menu.", switch(badges.menu_bar == true, { action = "unread_badges", menu_bar = badges.menu_bar ~= true }, "provider:mail"))
 				),
 				caption("Click From, Subject or Date to sort; click again to reverse. Expanded threads page through all matching messages with First / Next 100."),
-				columns { mail = mail }
+				columns { mail = mail, layout = ui_layout }
 			)
 		elseif state.page == "junk" then
 			local sieve = mail.spamsieve
@@ -425,15 +441,15 @@ return mod {
 				table.insert(controls, hairline())
 				local choices = {}
 				for _, value in { 0, 10, 25, 50 } do
-					table.insert(choices, ui.button { label = if value == 0 then "Off" else tostring(value), small = true, variant = if sieve.good_below == value then "primary" else nil, msg = { action = "spamsieve_settings", good_below = value }, to = "provider:mail" })
+					table.insert(choices, { id = value, label = if value == 0 then "Off" else tostring(value), msg = { action = "spamsieve_settings", good_below = value } })
 				end
-				table.insert(controls, row("Mark as Not Junk below", "Apply the Not Junk keyword to scores below this value.", ui.row { gap = "small", table.unpack(choices) }))
+				table.insert(controls, row("Mark as Not Junk below", "Apply the Not Junk keyword to scores below this value.", layout_segmented { layout = ui_layout, compact = true, selected = sieve.good_below or 0, item_width = 48, to = "provider:mail", options = choices }))
 			end
 			local sections = {}
 			if sieve then
 				table.insert(sections, group(table.unpack(controls)))
 				table.insert(sections, caption("Requires SpamSieve for macOS and permission to control it. Scores of 50 or higher are marked as Junk."))
-				if mail.spamsieve_error and sieve.enabled then table.insert(sections, row("Filtering paused", mail.spamsieve_error, action("Retry", "spamsieve_settings"))) end
+				if mail.spamsieve_error and sieve.enabled then table.insert(sections, row("Filtering paused", mail.spamsieve_error, action(ui_layout, "Retry", "spamsieve_settings", { compact = true }))) end
 			end
 			local reporting = {}
 			for _, account in mail.accounts or {} do
@@ -457,18 +473,18 @@ return mod {
 			local accounts = {}
 			for _, status in sync.account_sync_status or mail.account_sync_status or {} do table.insert(accounts, caption(status)) end
 			for _, option in { { "0", "Manual" }, { "1", "1 min" }, { "5", "5 min" }, { "15", "15 min" }, { "30", "30 min" } } do
-				table.insert(choices, ui.button { label = option[2], small = true, variant = if v.sync_minutes == option[1] then "primary" else nil, msg = { sync_minutes = option[1] } })
+				table.insert(choices, { id = option[1], label = option[2], msg = { sync_minutes = option[1] } })
 			end
 			content = page(
-				group(row("Refresh all folders", "INBOX receives live updates when the server supports IDLE.", nil), ui.row { padding = "normal", shrink = false, table.unpack(choices) }),
+				group(row("Refresh all folders", "INBOX receives live updates when the server supports IDLE.", nil), ui.row { padding = "normal", shrink = false, layout_segmented { layout = ui_layout, compact = true, selected = v.sync_minutes, options = choices } }),
 				ui.column { gap = "small", table.unpack(accounts) },
 				caption("Transient connection failures reconnect after 30 seconds, doubling up to 15 minutes. Authentication, storage and incomplete-sync errors pause automatic sync until you use Sync."),
 				caption("Stop Sync waits for the current command and pauses automatic sync. Queued messages require an explicit Send."),
-				ui.row { action("Sync now", "sync"), action("Stop Sync", "cancel_sync") }
+				ui.row { gap = "small", action(ui_layout, "Sync now", "sync", { variant = "primary", icon = "refresh-cw" }), action(ui_layout, "Stop Sync", "cancel_sync", { variant = "danger" }) }
 			)
 		else
 			content = page(
-				group(row("Local archive", mail.root or "", action("Rebuild Index", "reindex")), hairline(), row("Font overrides", mail.font_config or "", nil)),
+				group(row("Local archive", mail.root or "", action(ui_layout, "Rebuild Index", "reindex", { compact = true })), hairline(), row("Font overrides", mail.font_config or "", nil)),
 				caption("Your original messages stay on this Mac. Font changes preserve your other stylesheet customizations.")
 			)
 		end
@@ -506,9 +522,6 @@ return mod {
 		[".mm-switch"] = { padding = 2, radius = 11, background = "foreground/16", transition = "fade 120ms" },
 		[".mm-switch:selected"] = { background = "accent" },
 		[".mm-switch-knob"] = { background = "#ffffff", radius = 9, shadow = "small" },
-		[".mm-segments"] = { padding = 2, radius = 9, background = "foreground/7" },
-		[".mm-segment"] = { radius = 7 },
-		[".mm-segment:selected"] = { background = "settings-control", shadow = "small", weight = "medium" },
 		[".mm-icon-picker"] = { padding = { 12, 14, 14, 14 }, gap = 10 },
 		[".mm-icon-tiles"] = { gap = 26 },
 		[".mm-icon-choice"] = { padding = { 6, 12, 8, 12 }, radius = 14 },

@@ -26,7 +26,7 @@ end
 
 local ROW = 22
 local calendars = use "calendars"
-local calendar_switch = use "segmented"
+local layout_segmented = use "layout-segmented"
 local activity_bar = use "activity-bar"
 local mailbox_chooser = use "mailbox-chooser"
 local folder_manager = use "folder-manager"
@@ -709,21 +709,21 @@ local function reader_fields(mail, selected)
 	return fields
 end
 
-local function reader_strip(mail)
+local function reader_strip(mail, layout)
 	local files = mail.reader_attachments or {}
 	if #files == 0 then return nil end
 	local chips = {}
 	for index, item in files do
 		if index > 12 then
-			table.insert(chips, ui.button { label = tostring(#files - 12) .. " more…", small = true, variant = "ghost", msg = { action = "attachments", message = mail.attachment_message } })
+			table.insert(chips, lbtn(layout, { label = tostring(#files - 12) .. " more…", variant = "ghost", msg = { action = "attachments", message = mail.attachment_message } }))
 			break
 		end
 		table.insert(chips, ui.row { class = "reader-attachment", align = "center", shrink = false, gap = "small", tooltip = item.media_type,
 			ui.icon { name = "paperclip", size = "small" },
 			ui.text { item.name, truncate = true, size = "small", weight = "semibold" },
 			ui.text { file_size(item.bytes), size = "small", tone = "muted" },
-			ui.button { label = "Quick Look", small = true, variant = "ghost", msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" },
-			ui.button { label = "Save…", small = true, variant = "ghost", msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } },
+			lbtn(layout, { label = "Quick Look", variant = "ghost", msg = { action = "attachment_preview", message = mail.attachment_message, part = item.id }, to = "provider:mail" }),
+			lbtn(layout, { label = "Save…", variant = "ghost", msg = { save_attachment = item.id, message = mail.attachment_message, name = item.name } }),
 		})
 	end
 	return ui.row { class = "reader-attachments", wrap = true, shrink = false, align = "center", gap = "small", padding = "small", table.unpack(chips) }
@@ -1273,25 +1273,25 @@ return mod {
 			-- The capture harness can mount the same window body for layout checks.
 			reader = ui.mount "settings"
 		elseif state.pane == "mailbox-chooser" or state.pane == "move-chooser" or state.pane == "copy-chooser" then
-			reader = mailbox_chooser { state = state, mail = mail }
+			reader = mailbox_chooser { state = state, mail = mail, layout = layout }
 		elseif state.pane == "calendars" then
-			reader = calendars { mail = mail, calendar = cal_state, state = state }
+			reader = calendars { mail = mail, calendar = cal_state, state = state, layout = layout }
 		elseif state.pane == "folders" then
-			reader = folder_manager { state = state, mail = mail }
+			reader = folder_manager { state = state, mail = mail, layout = layout }
 		elseif state.pane == "tags" then
-			reader = tags { state = state, mail = mail }
+			reader = tags { state = state, mail = mail, layout = layout }
 		elseif state.pane == "toolbar" then
 			reader = toolbar_editor { state = state, mail = mail, layout = layout }
 		elseif state.pane == "rules" then
-			reader = entry_rules { state = state, mail = mail }
+			reader = entry_rules { state = state, mail = mail, layout = layout }
 		elseif state.pane == "partitions" then
-			reader = search_partitions { mail = mail }
+			reader = search_partitions { mail = mail, layout = layout }
 		elseif state.pane == "lists" then
-			reader = mailbox_views { view = "lists", mail = mail, state = state, row_height = ROW }
+			reader = mailbox_views { view = "lists", mail = mail, state = state, row_height = ROW, layout = layout }
 		elseif state.pane == "mailbox-style" then
-			reader = mailbox_views { view = "style", mail = mail, state = state }
+			reader = mailbox_views { view = "style", mail = mail, state = state, layout = layout }
 		elseif state.pane == "confirm-empty" and state.empty then
-			reader = mailbox_views { view = "empty", mail = mail, state = state }
+			reader = mailbox_views { view = "empty", mail = mail, state = state, layout = layout }
 		elseif state.pane == "export" then
 			reader = ui.column { class = "form", grow = true,
 				ui.text { "Export original messages", class = "title" },
@@ -1347,7 +1347,7 @@ return mod {
 			end
 			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 		elseif state.pane == "operations" then
-			reader = mail_operations { mail = mail, state = state, row_height = math.max(24, ROW) }
+			reader = mail_operations { mail = mail, state = state, row_height = math.max(24, ROW), layout = layout }
 		elseif outgoing then
 			local preview = mail.outbox_reader or {}
 			local item
@@ -1465,8 +1465,8 @@ return mod {
 					if mail.received_date and mail.received_date ~= "" then header_field("Received", mail.received_date) else nil,
 					table.unpack(reader_fields(mail, reader_msg)),
 				},
-				reader_strip(mail),
-				ui.row { class = "reader-notice", height = 30, shrink = false, align = "center",
+				reader_strip(mail, layout),
+				ui.row { class = "reader-notice", height = 32, shrink = false, align = "center",
 					if mail.safety and mail.safety.message == reader_msg.summary.id then
 						ui.row {
 							class = "safety-pill safety-pill-" .. (mail.safety.verdict or "neutral"),
@@ -1480,18 +1480,18 @@ return mod {
 					ui.text { if mail.reader_source == "raw" then "Raw message · read-only" elseif mail.reader_source == "html" then "HTML source · read-only" elseif reader_msg.html and state.rich then "HTML" else "Plain text", size = "small" },
 					if mail.selected_muted then ui.icon { name = "bell-off", size = "small" } else nil,
 					if mail.selected_muted then ui.text { "Muted thread", size = "small", tone = "muted" } else nil,
-					if mail.selected_muted and mail.mute_account then ui.button { label = if mail.mute_archive then "New replies: read + archived" else "New replies: read", small = true, variant = "ghost",
+					if mail.selected_muted and mail.mute_account then lbtn(layout, { label = if mail.mute_archive then "New replies: read + archived" else "New replies: read", variant = "ghost",
 						tooltip = "Toggle whether this account's muted replies that reach the Inbox also move to its Archive folder",
-						msg = { action = "mute_archive", account = mail.mute_account, value = not mail.mute_archive }, to = "provider:mail" } else nil,
+						msg = { action = "mute_archive", account = mail.mute_account, value = not mail.mute_archive }, to = "provider:mail" }) else nil,
 					ui.spacer {},
-					if (mail.unsubscribe or {}).available then ui.button { label = "Unsubscribe…", small = true, variant = "ghost", msg = { unsubscribe_prompt = reader_msg.summary.id } } else nil,
-					ui.button { label = "Save .eml…", small = true, variant = "ghost", msg = { save_message = reader_msg.summary.id } }, ui.button { label = "Links…", small = true, variant = "ghost", msg = "links" }, ui.button { label = "Attachments…", small = true, variant = "ghost", msg = { action = "attachments", message = reader_msg.summary.id } },
-					ui.button { label = "Raw", small = true, variant = if mail.reader_source == "raw" then "outline" else "ghost", tooltip = "Show Raw Message (verified original, read-only)", msg = { action = "reader_source", value = "raw", message = reader_msg.summary.id }, to = "provider:mail" },
-					ui.button { label = "Source", small = true, variant = if mail.reader_source == "html" then "outline" else "ghost", tooltip = "Show HTML Source (read-only)", msg = { action = "reader_source", value = "html", message = reader_msg.summary.id }, to = "provider:mail", disabled = not reader_msg.html },
-					ui.button { icon = "zoom-out", small = true, variant = "ghost", tooltip = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail" },
-					ui.button { label = tostring(mail.reader_zoom or 100) .. "%", small = true, variant = "ghost", tooltip = "Actual Size", msg = { action = "reader_zoom", value = "actual" }, to = "provider:mail" },
-					ui.button { icon = "zoom-in", small = true, variant = "ghost", tooltip = "Zoom In", msg = { action = "reader_zoom", value = "in" }, to = "provider:mail" },
-					ui.button { label = if state.rich and reader_msg.html then "Plain text" else "HTML", small = true, variant = "ghost", msg = "rich", disabled = not reader_msg.html or mail.reader_source ~= nil },
+					if (mail.unsubscribe or {}).available then lbtn(layout, { label = "Unsubscribe…", variant = "ghost", msg = { unsubscribe_prompt = reader_msg.summary.id } }) else nil,
+					lbtn(layout, { label = "Save .eml…", variant = "ghost", msg = { save_message = reader_msg.summary.id } }), lbtn(layout, { label = "Links…", variant = "ghost", msg = "links" }), lbtn(layout, { label = "Attachments…", variant = "ghost", msg = { action = "attachments", message = reader_msg.summary.id } }),
+					lbtn(layout, { label = "Raw", variant = "ghost", on = mail.reader_source == "raw", tooltip = "Show Raw Message (verified original, read-only)", msg = { action = "reader_source", value = "raw", message = reader_msg.summary.id }, to = "provider:mail" }),
+					lbtn(layout, { label = "Source", variant = "ghost", on = mail.reader_source == "html", tooltip = "Show HTML Source (read-only)", msg = { action = "reader_source", value = "html", message = reader_msg.summary.id }, to = "provider:mail", disabled = not reader_msg.html }),
+					lbtn(layout, { icon = "zoom-out", variant = "ghost", tooltip = "Zoom Out", msg = { action = "reader_zoom", value = "out" }, to = "provider:mail" }),
+					lbtn(layout, { label = tostring(mail.reader_zoom or 100) .. "%", variant = "ghost", tooltip = "Actual Size", msg = { action = "reader_zoom", value = "actual" }, to = "provider:mail" }),
+					lbtn(layout, { icon = "zoom-in", variant = "ghost", tooltip = "Zoom In", msg = { action = "reader_zoom", value = "in" }, to = "provider:mail" }),
+					lbtn(layout, { label = if state.rich and reader_msg.html then "Plain text" else "HTML", variant = "ghost", msg = "rich", disabled = not reader_msg.html or mail.reader_source ~= nil }),
 				},
 				unsubscribe_row(state, mail, reader_msg, layout),
 				if mail.invitation_organizer then ui.row { class = "reader-notice", height = 32, shrink = false, align = "center",
@@ -1594,10 +1594,10 @@ return mod {
 			local related_list_key = (if mail.related_thread then "thread" else "pairs") .. "-" .. (mail.related_sort or "date") .. "-" .. tostring(mail.related_ascending == true)
 			local related_selected = if nav_active and opt.selected_id then opt.selected_id elseif selected then selected.summary.id else nil
 			local correspondence_pane = if outgoing then nil else ui.column { grow = true, gap = "none",
-				ui.row { height = 27, class = "correspondence-title", shrink = false, align = "center",
+				ui.row { height = 30, class = "correspondence-title", shrink = false, align = "center",
 					ui.text { if mail.related_thread then "Reply Thread" else "Correspondence", weight = "medium" },
 					ui.spacer {}, ui.text { tostring(related_count) .. " · anchor pinned", class = "muted" },
-					ui.button { icon = "list", small = true, variant = "ghost", tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" },
+					lbtn(layout, { icon = "list", variant = "ghost", on = mail.related_thread == true, tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" }),
 				},
 				table_header(true, state, mail),
 				rows(related, related_selected, true, related_list_key, false, columns(mail, true, state), false, list_font_size, related_scroll, related_asc, related_loading, opt_mut),
@@ -1658,21 +1658,33 @@ return mod {
 		local cal_rev = if cal then (cal.revision or "") else ""
 		local pending_mode = if state.calendar_pending and state.calendar_pending.revision == cal_rev then state.calendar_pending.mode else nil
 		local active_cal_mode = pending_mode or (if cal then cal.mode else "month")
+		local function cal_tool_btn(icon, tip, msg, on)
+			if layout == "mailmate" then
+				return flat_tool(icon, tip, msg, nil, false, on, "muted-foreground")
+			elseif layout == "moonmail" then
+				return sq_btn(icon, tip, msg, nil, false, on, "muted-foreground")
+			end
+			return circle_btn(icon, tip, msg, nil, false, on)
+		end
+		local cal_toolbar_class = if layout == "mailmate" then "toolbar-mailmate" elseif layout == "moonmail" then "toolbar-moonmail" else "toolbar-mail"
 		local calendar_toolbar = if showing_calendar then
-			ui.row { height = if layout == "mailmate" then 46 else 52, shrink = false, align = "center", drag = true, class = "toolbar-mail",
+			ui.row { height = if layout == "mailmate" then 46 else 52, shrink = false, align = "center", drag = true, class = cal_toolbar_class,
 				if layout ~= "moonmail" or state.sidebar_hidden then ui.row { width = 76, shrink = false } else nil,
-				if state.sidebar_hidden and layout ~= "mailmate" then circle_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar") else nil,
-				circle_btn("panel-left", "Calendar sources", "calendar-sources", nil, false, state.calendar_sources),
-				if cal and cal.selected and not cal.folder then circle_btn("plus", "New invitation", { calendar_compose = cal.invitation_id, day = cal.anchor }) else nil,
+				if state.sidebar_hidden and layout ~= "mailmate" then cal_tool_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar") else nil,
+				cal_tool_btn("panel-left", "Calendar sources", "calendar-sources", state.calendar_sources),
+				if cal and cal.selected and not cal.folder then cal_tool_btn("plus", "New invitation", { calendar_compose = cal.invitation_id, day = cal.anchor }) else nil,
 				ui.spacer {},
-				calendar_switch { selected = active_cal_mode,
+				layout_segmented {
+					layout = layout,
+					selected = active_cal_mode,
 					options = {
 						{ id = "day", label = "Day", msg = { calendar_mode = "day", revision = cal_rev } },
 						{ id = "week", label = "Week", msg = { calendar_mode = "week", revision = cal_rev } },
 						{ id = "month", label = "Month", msg = { calendar_mode = "month", revision = cal_rev } },
 						{ id = "year", label = "Year", msg = { calendar_mode = "year", revision = cal_rev } },
-					} },
-				ui.spacer {}, ui.text { "Local time", tone = "muted" }, circle_btn("bot", "Assistant · ⌘J", "toggle-agent", nil, false, state.agent_open),
+					},
+				},
+				ui.spacer {}, ui.text { "Local time", tone = "muted" }, cal_tool_btn("bot", "Assistant · ⌘J", "toggle-agent", state.agent_open),
 			} else nil
 		local window
 		if showing_calendar and layout == "mail" then

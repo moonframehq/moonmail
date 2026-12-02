@@ -13,16 +13,28 @@ local function build(props)
 	local variant = props.variant or "default"
 	local compact = props.compact == true
 	local disabled = props.disabled == true
+	local label = props.label or props[1]
+	local has_label = label ~= nil and label ~= ""
+	local has_chip = props.chip ~= nil and props.chip ~= ""
+	local icon_only = props.icon ~= nil and not has_label and not has_chip
 	local heights = HEIGHTS[layout] or HEIGHTS.mail
 	local height = if compact then heights.compact else heights.normal
-	local shape = if compact then ("mm-btn-" .. layout .. "-compact") else ("mm-btn-" .. layout)
+	local shape
+	if icon_only then
+		shape = if layout == "mail" then "mm-btn-mail-icon"
+			elseif compact then ("mm-btn-" .. layout .. "-icon-compact")
+			else ("mm-btn-" .. layout .. "-icon")
+	else
+		shape = if compact then ("mm-btn-" .. layout .. "-compact") else ("mm-btn-" .. layout)
+	end
 	local surface = if variant == "default" and layout == "mailmate" then "mm-btn-default-mailmate"
 		elseif variant == "default" and layout == "moonmail" then "mm-btn-default-moonmail"
 		else ("mm-btn-" .. variant)
 	local font_size = if compact then 11.5 else 12
-	local icon_size = if compact then 12 else 13
+	local icon_size = if compact then (if icon_only then 13 else 12) else (if icon_only then 14 else 13)
 	local text_color = if variant == "primary" then "#ffffff"
 		elseif variant == "danger" then "stop"
+		elseif variant == "warn" then "safety-warn"
 		elseif variant == "accent" then "accent"
 		elseif variant == "ghost" and not props.on then "muted-foreground"
 		else nil
@@ -33,18 +45,19 @@ local function build(props)
 	if props.icon then
 		table.insert(children, ui.icon { name = props.icon, style = { font_size = icon_size, color = text_color } })
 	end
-	if props.label and props.label ~= "" then
-		table.insert(children, ui.text { props.label, style = { font_size = font_size, weight = "medium", color = text_color } })
+	if has_label then
+		table.insert(children, ui.text { label, style = { font_size = font_size, weight = "medium", color = text_color } })
 	end
-	if props.chip and props.chip ~= "" then
+	if has_chip then
 		table.insert(children, ui.row { height = 18, shrink = false, align = "center", justify = "center", class = chip_class,
 			ui.text { props.chip, style = { font_size = 11, weight = "semibold", color = if props.chip_danger then "stop" else "accent" } },
 		})
 	end
 	return ui.row {
+		width = if icon_only then height else nil,
 		height = height,
 		shrink = false,
-		hug = true,
+		hug = not icon_only,
 		align = "center",
 		justify = "center",
 		class = "mm-btn " .. shape .. " " .. surface,

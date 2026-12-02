@@ -1,3 +1,5 @@
+local layout_button = use "layout-button"
+
 local function matches(mail, query, moving)
 	local words = {}
 	for word in string.gmatch(string.lower(query), "%S+") do table.insert(words, word) end
@@ -22,6 +24,7 @@ end
 
 local function build(props)
 	local state, mail = props.state, props.mail
+	local layout = props.layout or (mail.preferences or {}).layout or "mail"
 	local copying = state.pane == "copy-chooser"
 	local moving = state.pane == "move-chooser" or copying
 	local folders, total = matches(mail, state.chooser_query or "", moving)
@@ -36,7 +39,7 @@ local function build(props)
 			change = "chooser-query", submit = choice(folders[index]),
 			keys = { down = { chooser_step = 1, count = #folders }, up = { chooser_step = -1, count = #folders }, escape = "chooser-cancel" },
 		},
-		ui.row { ui.text { "↑ / ↓ select · Enter " .. (if copying then "copies" elseif moving then "moves" else "opens") .. " · Escape cancels", tone = "muted" }, ui.button { label = "Cancel", small = true, msg = "chooser-cancel" } },
+		ui.row { align = "center", ui.text { "↑ / ↓ select · Enter " .. (if copying then "copies" elseif moving then "moves" else "opens") .. " · Escape cancels", tone = "muted" }, layout_button { layout = layout, compact = true, variant = "ghost", label = "Cancel", msg = "chooser-cancel" } },
 		ui.text { tostring(total) .. " matching mailboxes" .. (if total > 100 then " · showing first 100; keep typing to narrow" else ""), tone = "muted" },
 	}
 	local rows = {}
@@ -45,7 +48,7 @@ local function build(props)
 			ui.text { if position == index then "›" else " ", tone = "accent" },
 			ui.column { grow = true, ui.text { folder.name, weight = "semibold", truncate = true }, ui.text { folder.account, tone = "muted", truncate = true } },
 			ui.text { tostring(folder.unread) .. " unread", tone = "muted" },
-			ui.button { label = if copying then "Copy here" elseif moving then "Move here" else "Open", small = true, msg = choice(folder) },
+			layout_button { layout = layout, compact = true, label = if copying then "Copy here" elseif moving then "Move here" else "Open", msg = choice(folder) },
 		})
 	end
 	return ui.column { class = "form", grow = true,

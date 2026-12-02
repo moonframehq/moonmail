@@ -8,6 +8,7 @@
 -- agent does. Every tool call is in the activity log (the list button).
 
 local agent_chat = use "agent-chat"
+local layout_button = use "layout-button"
 
 local MIN_TEXT_SIZE, DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE = 10, 16, 32
 
@@ -206,7 +207,7 @@ end
 
 -- A send the agent asked for: Moonmail sends only when the user presses
 -- Send, which names the digest of exactly what this card shows.
-local function approval_view(ask)
+local function approval_view(ask, layout)
 	local lines = {
 		ui.row { gap = "small", align = "center",
 			ui.icon { name = "send", size = "small", tone = "warning" },
@@ -230,10 +231,10 @@ local function approval_view(ask)
 	end
 	table.insert(lines, ui.text { (ask.body or "") .. (if ask.truncated then "\n…" else ""), class = "agent-approval-body", wrap = true, lines = 10 })
 	table.insert(lines, ui.row { gap = "small", align = "center",
-		ui.button { "Review", small = true, variant = "ghost", tooltip = "Open it in the composer", msg = { action = "draft_open", id = ask.draft }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Review", variant = "ghost", tooltip = "Open it in the composer", msg = { action = "draft_open", id = ask.draft }, to = "provider:mail" },
 		ui.spacer {},
-		ui.button { "Deny", small = true, variant = "outline", msg = { action = "agent_request", id = ask.id, decision = "deny" }, to = "provider:mail" },
-		ui.button { "Send", small = true, variant = "primary", msg = { action = "agent_request", id = ask.id, decision = "approve", digest = ask.digest, key = ask.key }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Deny", variant = "danger", msg = { action = "agent_request", id = ask.id, decision = "deny" }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Send", variant = "primary", msg = { action = "agent_request", id = ask.id, decision = "approve", digest = ask.digest, key = ask.key }, to = "provider:mail" },
 	})
 	return ui.column { class = "agent-approval", table.unpack(lines) }
 end
@@ -332,9 +333,10 @@ return mod {
 
 	view = function(state, app)
 		local mail = app.mail or {}
+		local layout = (mail.preferences or {}).layout or "mail"
 		local approvals = {}
 		for _, ask in (mail.agent and mail.agent.approvals) or {} do
-			table.insert(approvals, approval_view(ask))
+			table.insert(approvals, approval_view(ask, layout))
 		end
 		local transcript = current_transcript(app.chat and app.chat.chats, state.chat)
 		local body
@@ -365,22 +367,23 @@ return mod {
 			}
 		end
 		return ui.column { grow = true, gap = "none", class = "agent-panel",
-			ui.row { class = "agent-bar", height = 36, shrink = false, align = "center", gap = "small",
+			ui.row { class = "agent-bar", height = 38, shrink = false, align = "center", gap = "small",
 				ui.icon { name = "bot", size = "small" },
 				ui.text { if state.page == "prompt" then "Sent prompts" elseif state.page == "log" then "Agent activity" else "Assistant", weight = "semibold" },
 				ui.spacer {},
-				ui.button { "New chat", small = true, variant = "outline", tooltip = "Start a new conversation", msg = "new" },
+				layout_button { layout = layout, compact = true, label = "New chat", variant = "default", tooltip = "Start a new conversation", msg = "new" },
 			},
-			ui.row { class = "agent-bar", height = 32, shrink = false, align = "center", gap = "small",
-				not state.page and ui.button { "A−", small = true, variant = "ghost", tooltip = "Decrease conversation text size", disabled = state.text_size <= MIN_TEXT_SIZE, msg = "smaller" },
-				not state.page and ui.button { "A+", small = true, variant = "ghost", tooltip = "Increase conversation text size", disabled = state.text_size >= MAX_TEXT_SIZE, msg = "larger" },
-				ui.button {
-					if state.page == "prompt" then "Back to chat" else "Prompt",
-					small = true, variant = if state.page == "prompt" then "outline" else "ghost",
+			ui.row { class = "agent-bar", height = 34, shrink = false, align = "center", gap = "small",
+				not state.page and layout_button { layout = layout, compact = true, label = "A−", variant = "ghost", tooltip = "Decrease conversation text size", disabled = state.text_size <= MIN_TEXT_SIZE, msg = "smaller" },
+				not state.page and layout_button { layout = layout, compact = true, label = "A+", variant = "ghost", tooltip = "Increase conversation text size", disabled = state.text_size >= MAX_TEXT_SIZE, msg = "larger" },
+				layout_button {
+					layout = layout, compact = true,
+					label = if state.page == "prompt" then "Back to chat" else "Prompt",
+					variant = "ghost", on = state.page == "prompt",
 					tooltip = if state.page == "prompt" then "Back to conversation" else "Show prompts sent in this conversation",
 					msg = "prompt",
 				},
-				ui.button { icon = "list", small = true, variant = if state.page == "log" then "outline" else "ghost", tooltip = "Agent activity log", msg = "log" },
+				layout_button { layout = layout, compact = true, icon = "list", variant = "ghost", on = state.page == "log", tooltip = "Agent activity log", msg = "log" },
 			},
 			#approvals > 0 and ui.column { gap = "small", padding = "normal", shrink = false, table.unpack(approvals) },
 			ui.column { grow = true, gap = "none", style = if state.page then nil else { font_size = state.text_size }, body },

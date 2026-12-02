@@ -1,6 +1,7 @@
 local calendar = use "week-calendar"
 local calendar_month = use "calendar-month"
 local calendar_year = use "calendar-year"
+local layout_button = use "layout-button"
 local weekdays = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
 
 return component {
@@ -8,19 +9,20 @@ return component {
 	example = { mail = {}, calendar = {}, state = {} },
 	build = function(props)
 		local mail, state = props.mail, props.state
+		local layout = props.layout or (mail.preferences or {}).layout or "mail"
 		local cal_state = props.calendar or {}
 		local view = cal_state.view or mail.calendar
 		local cal_writing = if cal_state.writing ~= nil then cal_state.writing else mail.calendar_writing
 		local cal_sync = cal_state.sync_status or mail.calendar_sync_status
-		local function button(label, msg, icon)
-			return ui.button { label = label, msg = msg, icon = icon, small = true, disabled = cal_writing, to = "provider:calendar" }
+		local function button(label, msg, icon, variant)
+			return layout_button { layout = layout, compact = true, label = label, msg = msg, icon = icon, variant = variant, disabled = cal_writing, to = "provider:calendar" }
 		end
 		local function jump(anchor, mode)
 			return { action = "calendar_jump", anchor = anchor, mode = mode or view.mode }
 		end
 		local sources = { ui.text { "Calendar sources", weight = "semibold" },
 			button("Calendar folder", { action = "calendar_folder" }, "folder"),
-			ui.button { label = "Choose .ics folder…", small = true, msg = "calendar-folder-picker" } }
+			layout_button { layout = layout, compact = true, label = "Choose .ics folder…", msg = "calendar-folder-picker" } }
 		if view and view.folder then table.insert(sources, ui.text { view.folder, tone = "muted" }) end
 		local catalog = cal_state.catalog or {}
 		for _, account in mail.account_details or {} do
@@ -31,13 +33,14 @@ return component {
 				table.insert(sources, ui.text { account.email, tone = "muted", size = "small" })
 				for _, c in collections do
 					local selected = view and view.account == account.email and view.selected and view.selected.id == c.id
-					table.insert(sources, ui.button { label = c.name, small = true, icon = if selected then "check" else "calendar",
+					table.insert(sources, layout_button { layout = layout, compact = true, label = c.name, icon = if selected then "check" else "calendar",
+						variant = if selected then "accent" else "ghost", on = selected,
 						disabled = cal_writing or account.offline, to = "provider:calendar",
 						msg = { action = "calendar_load", account = account.email, calendar = c.id, anchor = if view then view.anchor else nil, mode = if view then view.mode else nil } })
 				end
 			end
 		end
-		table.insert(sources, ui.button { label = "Account Settings…", small = true, msg = "open-accounts", to = "settings" })
+		table.insert(sources, layout_button { layout = layout, compact = true, variant = "ghost", label = "Account Settings…", msg = "open-accounts", to = "settings" })
 		local body = {}
 		local width = math.max(280, state.calendar_width or 1200)
 		local colors = {}
@@ -55,7 +58,7 @@ return component {
 				ui.text { view.title, style = { font_size = 26, weight = "semibold" } }, ui.spacer {},
 				if cal_sync then ui.text { cal_sync, tone = "muted" } else nil,
 				if view.selected then ui.text { if view.folder then "Local folder · " .. view.selected.name else view.selected.name, tone = "muted" } else nil,
-				ui.button { label = "Sources", small = true, msg = "calendar-sources" },
+				layout_button { layout = layout, compact = true, label = "Sources", on = state.calendar_sources == true, msg = "calendar-sources" },
 				button("", { action = "calendar_jump", anchor = view.anchor, mode = view.mode, refresh = true }, "refresh-cw"), button("", jump(view.previous), "chevron-left"),
 				button("Today", jump(view.today)), button("", jump(view.next), "chevron-right"),
 			})
@@ -67,16 +70,16 @@ return component {
 					table.insert(fields, ui.input { id = "calendar-" .. field[1], placeholder = field[2], change = { calendar_field = field[1] }, value = state.calendar_compose[field[1]] or "" })
 				end
 				table.insert(fields, ui.row {
-					button("Send invitation", { action = "calendar_invite", invitation_id = view.invitation_id, account = view.account, calendar = view.selected.id, anchor = view.anchor, mode = view.mode, title = state.calendar_compose.title, guest = state.calendar_compose.guest, start = state.calendar_compose.start, ["end"] = state.calendar_compose["end"] }),
-					ui.button { label = "Close", msg = "calendar-compose", small = true },
+					button("Send invitation", { action = "calendar_invite", invitation_id = view.invitation_id, account = view.account, calendar = view.selected.id, anchor = view.anchor, mode = view.mode, title = state.calendar_compose.title, guest = state.calendar_compose.guest, start = state.calendar_compose.start, ["end"] = state.calendar_compose["end"] }, nil, "primary"),
+					layout_button { layout = layout, compact = true, variant = "ghost", label = "Close", msg = "calendar-compose" },
 				})
 				table.insert(body, ui.column { padding = "small", table.unpack(fields) })
 			elseif event then
 				table.insert(body, ui.row { align = "center", padding = "small",
 					ui.column { grow = true, ui.text { event.title, weight = "semibold" }, ui.text { event.start .. (if event["end"] ~= "" then " – " .. event["end"] else ""), tone = "muted" },
 						if #event.accepted_guests > 0 then ui.text { "Accepted · " .. table.concat(event.accepted_guests, ", ") } else nil },
-					if event.pending and not view.folder then button("Accept invitation", { action = "calendar_accept", account = view.account, calendar = view.selected.id, anchor = view.anchor, mode = view.mode, event = event.id, etag = event.etag }, "check") else nil,
-					ui.button { label = "Close", small = true, msg = "calendar-details-close" },
+					if event.pending and not view.folder then button("Accept invitation", { action = "calendar_accept", account = view.account, calendar = view.selected.id, anchor = view.anchor, mode = view.mode, event = event.id, etag = event.etag }, "check", "primary") else nil,
+					layout_button { layout = layout, compact = true, variant = "ghost", label = "Close", msg = "calendar-details-close" },
 				})
 			end
 			if view.mode == "year" then
