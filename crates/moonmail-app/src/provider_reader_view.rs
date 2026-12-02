@@ -452,14 +452,31 @@ impl Mail {
                         let mailto = unsubscribe
                             .mailto
                             .context("This message offers no unsubscribe address")?;
-                        let account = self.configured_account()?;
+                        let original = self.archive()?.message_account(id)?;
+                        let account = if moonmail_network::validate_address(&original).is_ok() {
+                            original
+                        } else {
+                            self.configured_account()?
+                        };
+                        let identities = self.archive()?.identities(&account)?;
+                        let headers = self
+                            .archive()?
+                            .reply_headers(
+                                id,
+                                &moonmail_mime::StalwartParser::default(),
+                                &FileBlobs::new(&self.root),
+                            )
+                            .ok();
+                        let identity = self.choose_reply_identity(
+                            &account,
+                            &identities,
+                            headers.as_ref(),
+                            Some(id),
+                            None,
+                        )?;
                         let draft = Draft {
                             id: uuid::Uuid::new_v4().to_string(),
-                            identity: moonmail_network::choose_identity(
-                                &self.archive()?.identities(&account)?,
-                                &account,
-                                None,
-                            ),
+                            identity,
                             account,
                             recipients: mailto.to,
                             subject: mailto.subject,

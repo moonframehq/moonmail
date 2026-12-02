@@ -50,6 +50,10 @@ pub struct Account {
     /// The account's description in the sidebar and Settings; empty shows the address.
     #[serde(default)]
     pub label: String,
+    /// Optional pattern matching additional addresses received by this account
+    /// (e.g. `*@example.com` or `.*@example\.com`). Empty disables pattern matching.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address_pattern: String,
     /// An offline account keeps its local mail but starts no network work:
     /// no sync, no IDLE, no sending.
     #[serde(default)]
@@ -194,6 +198,7 @@ impl Account {
             jmap_username: String::new(),
             name: String::new(),
             label: String::new(),
+            address_pattern: String::new(),
             offline: false,
             mailbox_schedules: BTreeMap::new(),
             certificate_pins: Vec::new(),
@@ -292,6 +297,7 @@ impl Account {
                 ));
             }
         }
+        crate::address_pattern::validate(&self.address_pattern)?;
         crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
         crate::certificate_trust::validate_pins(self)
     }

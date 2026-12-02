@@ -170,25 +170,38 @@ impl Mail {
                             configured
                         };
                         let identities = self.archive()?.identities(&account)?;
-                        let identity = moonmail_network::choose_identity(
-                            &identities,
+                        let identity = self.choose_reply_identity(
                             &account,
+                            &identities,
                             Some(&headers),
-                        );
+                            Some(detail_id),
+                            None,
+                        )?;
                         let mut draft = if matches!(action, "forward" | "forward_text") {
                             moonmail_network::compose_forward(&detail, &headers, &account)?
                         } else {
-                            moonmail_network::compose_reply_with_identities(
-                                &detail,
-                                headers,
-                                &account,
-                                if action == "reply_all" {
-                                    moonmail_network::ReplyMode::All
-                                } else {
-                                    moonmail_network::ReplyMode::Sender
-                                },
-                                &identities,
-                            )?
+                            let mode = if action == "reply_all" {
+                                moonmail_network::ReplyMode::All
+                            } else {
+                                moonmail_network::ReplyMode::Sender
+                            };
+                            if let Some(account_config) = Account::load_for(&self.root, &account)? {
+                                moonmail_network::compose_reply_for_account(
+                                    &detail,
+                                    headers,
+                                    &account_config,
+                                    mode,
+                                    &identities,
+                                )?
+                            } else {
+                                moonmail_network::compose_reply_with_identities(
+                                    &detail,
+                                    headers,
+                                    &account,
+                                    mode,
+                                    &identities,
+                                )?
+                            }
                         };
                         draft.identity = identity;
                         draft
@@ -272,11 +285,8 @@ impl Mail {
                         .any(|item| item.email == account),
                     "This sending account is no longer connected"
                 );
-                let identity = if text("identity").is_empty() {
-                    None
-                } else {
-                    Some(self.archive()?.identity(&account, &text("identity"))?)
-                };
+                let identity_id = text("identity");
+                let identity = self.resolve_draft_identity(&draft, &account, &identity_id)?;
                 // The SMTP account and frozen From/Reply-To identity change
                 // together. Edited text, signatures, recipients and files stay.
                 draft.account = account;
@@ -295,14 +305,9 @@ impl Mail {
                 if action == "draft_signature" {
                     moonmail_network::insert_signature(&mut draft);
                 } else {
-                    draft.identity = if text("identity").is_empty() {
-                        None
-                    } else {
-                        Some(
-                            self.archive()?
-                                .identity(&draft.account, &text("identity"))?,
-                        )
-                    };
+                    let identity_id = text("identity");
+                    draft.identity =
+                        self.resolve_draft_identity(&draft, &draft.account, &identity_id)?;
                 }
                 let draft_to_save = draft.clone();
                 self.write_high("save_draft", move |archive| {

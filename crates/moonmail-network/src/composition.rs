@@ -1,7 +1,7 @@
 use {
     crate::{
-        Error, Result,
-        recipients::{address_key, editable, unique},
+        Account, AddressPattern, Error, Result,
+        recipients::{address_key, editable},
         validate_address,
     },
     moonmail_core::{MailDetail, MailboxAddress, ReplyHeaders},
@@ -35,6 +35,38 @@ pub fn compose_reply_with_identities(
     mode: ReplyMode,
     identities: &[moonmail_store::Identity],
 ) -> Result<Draft> {
+    compose_reply_inner(detail, headers, account, mode, identities, None)
+}
+
+/// Account-aware reply composition that also treats addresses matching
+/// `account.address_pattern` as owned (for Reply-All self-exclusion and
+/// replying to one's own sent messages).
+pub fn compose_reply_for_account(
+    detail: &MailDetail,
+    headers: ReplyHeaders,
+    account: &Account,
+    mode: ReplyMode,
+    identities: &[moonmail_store::Identity],
+) -> Result<Draft> {
+    let pattern = AddressPattern::compile(&account.address_pattern)?;
+    compose_reply_inner(
+        detail,
+        headers,
+        &account.email,
+        mode,
+        identities,
+        pattern.as_ref(),
+    )
+}
+
+fn compose_reply_inner(
+    detail: &MailDetail,
+    headers: ReplyHeaders,
+    account: &str,
+    mode: ReplyMode,
+    identities: &[moonmail_store::Identity],
+    address_pattern: Option<&AddressPattern>,
+) -> Result<Draft> {
     let addresses = &headers.addresses;
     let preferred = if addresses.reply_to.is_empty() {
         &addresses.from
@@ -54,6 +86,18 @@ pub fn compose_reply_with_identities(
         seen.insert(address_key(&identity.address));
     }
     let owned = seen.clone();
+    let is_owned = |address: &str| {
+        owned.contains(&address_key(address))
+            || address_pattern.is_some_and(|pattern| pattern.matches(address))
+    };
+    let unique_recipients = |values: Vec<MailboxAddress>, seen: &mut HashSet<String>| {
+        values
+            .into_iter()
+            .filter(|address| {
+                !is_owned(&address.address) && seen.insert(address_key(&address.address))
+            })
+            .collect::<Vec<_>>()
+    };
     let validate = |values: &[MailboxAddress]| -> Result<()> {
         for value in values {
             validate_address(&value.address)?;
@@ -66,21 +110,21 @@ pub fn compose_reply_with_identities(
         && addresses
             .from
             .iter()
-            .all(|address| owned.contains(&address_key(&address.address)));
+            .all(|address| is_owned(&address.address));
     let preferred = if sent_by_self {
         &addresses.to
     } else {
         preferred
     };
     validate(preferred)?;
-    let mut to = unique(preferred.clone(), &mut seen);
+    let mut to = unique_recipients(preferred.clone(), &mut seen);
     if matches!(mode, ReplyMode::All) && !sent_by_self {
         validate(&addresses.to)?;
-        to.extend(unique(addresses.to.clone(), &mut seen));
+        to.extend(unique_recipients(addresses.to.clone(), &mut seen));
     }
     let cc = if matches!(mode, ReplyMode::All) {
         validate(&addresses.cc)?;
-        unique(addresses.cc.clone(), &mut seen)
+        unique_recipients(addresses.cc.clone(), &mut seen)
     } else {
         Vec::new()
     };

@@ -79,8 +79,85 @@ impl Mail {
                 };
                 choices.push(json!({"account":account.email,"identity":identity.id,"label":label,"current":current}));
             }
+            if let Some(saved) = draft
+                .filter(|draft| draft.account == account.email)
+                .and_then(|draft| draft.identity.as_ref())
+                .filter(|saved| moonmail_network::is_pattern_identity(saved))
+            {
+                let label = if saved.name.is_empty() {
+                    saved.address.clone()
+                } else {
+                    format!("{} <{}>", saved.name, saved.address)
+                };
+                choices.push(json!({"account":account.email,"identity":saved.id,"label":label,"current":true}));
+            }
         }
         Ok(choices)
+    }
+
+    pub(super) fn resolve_draft_identity(
+        &self,
+        draft: &Draft,
+        account_email: &str,
+        identity_id: &str,
+    ) -> Result<Option<moonmail_store::Identity>> {
+        if identity_id.is_empty() {
+            return Ok(None);
+        }
+        if draft.account == account_email
+            && let Some(saved) = draft.identity.as_ref()
+            && saved.id == identity_id
+            && moonmail_network::is_pattern_identity(saved)
+        {
+            return Ok(Some(saved.clone()));
+        }
+        if let Some(address) = identity_id.strip_prefix("pattern:")
+            && let Some(account) = Account::load_for(&self.root, account_email)?
+            && let Some(identity) = moonmail_network::pattern_identity(&account, address)?
+        {
+            return Ok(Some(identity));
+        }
+        Ok(Some(self.archive()?.identity(account_email, identity_id)?))
+    }
+
+    pub(super) fn choose_reply_identity(
+        &self,
+        account_email: &str,
+        identities: &[moonmail_store::Identity],
+        headers: Option<&moonmail_core::ReplyHeaders>,
+        message_id: Option<MessageId>,
+        raw: Option<&[u8]>,
+    ) -> Result<Option<moonmail_store::Identity>> {
+        let Some(account) = Account::load_for(&self.root, account_email)? else {
+            return Ok(moonmail_network::choose_identity(
+                identities,
+                account_email,
+                headers,
+            ));
+        };
+        let delivered_to = if headers.is_some()
+            && (!account.address_pattern.is_empty() || !identities.is_empty())
+        {
+            if let Some(bytes) = raw {
+                moonmail_mime::delivered_to_addresses(bytes)
+            } else if let Some(id) = message_id {
+                let blob = self.archive()?.message_blob(id)?;
+                FileBlobs::new(&self.root)
+                    .get(&blob)
+                    .map(|bytes| moonmail_mime::delivered_to_addresses(&bytes))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(moonmail_network::choose_identity_for_account(
+            &account,
+            identities,
+            headers,
+            &delivered_to,
+        ))
     }
 
     pub(super) fn configured_account(&self) -> Result<String> {
