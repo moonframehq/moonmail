@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "address-pattern-reply", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
     args = parser.parse_args()
     protected_draft = args.view == "security-compose"
     if protected_draft:
@@ -204,7 +204,7 @@ def main():
         marker = 'pane = "mail", rich ='
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
-        settings_views = ("settings", "fonts", "junk-settings", "sync-settings", "column-settings", "accounts", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
+        settings_views = ("settings", "fonts", "junk-settings", "sync-settings", "column-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
         pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
         if args.view.startswith("calendars"):
             pane = "calendars"
@@ -259,6 +259,15 @@ def main():
                     if args.view == "jmap-setup":
                         setup += '; state.server_config.transport = "jmap"; state.server_config.jmap_auth = "basic"; state.server_config.jmap_url = "mail.example.org"'
                     settings = settings.replace("local v = state.values", setup + "\n\t\tlocal v = state.values", 1)
+                if args.view == "address-pattern-settings":
+                    acct = snapshot["account_details"][0]
+                    details = (
+                        "state.details_account = " + luau(acct["email"])
+                        + "; state.details_name = " + luau(acct["name"])
+                        + "; state.details_label = " + luau(acct["label"])
+                        + "; state.details_address_pattern = " + luau(acct["address_pattern"])
+                    )
+                    settings = settings.replace("local v = state.values", details + "\n\t\tlocal v = state.values", 1)
                 if args.view in ("add-account", "providers"):
                     settings = settings.replace('add_account = false, provider_list = false', 'add_account = true, provider_list = ' + ('true' if args.view == 'providers' else 'false'), 1)
             mod = overlay / "mods/settings"
@@ -278,7 +287,7 @@ def main():
                     {"id": 1, "at": 0, "source": "mcp", "tool": "search", "writes": False, "ok": True, "summary": "search {\"query\":\"is:unread\"}"},
                     {"id": 2, "at": 0, "source": "mcp", "tool": "create_draft", "writes": True, "ok": True, "summary": "Drafted “Re: A quieter place to work”"},
                 ]
-            if args.view in ("compose", "forward", "identity-compose", "from-menu"):
+            if args.view in ("compose", "forward", "identity-compose", "from-menu", "address-pattern-reply"):
                 # Render the real composer mod at its own native window size,
                 # rather than stretching it inside the main mailbox shell.
                 source = (repo / "crates/moonmail-app/app/mods/mail-composer/main.luau").read_text()
@@ -291,8 +300,9 @@ def main():
                     source = source.replace('tab = "overview"', 'tab = "route"', 1)
                 marker = None
             source = source.replace("local mail = app.mail or {}", "local mail = " + luau(snapshot), 1)
-            if args.view == "from-menu":
-                source = source.replace("local window = composer {", "state.from_open = true; state.from_index = 1\n\t\tlocal window = composer {", 1)
+            if args.view in ("from-menu", "address-pattern-reply"):
+                index = 2 if args.view == "address-pattern-reply" else 1
+                source = source.replace("local window = composer {", f"state.from_open = true; state.from_index = {index}\n\t\tlocal window = composer {{", 1)
             if args.view == "search-results":
                 source = source.replace('query = "", email = "",', 'query = ' + luau(snapshot["search"]) + ', email = "",', 1)
             if args.view in ("mailbox-chooser", "move-chooser", "copy-chooser"):

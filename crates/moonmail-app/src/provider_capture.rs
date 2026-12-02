@@ -163,6 +163,55 @@ impl Mail {
                 Account::preset(provider, email)?.save(root)?;
             }
         }
+        if view == "address-pattern-settings" {
+            let mut primary = Account::fastmail("alex@example.org")?;
+            primary.name = "Alex Example".into();
+            primary.label = "FM".into();
+            primary.address_pattern = r"*@example\.org".into();
+            primary.save(root)?;
+            Account::preset(moonmail_network::Provider::Google, "alex@gmail.com")?.save(root)?;
+        }
+        if view == "address-pattern-reply" {
+            let mut primary = Account::fastmail("alex@example.org")?;
+            primary.name = "Alex Example".into();
+            primary.label = "FM".into();
+            primary.address_pattern = r"*@example\.org".into();
+            primary.save(root)?;
+            let stored = moonmail_store::StoredMime::prepare(
+                &moonmail_mime::StalwartParser::default(),
+                &FileBlobs::new(root),
+                concat!(
+                    "From: Clara Chen <clara@example.net>\r\n",
+                    "To: github@example.org, carol@example.net\r\n",
+                    "Cc: ops@example.org, design@example.net\r\n",
+                    "Message-ID: <pr-review@example.net>\r\n",
+                    "Subject: Pull request #42 ready for review\r\n",
+                    "Date: Tue, 1 Dec 2026 09:30:00 +0000\r\n\r\n",
+                    "Could you take a look at the address pattern changes before we merge?\r\n",
+                )
+                .as_bytes(),
+            )?;
+            let id = mail.write_high("capture_pattern_ingest", move |archive| {
+                let inbox = archive.mailbox("alex@example.org", "INBOX")?;
+                archive.ingest_stored_with_keywords(
+                    moonmail_store::IncomingMessage {
+                        account: "alex@example.org",
+                        mailbox: inbox,
+                        origin: "pattern-capture",
+                        epoch: 0,
+                        uid: None,
+                        seen: true,
+                        starred: false,
+                        received_at: 1_796_114_400,
+                        raw: stored,
+                    },
+                    &[],
+                )
+            })?;
+            mail.refresh()?;
+            mail.select(id, false)?;
+            mail.handle(Data::map([("action", Data::from("reply_all"))]))?;
+        }
         if view == "from-menu" {
             for email in ["you@example.com", "work@example.org", "studio@example.net"] {
                 Account::fastmail(email)?.save(root)?;
