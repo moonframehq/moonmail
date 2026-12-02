@@ -513,11 +513,13 @@ each composer). **Help** opens this guide and the issue tracker in the browser.
 Edit's items act on the focused text field, or on the message text when the
 reader has focus.
 
-With no text field focused, ⌘A checks every message in the list you clicked
-last: the main list, or **Correspondence** / **Reply Thread**. Checked related
-rows are highlighted; clicking a row in either list clears them. ⌫ (Message →
-Move to Trash) then trashes the checked messages, or the open message when none
-are checked. Select All checks at most 500 messages; repeat it for more. Trash
+With no text field focused, ⌘A selects every message in the list you clicked
+last: the main list, or **Correspondence** / **Reply Thread**. Shift-click
+selects a contiguous range of rows from the anchor row, and ⌘-click adds or
+removes individual rows. All selected rows are highlighted in both lists; a
+plain click on a row clears the multi-selection. ⌫ (Message → Move to Trash)
+then trashes the selected messages, or the open message when only one is
+selected. Select All checks at most 500 messages; repeat it for more. Trash
 is queued in batches of 100. A message that cannot move alone, such as one
 stored in two folders or one with a pending move, is skipped and counted in the
 status line while the others move. Other bulk actions (flags, junk, export)

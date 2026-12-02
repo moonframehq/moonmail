@@ -62,7 +62,7 @@ impl Mail {
                     archive.set_junk(&ids_for_write, source, unified, junk)
                 })?;
                 self.flush_messages(&ids)?;
-                self.checked.clear();
+                self.clear_checked();
                 self.refresh()?;
                 self.reload_selected()?;
                 let label = if junk { "Junk" } else { "Not Junk" };

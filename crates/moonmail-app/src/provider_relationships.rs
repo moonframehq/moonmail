@@ -76,7 +76,7 @@ impl Mail {
                     unread: item.unread,
                     starred: item.starred,
                     attachments: item.attachments,
-                    checked: self.checked.contains(&item.id),
+                    checked: !self.related_focus && self.checked.contains(&item.id),
                     thread_count: item.thread_count,
                     depth,
                     group: group.0,
@@ -134,7 +134,7 @@ impl Mail {
                 self.expanded.insert(id, Some(next));
             }
         }
-        self.checked.clear();
+        self.clear_checked();
         Ok(())
     }
 

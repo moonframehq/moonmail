@@ -61,13 +61,15 @@ impl Mail {
         }
         self.query.threaded = scope.threaded;
         self.query.before = before;
-        self.checked.clear();
+        self.clear_checked();
+        self.related_focus = false;
         self.collapsed_branches.clear();
         self.expanded.clear();
         self.refresh()?;
         if selected != group {
             self.expanded.insert(group, expanded_before);
         }
+        self.selection_anchor = Some(selected);
         self.select(selected, true)?;
         self.status = if unread {
             "Unread message selected"
@@ -99,7 +101,7 @@ impl Mail {
             }
             self.collapsed_branches.clear();
             self.expanded.clear();
-            self.checked.clear();
+            self.clear_checked();
             self.refresh()?;
             self.scroll_to_row_index(Some(1));
             return Ok(true);
@@ -110,7 +112,7 @@ impl Mail {
         self.query.before = Some(next);
         self.collapsed_branches.clear();
         self.expanded.clear();
-        self.checked.clear();
+        self.clear_checked();
         self.refresh()?;
         self.scroll_to_row_index(Some(1));
         Ok(true)
@@ -125,7 +127,7 @@ impl Mail {
             self.query.before = Some(older);
             self.collapsed_branches.clear();
             self.expanded.clear();
-            self.checked.clear();
+            self.clear_checked();
             self.refresh()?;
             let bottom = self.page.rows.len();
             self.scroll_to_row_index((bottom > 0).then_some(bottom));
@@ -152,7 +154,7 @@ impl Mail {
         };
         self.collapsed_branches.clear();
         self.expanded.clear();
-        self.checked.clear();
+        self.clear_checked();
         self.refresh()?;
         let bottom = self.page.rows.len();
         self.scroll_to_row_index((bottom > 0).then_some(bottom));
@@ -183,6 +185,9 @@ impl Mail {
             _ => None,
         };
         if let Some(id) = next {
+            self.clear_checked();
+            self.related_focus = false;
+            self.selection_anchor = Some(id);
             self.select(id, true)?;
             self.scroll_to_message(id);
         }

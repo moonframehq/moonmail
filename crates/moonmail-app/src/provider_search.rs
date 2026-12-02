@@ -47,7 +47,8 @@ impl Mail {
         self.query.before = None;
         self.collapsed_branches.clear();
         self.expanded.clear();
-        self.checked.clear();
+        self.clear_checked();
+        self.related_focus = false;
         if let Some(predicate) = parsed
             && self.background.is_some()
         {
