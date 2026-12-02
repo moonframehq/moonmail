@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -340,6 +340,16 @@ impl Archive {
                 transaction.execute_batch("ALTER TABLE drafts ADD COLUMN protection_json TEXT; ALTER TABLE drafts ADD COLUMN quote_blob TEXT;")?;
             }
             transaction.execute_batch("CREATE TABLE IF NOT EXISTS encrypted_search(ordinal INTEGER PRIMARY KEY, message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE); PRAGMA user_version=36;")?;
+        }
+        if version < 37 {
+            // When a transfer settled (done, failed, uncertain, cancelled or
+            // dismissed); queued and running ones have none yet.
+            let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('move_operations') WHERE name='finished')", [], |row| row.get(0))?;
+            if !exists {
+                transaction
+                    .execute_batch("ALTER TABLE move_operations ADD COLUMN finished INTEGER;")?;
+            }
+            transaction.execute_batch("PRAGMA user_version=37;")?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;

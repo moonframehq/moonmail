@@ -66,6 +66,18 @@ local function header_field(label, value)
 	}
 end
 
+-- A real checkbox glyph from the icon set, not a text character.
+local function check_box(checked, enabled)
+	if not enabled then return nil end
+	return ui.icon { name = if checked then "square-check" else "square", size = "small", tone = if checked then "accent" else "muted" }
+end
+
+-- When an operation settled, or was queued while it is still pending.
+local function when_label(op)
+	if not op.time then return "" end
+	return ui.date(op.time, { style = "short", time = true })
+end
+
 local function cell(text, width, is_heading, tone, last)
 	local cls = if is_heading then (if last then "mail-table-heading-cell mail-table-heading-last" else "mail-table-heading-cell") else "mail-table-cell"
 	return ui.column {
@@ -129,6 +141,10 @@ local function collect_operations(mail)
 			key = "move:" .. tostring(item.id),
 			id = item.id,
 			kind_label = if is_copy then "Copy" else "Move",
+			-- Unix seconds: queued, and settled once it is no longer pending.
+			created = item.created,
+			finished = item.finished,
+			time = item.finished or item.created,
 			icon = if is_copy then "file-text" else "folder-open",
 			subject = if item.subject and item.subject ~= "" then item.subject else "(No subject)",
 			route = (item.source or "") .. " → " .. (item.destination or ""),
@@ -327,6 +343,9 @@ local function build(props)
 			cmp = if sa < sb then -1 elseif sa > sb then 1 else b.id - a.id
 		elseif sort_key == "account" then
 			cmp = if a.account < b.account then -1 elseif a.account > b.account then 1 else b.id - a.id
+		elseif sort_key == "time" then
+			cmp = (a.time or 0) - (b.time or 0)
+			if cmp == 0 then cmp = a.id - b.id end
 		end
 		if cmp == 0 then cmp = if a.key < b.key then -1 else 1 end
 		return if sort_asc then cmp < 0 else cmp > 0
@@ -368,6 +387,8 @@ local function build(props)
 	local route_w = if table_w >= 760 then 168 else 132
 	local account_w = if table_w >= 860 then 148 else 124
 	local status_w = if table_w >= 720 then 100 else 88
+	local show_when = table_w >= 640
+	local when_w = 132
 
 	local top_bar = ui.row { height = if layout == "mailmate" then 40 else 44, shrink = false, align = "center", class = if layout == "moonmail" then "ops-bar-moonmail" else "ops-bar",
 		layout_segmented {
@@ -415,7 +436,7 @@ local function build(props)
 		ui.row { width = 26, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell",
 			tooltip = "Select all cancelable operations",
 			msg = if #cancelable_keys > 0 then { ops_toggle_all = cancelable_keys, value = not all_cancelable_checked } else nil,
-			ui.text { if all_cancelable_checked then "☑" else "□", tone = if all_cancelable_checked then "accent" else "muted" },
+			check_box(all_cancelable_checked, true),
 		},
 		ui.row { width = 22, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell",
 			ui.text { "●", size = "small", tone = "muted" },
@@ -424,10 +445,11 @@ local function build(props)
 		sort_heading("Subject / Item", nil, "subject", sort_key, sort_asc, false),
 		if show_route then cell("Folder / Route", route_w, true, nil, false) else nil,
 		if show_account then sort_heading("Account", account_w, "account", sort_key, sort_asc, false) else nil,
+		if show_when then sort_heading("When", when_w, "time", sort_key, sort_asc, false) else nil,
 		sort_heading("Status", status_w, "severity", sort_key, sort_asc, true),
 	}
 
-	local cols_key = (if show_route then "r" else "") .. (if show_account then "a" else "") .. tostring(action_w) .. "-" .. tostring(route_w) .. "-" .. tostring(account_w)
+	local cols_key = (if show_route then "r" else "") .. (if show_account then "a" else "") .. (if show_when then "w" else "") .. tostring(action_w) .. "-" .. tostring(route_w) .. "-" .. tostring(account_w)
 	local list_key = filter .. "-" .. sort_key .. "-" .. (if sort_asc then "a" else "d") .. "-" .. cols_key .. "-" .. tostring(#filtered)
 	local table_body = if #filtered > 0 then
 		ui.list {
@@ -447,7 +469,7 @@ local function build(props)
 					ui.row { width = 26, shrink = false, align = "center", justify = "center",
 						msg = if op.cancel_msg then { ops_toggle = op.key } else nil,
 						tooltip = if op.cancel_msg then "Select for bulk cancel" else nil,
-						ui.text { if op.cancel_msg then (if is_checked then "☑" else "□") else "·", tone = if is_checked then "accent" else "muted" },
+						check_box(is_checked, op.cancel_msg ~= nil),
 					},
 					ui.row { width = 22, shrink = false, align = "center", justify = "center",
 						ui.row { width = 7, height = 7, shrink = false, style = { background = DOT_COLORS[op.tone] or "muted-foreground", radius = 999 } },
@@ -459,6 +481,9 @@ local function build(props)
 					cell(op.subject, nil, false),
 					if show_route then cell(op.route, route_w, false, "muted") else nil,
 					if show_account then cell(op.account, account_w, false, "muted") else nil,
+					if show_when then ui.row { width = when_w, shrink = false, align = "center", class = "mail-table-cell",
+						ui.text { when_label(op), truncate = true, tone = "muted" },
+					} else nil,
 					ui.row { width = status_w, shrink = false, align = "center", class = "mail-table-cell",
 						ui.row { shrink = false, align = "center", class = "ops-pill ops-pill-" .. op.tone,
 							ui.text { op.status_label, size = "small", weight = "medium" },
@@ -516,6 +541,8 @@ local function build(props)
 				if selected_op.route ~= "" then header_field("Route", selected_op.route) else nil,
 				if selected_op.account ~= "" then header_field("Account", selected_op.account) else nil,
 				if server_id ~= "" then header_field("Server ID", server_id) else nil,
+				if selected_op.created then header_field("Queued", ui.date(selected_op.created, { style = "medium", time = true })) else nil,
+				if selected_op.finished then header_field("Finished", ui.date(selected_op.finished, { style = "medium", time = true })) else nil,
 			},
 			ui.row { shrink = false, align = "center", gap = "small", class = "ops-notice ops-notice-" .. selected_op.tone,
 				ui.icon { name = if selected_op.tone == "ok" then "check" else "octagon-alert", size = "small" },

@@ -212,7 +212,7 @@ local function table_header(related, state, mail)
 		end
 	end
 	return ui.row { height = 25, shrink = false, gap = "none", class = "mail-table-heading",
-		if not related then cell("✓", 24, true) else nil,
+		if not related then ui.row { width = 24, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", style = { padding = 0 }, tooltip = "Checked for bulk actions", ui.icon { name = "square-check", size = "small" } } else nil,
 		if not related then cell("●", 24, true) else nil,
 		if not related then ui.row { width = 24, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", style = { padding = 0 }, tooltip = "Flagged", ui.icon { name = "app-flag", size = "small" } } else nil,
 		if not related then ui.row { width = 22, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell", tooltip = "Attachments", ui.icon { name = "paperclip", size = "small" } } else nil,
@@ -311,7 +311,7 @@ local function rows(messages, selected_id, multi_selected, related, key, threade
 				cursor = if outgoing then nil else "pointer",
 				msg = if outgoing then { action = "outbox_select", id = mail.id } else nil,
 				pointer = if outgoing then nil else { row_click = mail.id, related = related },
-				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.text { if mail.checked then "☑" else "□", tone = if bright then nil elseif mail.checked then "accent" else "muted", style = if bright then { color = if mail.checked then "#ffffff" else "#ffffffc8" } else nil } } else nil,
+				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.icon { name = if mail.checked then "square-check" else "square", size = "small", tone = if bright then nil elseif mail.checked then "accent" else "muted", style = if bright then { color = if mail.checked then "#ffffff" else "#ffffffc8" } else nil } } else nil,
 				if not related and not outgoing then cell(if unread then "●" else "", 24, false, if bright then nil else "accent", nil, nil, if bright then "#ffffff" else nil) else nil,
 				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", if starred then ui.icon { name = "app-flag", style = { font_size = 13, color = if bright then "flag-selected" else "flag" } } else nil } else nil,
 				if not related and not outgoing then ui.row { width = 22, shrink = false, align = "center", justify = "center", if mail.attachments then ui.icon { name = "paperclip", size = "small", tone = if bright then nil else "muted", style = if bright then { color = "#ffffffc8" } else nil } else nil } else nil,
@@ -367,7 +367,7 @@ local function mail_app_rows(messages, selected_id, multi_selected, key, threade
 				pointer = if outgoing then nil else { row_click = mail.id, related = false },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
 					if threaded then ui.row { width = thread_width, shrink = false, justify = "end", align = "center", thread_disclosure(mail, is_selected) } else nil,
-					if mail.checked then ui.row { width = marker_width, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Uncheck message", ui.text { "☑", tone = if is_selected then nil else "accent", style = { font_size = meta_size, color = if is_selected then "#ffffff" else nil } } }
+					if mail.checked then ui.row { width = marker_width, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Uncheck message", ui.icon { name = "square-check", tone = if is_selected then nil else "accent", style = { font_size = meta_size, color = if is_selected then "#ffffff" else nil } } }
 					elseif unread then ui.row { width = marker_width, height = 7, shrink = false, style = { background = if is_selected then "#ffffff" else "accent", radius = 999 } }
 					else ui.row { width = marker_width, shrink = false },
 					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = sender_size, weight = if unread then "bold" else "semibold", color = if is_selected then "#ffffff" else nil } } },
