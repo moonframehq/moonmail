@@ -1,5 +1,6 @@
 local dialog = use "dialog"
 local servers = use "account-server-fields"
+local layout_button = use "layout-button"
 local PROVIDERS = {
 	{ id = "fastmail", name = "Fastmail", icon = "mail", color = "#df643c", detail = "Browser sign-in or app password", oauth = true },
 	{ id = "google", name = "Google · Gmail", icon = "mail", color = "#4285f4", detail = "Gmail and Google Workspace", oauth = true, client = true },
@@ -23,6 +24,13 @@ return component {
 	example = { state = { email = "", add_account = false }, mail = {} },
 	build = function(props)
 		local state, mail = props.state, props.mail
+		local layout = props.layout or (mail.preferences or {}).layout or "mail"
+		local function btn(opts)
+			local p = table.clone(opts)
+			p.layout = layout
+			if p.compact == nil then p.compact = true end
+			return layout_button(p)
+		end
 		local calendar = props.calendar or {}
 		local valid = string.match(state.email, "^[^%s@]+@[^%s@]+%.[^%s@]+$") ~= nil
 		local selected
@@ -49,8 +57,8 @@ return component {
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
 				badge(provider.icon, if account.offline then "#8b929b" else provider.color), ui.column { grow = true, gap = "small", ui.text { title, weight = "semibold" }, ui.text { sender, tone = "muted" }, ui.text { usage, tone = "muted", size = "small" } },
 				ui.column { gap = "small", align = "end",
-					ui.row { ui.button { label = "Check", small = true, msg = { action = "account_check", account = account.email }, to = "provider:mail", disabled = busy or mail.demo or account.offline }, ui.button { label = "Details…", small = true, msg = { account_details = account }, to = "settings", disabled = mail.demo }, ui.button { label = "Reconnect…", small = true, msg = { edit_account = account }, to = "settings", disabled = busy or mail.demo } },
-					ui.button { label = "Disconnect", small = true, variant = "ghost", msg = { action = "disconnect", account = account.email }, to = "provider:mail", disabled = busy or mail.demo },
+					ui.row { btn { label = "Check", msg = { action = "account_check", account = account.email }, to = "provider:mail", disabled = busy or mail.demo or account.offline }, btn { label = "Details…", msg = { account_details = account }, to = "settings", disabled = mail.demo }, btn { label = "Reconnect…", msg = { edit_account = account }, to = "settings", disabled = busy or mail.demo } },
+					btn { label = "Disconnect", variant = "danger", msg = { action = "disconnect", account = account.email }, to = "provider:mail", disabled = busy or mail.demo },
 				},
 			})
 			if account.provider == "fastmail" or account.provider == "google" or account.provider == "icloud" or account.provider == "other" then
@@ -61,7 +69,7 @@ return component {
 					ui.icon { name = "calendar", size = "small" },
 					ui.row { grow = true, ui.text { if connected then "Calendar connected" else "Calendar" } },
 					if custom then ui.input { id = "caldav-url-" .. account_index, grow = true, placeholder = "CalDAV discovery URL", value = endpoint, change = { calendar_endpoint = account.email }, to = "settings" } else nil,
-					ui.button { label = if connected then "Reconnect Calendar…" else "Connect Calendar…", small = true,
+					btn { label = if connected then "Reconnect Calendar…" else "Connect Calendar…",
 						disabled = mail.demo or account.offline or calendar.writing or (custom and endpoint == ""),
 						msg = { action = "calendar_connect", account = account.email, endpoint = if custom then endpoint else nil }, to = "provider:calendar" },
 				})
@@ -71,7 +79,7 @@ return component {
 				for _, pin in account.certificate_pins or {} do
 					table.insert(pins, ui.row { align = "center", gap = "small",
 						ui.column { grow = true, gap = "none", ui.text { "Trusted certificate · " .. pin.host, size = "small" }, ui.text { "SHA-256 " .. pin.sha256, tone = "muted", size = "small" } },
-						ui.button { label = "Remove", small = true, variant = "ghost", msg = { action = "certificate_forget", account = account.email, host = pin.host }, to = "provider:mail", disabled = busy },
+						btn { label = "Remove", variant = "danger", msg = { action = "certificate_forget", account = account.email, host = pin.host }, to = "provider:mail", disabled = busy },
 					})
 				end
 				table.insert(accounts, ui.column { class = "mm-account-details", gap = "small",
@@ -80,8 +88,8 @@ return component {
 					ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Address pattern" } }, ui.input { id = "account-details-address-pattern", value = state.details_address_pattern or "", placeholder = "e.g. *@example.com or .*@example\\.com", grow = true, change = { details_field = "address_pattern" }, to = "settings" } },
 					ui.text { "Replies to matching addresses use the recipient address in From.", tone = "muted", size = "small" },
 					ui.row { justify = "end", gap = "small",
-						ui.button { label = if account.offline then "Take Online" else "Take Offline", small = true, msg = { action = "account_offline", account = account.email, offline = not account.offline }, to = "provider:mail", disabled = busy },
-						ui.button { label = "Save", small = true, variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "", address_pattern = state.details_address_pattern or "" }, to = "provider:mail", disabled = busy },
+						btn { label = if account.offline then "Take Online" else "Take Offline", msg = { action = "account_offline", account = account.email, offline = not account.offline }, to = "provider:mail", disabled = busy },
+						btn { label = "Save", variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "", address_pattern = state.details_address_pattern or "" }, to = "provider:mail", disabled = busy },
 					},
 					ui.text { "Offline keeps this account’s local mail and drafts but stops its sync, IDLE and sending until you take it online.", tone = "muted", size = "small" },
 					if #pins > 0 then ui.column { gap = "small", table.unpack(pins) } else nil,
@@ -91,7 +99,7 @@ return component {
 		for _, vault in mail.msgvault_accounts or {} do
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
 				badge("database", "#8b929b"), ui.column { grow = true, gap = "small", ui.text { "msgvault", weight = "semibold" }, ui.text { string.match(vault.account, "^msgvault (.+)$") or vault.account, tone = "muted" }, ui.text { if vault.importing then "Read-only mirror · importing, newest first" else "Read-only mirror of your msgvault archive", tone = "muted", size = "small" } },
-				ui.button { label = "Remove", small = true, variant = "ghost", msg = { action = "msgvault_remove", account = vault.account }, to = "provider:mail", disabled = busy or mail.demo },
+				btn { label = "Remove", variant = "danger", msg = { action = "msgvault_remove", account = vault.account }, to = "provider:mail", disabled = busy or mail.demo },
 			})
 		end
 		local status = (props.sync and props.sync.status) or mail.status
@@ -99,7 +107,7 @@ return component {
 			ui.column { class = "mm-group", shrink = false,
 				if #accounts > 0 then ui.column { gap = "none", table.unpack(accounts) } else ui.column { class = "mm-account-empty", align = "center", badge("at-sign", "#3478f6"), ui.text { "Add your first account", weight = "semibold", size = "large" }, ui.text { "Keep your mail close. Your messages are stored locally.", tone = "muted" } },
 			},
-			ui.row { justify = "end", ui.button { label = "Find msgvault Accounts", small = true, variant = "ghost", msg = { action = "msgvault_restore" }, to = "provider:mail", disabled = busy or mail.demo }, ui.button { label = "Add Account…", msg = "add-account", to = "settings", disabled = busy or mail.demo } },
+			ui.row { justify = "end", align = "center", btn { label = "Find msgvault Accounts", variant = "ghost", msg = { action = "msgvault_restore" }, to = "provider:mail", disabled = busy or mail.demo }, btn { label = "Add Account…", compact = false, msg = "add-account", to = "settings", disabled = busy or mail.demo } },
 			ui.text { "Choose a sending account in the composer’s From menu. Passwords and OAuth tokens stay in macOS Keychain.", class = "mm-caption" },
 			if calendar.writing then ui.text { "Updating calendar…", tone = "muted", size = "small" } elseif calendar.error and calendar.error ~= "" then ui.text { calendar.error, class = "error" } else nil,
 			if status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
@@ -110,7 +118,7 @@ return component {
 					ui.input { id = "account-email", value = state.email, placeholder = "user@example.com", change = "email", focus = state.add_account, submit = "discover-account", to = "settings", disabled = state.editing_account or busy },
 					ui.row { align = "center",
 						ui.column { grow = true, gap = "none", ui.text { "Sign in to your mail account provider", tone = "muted", size = "small" }, ui.row { msg = "provider-list", to = "settings", ui.text { if state.provider_list then "Hide provider list" else "or choose from a list…", tone = "accent", size = "small" } } },
-						ui.button { label = if state.lookup_pending or mail.discovering then "Looking up…" else "Continue", variant = "primary", msg = "discover-account", to = "settings", disabled = not valid or mail.discovering or busy },
+						btn { label = if state.lookup_pending or mail.discovering then "Looking up…" else "Continue", compact = false, variant = "primary", msg = "discover-account", to = "settings", disabled = not valid or mail.discovering or busy },
 					},
 					if state.lookup_note then ui.text { state.lookup_note, tone = "muted", size = "small" } else nil,
 					if selected then ui.column { class = "mm-account-result",
@@ -121,19 +129,19 @@ return component {
 						ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Address pattern" } }, ui.input { id = "account-address-pattern", value = (state.server_config or {}).address_pattern or "", placeholder = "e.g. *@example.com or .*@example\\.com", grow = true, change = { account_field = "address_pattern" }, to = "settings", disabled = busy } },
 						if selected.client and not (selected.id == "google" and mail.google_oauth_packaged) then ui.column { gap = "small",
 							ui.text { if selected.id == "google" then "Use Sign in with Google if your build includes a desktop client, or import your own." else "Import a registered desktop OAuth client once for this Mac.", tone = "muted", size = "small" },
-							ui.row { ui.button { label = "Import OAuth client…", small = true, msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo } },
+							ui.row { btn { label = "Import OAuth client…", msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo } },
 						} else nil,
 						ui.row { gap = "small", justify = "end",
-							if selected.id ~= "microsoft" then ui.button { label = if (state.server_config or {}).transport == "jmap" and not (selected.id == "other" and state.server_config.jmap_auth == "basic") then "Use API token…" elseif selected.id == "other" then "Connect with password…" else "Use app password…", variant = if selected.oauth then "ghost" else "primary", msg = "connect-password", to = "settings", disabled = not can_connect } else nil,
-							if selected.oauth then ui.button { label = "Sign in with " .. (if selected.id == "google" then "Google" elseif selected.id == "microsoft" then "Microsoft" else "Fastmail"), variant = "primary", msg = "connect-account", to = "settings", disabled = not can_connect } else nil,
+							if selected.id ~= "microsoft" then btn { label = if (state.server_config or {}).transport == "jmap" and not (selected.id == "other" and state.server_config.jmap_auth == "basic") then "Use API token…" elseif selected.id == "other" then "Connect with password…" else "Use app password…", compact = false, variant = if selected.oauth then "ghost" else "primary", msg = "connect-password", to = "settings", disabled = not can_connect } else nil,
+							if selected.oauth then btn { label = "Sign in with " .. (if selected.id == "google" then "Google" elseif selected.id == "microsoft" then "Microsoft" else "Fastmail"), compact = false, variant = "primary", msg = "connect-account", to = "settings", disabled = not can_connect } else nil,
 						},
-						ui.button { label = if state.server_settings then "Hide server settings" else "Server settings…", small = true, variant = "ghost", msg = "server-settings", to = "settings", disabled = busy },
+						ui.row { btn { label = if state.server_settings then "Hide server settings" else "Server settings…", variant = "ghost", msg = "server-settings", to = "settings", disabled = busy } },
 						if state.server_settings and selected.id == "google" and mail.google_oauth_packaged then ui.row { align = "center", gap = "small",
 							ui.text { "Google desktop OAuth client is bundled with this app.", tone = "muted", size = "small" },
-							ui.button { label = "Import custom OAuth client…", small = true, variant = "ghost", msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo },
+							btn { label = "Import custom OAuth client…", variant = "ghost", msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo },
 						} else nil,
-						if state.server_settings then servers { provider = selected.id, config = state.server_config, email = state.email } else nil,
-						if selected.id == "other" then certificates { mail = mail, email = state.email, config = state.server_config, busy = busy } else nil,
+						if state.server_settings then servers { provider = selected.id, config = state.server_config, email = state.email, layout = layout } else nil,
+						if selected.id == "other" then certificates { mail = mail, email = state.email, config = state.server_config, busy = busy, layout = layout } else nil,
 					} else nil,
 					if state.provider_list then ui.column { gap = "small",
 						ui.text { "Choose your provider", weight = "semibold" },

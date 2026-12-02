@@ -29,6 +29,11 @@ pub(super) struct Boxes {
     lists: Vec<MailingList>,
     pub(super) styles: crate::mailbox_styles::Styles,
     badges_sent: Option<serde_json::Value>,
+    /// Unified Inbox unread count with the archive version it was read at
+    /// (`data_version` for others' writes, writer generation for ours).
+    inbox_unread: std::cell::Cell<Option<((i64, u64), u64)>>,
+    /// The worker's latest Inbox unread count; preferred over counting here.
+    inbox_unread_counted: Option<u64>,
 }
 
 impl Mail {
@@ -109,7 +114,9 @@ impl Mail {
             Ok(counts) => {
                 let next_scope = counts.scope.unwrap_or(self.boxes.scope);
                 let changed = (next_scope, counts.all, counts.flagged)
-                    != (self.boxes.scope, self.boxes.all, self.boxes.flagged);
+                    != (self.boxes.scope, self.boxes.all, self.boxes.flagged)
+                    || self.boxes.inbox_unread_counted != Some(counts.inbox_unread);
+                self.boxes.inbox_unread_counted = Some(counts.inbox_unread);
                 self.boxes.scope = next_scope;
                 self.boxes.all = counts.all;
                 self.boxes.flagged = counts.flagged;
@@ -259,10 +266,39 @@ impl Mail {
         Ok(smart || lists)
     }
 
+    /// Unread messages across Inboxes. The badge asks every 250 ms and each
+    /// snapshot asks too. With the worker running, its count (taken with the
+    /// list counts after every refresh) is used: during sync the archive
+    /// changes on nearly every tick, and the count takes tens of milliseconds.
+    /// Without it, the count runs again only after a write (another
+    /// connection's, by `data_version`, or ours, by writer generation).
+    pub(super) fn inbox_unread(&self) -> Result<u64> {
+        if self.background.is_some()
+            && let Some(unread) = self.boxes.inbox_unread_counted
+        {
+            return Ok(unread);
+        }
+        let archive = self.archive()?;
+        let version = (
+            archive.data_version()?,
+            self.writer_handle
+                .as_ref()
+                .map_or(0, ArchiveWriterHandle::generation),
+        );
+        if let Some((seen, unread)) = self.boxes.inbox_unread.get()
+            && seen == version
+        {
+            return Ok(unread);
+        }
+        let unread = archive.unified_inbox_unread()?;
+        self.boxes.inbox_unread.set(Some((version, unread)));
+        Ok(unread)
+    }
+
     /// Tell the shell what the Dock badge and menu bar item show, on change.
     pub(super) fn publish_badges(&mut self, host: &Handle) -> Result<()> {
         let counts = crate::unread_badges::Counts {
-            inbox_unread: self.archive()?.unified_inbox_unread()?,
+            inbox_unread: self.inbox_unread()?,
             flagged: self.boxes.flagged.total,
             flagged_more: self.boxes.flagged.total_more,
         };
@@ -759,6 +795,7 @@ mod tests {
                     unread_more: false,
                 },
                 flagged: ScopeCount::default(),
+                inbox_unread: 0,
             }),
         ));
         assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
@@ -775,6 +812,7 @@ mod tests {
                 }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
+                inbox_unread: 0,
             }),
         ));
         assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
@@ -799,6 +837,7 @@ mod tests {
                 }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
+                inbox_unread: 0,
             }),
         ));
         Ok(())

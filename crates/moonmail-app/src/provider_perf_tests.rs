@@ -1345,3 +1345,50 @@ fn flagged_and_selected_rows_use_custom_flag_icon_and_selection_tiers() -> Resul
     assert!(card_tree.contains(&flag_normal));
     Ok(())
 }
+
+#[test]
+fn a_background_write_reads_the_page_on_a_worker_and_a_click_overrides_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let other = archive.mailbox("you@example.com", "Other")?;
+    for n in 1..=3 {
+        add(&mut archive, dir.path(), inbox, n, "\r\nBody")?;
+    }
+    let elsewhere = add(&mut archive, dir.path(), other, 10, "\r\nBody")?;
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.start_background();
+    mail.query.mailbox = Some(inbox);
+    mail.refresh()?;
+    assert_eq!(mail.page.rows.len(), 3);
+
+    // Sync writes on another connection; the tick does not scan the folder.
+    add(&mut archive, dir.path(), inbox, 4, "\r\nBody")?;
+    assert!(mail.refresh_in_background()?, "the page is queued");
+    assert_eq!(
+        mail.page.rows.len(),
+        3,
+        "the page is read off the UI thread"
+    );
+    wait(&mut mail, |mail| Ok(mail.page.rows.len() == 4))?;
+    // The Inbox unread count comes from the worker with the list counts.
+    wait(&mut mail, |mail| {
+        Ok(mail.snapshot()?["inbox_unread"] == json!(4))
+    })?;
+
+    // A click after the request wins over the late background page.
+    mail.refresh_in_background()?;
+    mail.query.mailbox = Some(other);
+    mail.refresh()?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        mail.poll_background()?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        mail.page.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [elsewhere]
+    );
+    Ok(())
+}

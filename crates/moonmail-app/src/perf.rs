@@ -55,6 +55,7 @@ pub struct Laps {
     start: Instant,
     last: Instant,
     laps: Vec<(&'static str, Duration)>,
+    quiet: bool,
 }
 
 impl Laps {
@@ -66,7 +67,19 @@ impl Laps {
             start: now,
             last: now,
             laps: Vec::new(),
+            quiet: false,
         }
+    }
+
+    /// Log only when slow: for a loop that runs many times a second.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    /// Log at debug level as well, after [`Self::quiet`].
+    pub fn loud(&mut self) {
+        self.quiet = false;
     }
 
     /// Context logged with the timings, such as the action name.
@@ -102,7 +115,8 @@ impl Drop for Laps {
         if total >= SLOW {
             let laps = self.summary();
             tracing::warn!(target: "moonmail::perf", name, detail, ms, laps, "slow on the UI thread");
-        } else if tracing::enabled!(target: "moonmail::perf", tracing::Level::DEBUG) {
+        } else if !self.quiet && tracing::enabled!(target: "moonmail::perf", tracing::Level::DEBUG)
+        {
             let laps = self.summary();
             tracing::debug!(target: "moonmail::perf", name, detail, ms, laps);
         }

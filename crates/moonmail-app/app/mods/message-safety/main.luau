@@ -3,6 +3,8 @@
 -- hop-by-hop routing gates & per-hop TLS status, and highlighted raw headers.
 
 local scramble_view = use "scramble-view"
+local layout_button = use "layout-button"
+local layout_segmented = use "layout-segmented"
 
 local function status_color(status)
 	if status == "pass" then return "safety-pass"
@@ -285,6 +287,7 @@ return mod {
 	end,
 	view = function(state, app)
 		local mail = app.mail or {}
+		local layout = (mail.preferences or {}).layout or "mail"
 		local safety = mail.safety
 		if not safety then
 			local empty = ui.column { class = "ms-window", grow = true, gap = "none",
@@ -296,7 +299,7 @@ return mod {
 				},
 				ui.row { class = "ms-footer", shrink = false, align = "center",
 					ui.spacer {},
-					ui.button { label = "Done", small = true, variant = "primary", msg = "close" },
+					layout_button { layout = layout, compact = true, label = "Done", variant = "primary", msg = "close" },
 				},
 			}
 			return scramble_view { tree = empty, enabled = mail.scrambled }
@@ -320,19 +323,11 @@ return mod {
 		local raw_count = #(safety.raw_headers or {})
 		local tab = state.tab or "overview"
 
-		local tab_items = {
-			{ "overview", "Safety Checks · " .. tostring(#checks) },
-			{ "route", "Route & Gates · " .. tostring(hops_count) .. (if hops_count == 1 then " hop" else " hops") },
-			{ "headers", "Raw Headers · " .. tostring(raw_count) },
+		local tab_options = {
+			{ id = "overview", label = "Safety Checks", count = #checks, msg = { tab = "overview" } },
+			{ id = "route", label = "Route & Gates", count = hops_count, msg = { tab = "route" } },
+			{ id = "headers", label = "Raw Headers", count = raw_count, msg = { tab = "headers" } },
 		}
-		local tabs = {}
-		for _, item in tab_items do
-			table.insert(tabs, ui.row {
-				class = "ms-tab", selected = tab == item[1], height = 26, align = "center", justify = "center", shrink = false,
-				msg = { tab = item[1] },
-				ui.text { item[2], size = "small", weight = if tab == item[1] then "semibold" else "normal" },
-			})
-		end
 
 		local body
 		if tab == "overview" then
@@ -391,7 +386,7 @@ return mod {
 
 			-- Tab Bar
 			ui.row { class = "ms-tabbar", shrink = false, align = "center", gap = "small",
-				table.unpack(tabs),
+				layout_segmented { layout = layout, selected = tab, options = tab_options },
 			},
 
 			-- Scrollable Inspector Body
@@ -401,15 +396,15 @@ return mod {
 
 			-- Footer
 			ui.row { class = "ms-footer", shrink = false, align = "center", gap = "small",
-				ui.button { label = if safety.copied then "Copied ✓" else "Copy safety report", small = true, variant = "outline", msg = "copy-report" },
+				layout_button { layout = layout, compact = true, label = if safety.copied then "Copied ✓" else "Copy safety report", variant = "default", msg = "copy-report" },
 				if tab ~= "headers" then
-					ui.button { label = "Inspect raw headers", small = true, variant = "ghost", msg = { tab = "headers" } }
+					layout_button { layout = layout, compact = true, label = "Inspect raw headers", variant = "ghost", msg = { tab = "headers" } }
 				else nil,
 				if safety.copy_error and safety.copy_error ~= "" then
 					ui.text { safety.copy_error, size = "small", tone = "danger", truncate = true }
 				else nil,
 				ui.spacer {},
-				ui.button { label = "Done", small = true, variant = "primary", msg = "close" },
+				layout_button { layout = layout, compact = true, label = "Done", variant = "primary", msg = "close" },
 			},
 		}
 
@@ -419,9 +414,6 @@ return mod {
 		[".ms-window"] = { background = "settings-window" },
 		[".ms-mono"] = { font = "mono" },
 		[".ms-tabbar"] = { padding = { 8, 16 }, background = "chrome", border = "bottom", border_color = "foreground/10" },
-		[".ms-tab"] = { padding = { 0, 11 }, radius = 7, color = "muted-foreground" },
-		[".ms-tab:hover"] = { background = "foreground/6", color = "foreground" },
-		[".ms-tab:selected"] = { background = "settings-control", color = "foreground", shadow = "small" },
 		[".ms-scroll"] = { padding = { 14, 18, 18, 18 }, gap = 12 },
 		[".ms-section-head"] = { padding = { 2, 2, 6, 2 } },
 		[".ms-card"] = { background = "settings-card", radius = 10, border = "all", border_color = "foreground/10", clip = true, gap = 0 },

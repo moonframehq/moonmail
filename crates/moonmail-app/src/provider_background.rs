@@ -58,6 +58,8 @@ pub(super) struct Counts {
     pub scope: Option<ScopeCount>,
     pub all: ScopeCount,
     pub flagged: ScopeCount,
+    /// Unread across Inboxes, for the snapshot and the Dock badge.
+    pub inbox_unread: u64,
 }
 
 pub(super) enum Request {
@@ -85,6 +87,12 @@ pub(super) enum Reply {
         retarget_reader: bool,
         result: Result<(MailPage, ScopeCount), String>,
     },
+    /// The main list's page, read again after a background write so the UI
+    /// thread never scans a whole folder while mail syncs.
+    Page {
+        generation: u64,
+        result: Result<MailPage, String>,
+    },
     /// The sidebar's folders with their counts, sent before the slower
     /// list counts of the same request.
     Folders {
@@ -101,6 +109,7 @@ pub(super) struct Worker {
     queries: mpsc::Sender<Request>,
     related: mpsc::Sender<(u64, RelatedQuery, usize)>,
     related_done: Arc<(Mutex<u64>, Condvar)>,
+    pages: mpsc::Sender<(u64, MailQuery, usize)>,
     search: mpsc::Sender<SearchRequest>,
     search_latest: Arc<AtomicU64>,
     smart: mpsc::Sender<()>,
@@ -116,6 +125,7 @@ impl Worker {
     ) -> std::io::Result<Self> {
         let (queries, query_inbox) = mpsc::channel();
         let (related, related_inbox) = mpsc::channel();
+        let (pages, pages_inbox) = mpsc::channel();
         let (search, search_inbox) = mpsc::channel();
         let (smart, smart_inbox) = mpsc::channel();
         let (backfill, backfill_inbox) = mpsc::channel();
@@ -136,6 +146,12 @@ impl Worker {
                     &related_done_worker,
                 );
             })?;
+
+        let pages_outbox = outbox.clone();
+        let pages_root = root.clone();
+        std::thread::Builder::new()
+            .name("moonmail-pages".into())
+            .spawn(move || run_pages(&pages_root, &pages_inbox, &pages_outbox))?;
 
         let query_outbox = outbox.clone();
         let query_root = root.clone();
@@ -173,6 +189,7 @@ impl Worker {
             queries,
             related,
             related_done,
+            pages,
             search,
             search_latest,
             smart,
@@ -215,6 +232,11 @@ impl Worker {
         }
     }
 
+    /// Read the main list's page on `moonmail-pages`, latest request only.
+    pub fn page(&self, generation: u64, query: MailQuery, limit: usize) -> bool {
+        self.pages.send((generation, query, limit)).is_ok()
+    }
+
     /// Dispatch an interactive search query to `moonmail-search-reader` with
     /// latest-query-wins cancellation.
     pub fn search(&self, request: SearchRequest) -> bool {
@@ -246,6 +268,30 @@ fn open_read_only(root: &Path, what: &str) -> Option<Archive> {
             tracing::warn!(%error, worker = what, "query worker could not open read-only archive");
             None
         },
+    }
+}
+
+/// Main-list pages for background refreshes, latest request only.
+fn run_pages(
+    root: &Path,
+    inbox: &mpsc::Receiver<(u64, MailQuery, usize)>,
+    outbox: &mpsc::Sender<Reply>,
+) {
+    let Some(archive) = open_read_only(root, "pages") else {
+        return;
+    };
+    while let Ok(first) = inbox.recv() {
+        let Some((generation, query, limit)) =
+            std::iter::once(first).chain(inbox.try_iter()).last()
+        else {
+            continue;
+        };
+        let start = Instant::now();
+        let result = super::fetch_page(&archive, &query, limit).map_err(|e| e.to_string());
+        crate::perf::reader("worker.page", start);
+        if outbox.send(Reply::Page { generation, result }).is_err() {
+            return;
+        }
     }
 }
 
@@ -553,6 +599,7 @@ fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store:
         } else {
             ScopeCount::default()
         },
+        inbox_unread: archive.unified_inbox_unread()?,
     })
 }
 

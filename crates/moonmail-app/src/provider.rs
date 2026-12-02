@@ -27,6 +27,8 @@ mod accounts;
 mod attachments;
 #[path = "provider_background.rs"]
 mod background;
+#[path = "provider_bulk.rs"]
+mod bulk;
 #[path = "provider_calendar.rs"]
 mod calendar;
 pub use calendar::{CalendarProvider, CalendarSlot};
@@ -182,6 +184,9 @@ pub struct Mail {
     collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
     checked: HashSet<MessageId>,
+    /// The last message click was in Correspondence / Reply Thread rather
+    /// than the main list: Select All and filing act on that list.
+    related_focus: bool,
     selected: Option<MailDetail>,
     /// Last message whose reader document (`documents` / `html_url` / `plain_url`)
     /// is actually loaded, so the reader transitions directly old -> new without
@@ -264,10 +269,16 @@ pub struct Mail {
     related_dirty: bool,
     related_slot_key: String,
     related_slot_loaded: bool,
+    /// How many messages were checked when the related rows were built, so
+    /// Select All and the clear after it redraw the highlighted rows.
+    related_slot_checked: usize,
     scroll_seq: u64,
     scroll_to_row: Option<usize>,
     counts_generation: u64,
     search_generation: u64,
+    /// Bumped whenever the main list's page is replaced or requested, so a
+    /// background page read that a click overtook is dropped.
+    page_generation: u64,
     reader_generation: u64,
     reader_pending_gen: Option<u64>,
     reader_view_dirty: bool,
@@ -305,6 +316,7 @@ impl Mail {
             expanded: HashMap::new(),
             collapsed_branches: Default::default(),
             checked: HashSet::new(),
+            related_focus: false,
             selected: None,
             loaded_selected: None,
             attachments: Vec::new(),
@@ -377,10 +389,12 @@ impl Mail {
             related_dirty: true,
             related_slot_key: String::new(),
             related_slot_loaded: false,
+            related_slot_checked: 0,
             scroll_seq: 0,
             scroll_to_row: None,
             counts_generation: 0,
             search_generation: 0,
+            page_generation: 0,
             reader_generation: 0,
             reader_pending_gen: None,
             reader_view_dirty: false,
@@ -699,11 +713,15 @@ impl Mail {
         }
         let key = self.compute_related_key();
         let loaded = related.is_some();
-        if !self.related_dirty && self.related_slot_key == key && self.related_slot_loaded == loaded
+        if !self.related_dirty
+            && self.related_slot_key == key
+            && self.related_slot_loaded == loaded
+            && self.related_slot_checked == self.checked.len()
         {
             return;
         }
         let date_ascending = self.is_related_date_ascending();
+        let checked = &self.checked;
         let to_row = |summary: &moonmail_core::MailSummary| {
             crate::list_source::MailListRow::Message(crate::list_source::MailMessageRow {
                 id: summary.id.0,
@@ -714,7 +732,7 @@ impl Mail {
                 unread: summary.unread,
                 starred: summary.starred,
                 attachments: summary.attachments,
-                checked: false,
+                checked: checked.contains(&summary.id),
                 thread_count: summary.thread_count,
                 depth: 0,
                 group: summary.id.0,
@@ -743,6 +761,7 @@ impl Mail {
         ));
         self.related_slot_key = key;
         self.related_slot_loaded = loaded;
+        self.related_slot_checked = self.checked.len();
         self.related_dirty = false;
     }
 
@@ -941,6 +960,7 @@ impl Mail {
             self.ensure_prepared_search()?;
         }
         let start = std::time::Instant::now();
+        self.page_generation = self.page_generation.wrapping_add(1);
         self.page = fetch_page(self.archive()?, &self.query, self.page_size)?;
         crate::perf::reader("refresh.page", start);
         self.mark_list_dirty();
@@ -948,6 +968,30 @@ impl Mail {
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
         self.count_scope()
+    }
+
+    /// Re-reads the main list after a write from elsewhere (sync, Maildir,
+    /// msgvault, List-Id backfill). The page is read on `moonmail-pages` and
+    /// applied when it arrives, so the UI thread never scans the folder.
+    /// Searches keep their prepared per-connection matches and refresh inline.
+    /// Returns whether the page was queued, so publishing can wait for it.
+    fn refresh_in_background(&mut self) -> Result<bool> {
+        let searching = !self.search.trim().is_empty() || self.active_saved_search.is_some();
+        if searching || self.background.is_none() {
+            return self.refresh().map(|()| false);
+        }
+        self.page_generation = self.page_generation.wrapping_add(1);
+        let sent = self.background.as_ref().is_some_and(|worker| {
+            worker.page(self.page_generation, self.query.clone(), self.page_size)
+        });
+        if !sent {
+            tracing::warn!("page worker stopped; refreshing inline");
+            self.background = None;
+            return self.refresh().map(|()| false);
+        }
+        self.request_related();
+        self.count_scope()?;
+        Ok(true)
     }
 
     pub(super) fn dispatch_async_search(
@@ -1083,6 +1127,7 @@ impl Mail {
                     }
                     match result {
                         Ok((page, scope)) => {
+                            self.page_generation = self.page_generation.wrapping_add(1);
                             self.page = page;
                             self.mark_list_dirty();
                             self.scroll_to_edge();
@@ -1102,6 +1147,21 @@ impl Mail {
                             changed = true;
                         },
                     }
+                },
+                background::Reply::Page { generation, result } => {
+                    if generation != self.page_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(page) => {
+                            self.page = page;
+                            self.mark_list_dirty();
+                            self.expanded
+                                .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
+                        },
+                        Err(error) => self.error = error,
+                    }
+                    changed = true;
                 },
                 background::Reply::Folders { generation, result } => {
                     changed |= self.apply_folders(generation, result);
@@ -1490,7 +1550,7 @@ impl Mail {
         snapshot["related_more"] = json!(related_more);
         snapshot["scroll_to_row"] = json!(self.scroll_to_row);
         snapshot["scroll_seq"] = json!(self.scroll_seq);
-        snapshot["inbox_unread"] = json!(archive.unified_inbox_unread()?);
+        snapshot["inbox_unread"] = json!(self.inbox_unread()?);
         snapshot["scrambled"] = json!(self.scrambled);
         snapshot["account"] = json!(self.query.account);
         snapshot["msgvault_accounts"] =
@@ -1928,6 +1988,7 @@ impl Mail {
             "folder" | "filter" | "next" | "previous" | "first" | "sort" | "threaded" | "expand"
         ) {
             self.checked.clear();
+            self.related_focus = false;
         }
         match action.as_str() {
             "calendar_open" | "calendar_attach" | "calendar_folder" | "calendar_load"
@@ -2103,27 +2164,35 @@ impl Mail {
                             .context("Choose a destination folder")?,
                     ),
                 };
-                let source = self.query.mailbox;
+                // Correspondence spans folders: each message files from its
+                // own single source folder, not the main list's.
+                let (source, unified_inbox) = if self.related_focus {
+                    (None, false)
+                } else {
+                    (self.query.mailbox, self.query.unified_inbox)
+                };
                 let copying = action == "choose_copy" || action == "copy_messages";
-                let unified_inbox = self.query.unified_inbox;
-                let ids_for_write = ids.clone();
-                let count = self.write_high("queue_transfers", move |archive| {
-                    if unified_inbox {
-                        archive.queue_inbox_transfers(&ids_for_write, target, copying)
-                    } else if copying {
-                        archive.queue_copies(&ids_for_write, source, target)
-                    } else {
-                        archive.queue_moves(&ids_for_write, source, target)
-                    }
-                })?;
+                let outcome =
+                    self.queue_transfers_in_batches(&ids, source, target, copying, unified_inbox)?;
                 self.flush_messages(&ids)?;
                 self.checked.clear();
+                self.related_dirty = true;
                 self.refresh()?;
                 self.status = format!(
-                    "{count} message(s): local {} applied; remote operations queued",
+                    "{} message(s): local {} applied; remote operations queued",
+                    outcome.queued,
                     if copying { "copies" } else { "moves" }
                 );
+                if outcome.skipped > 0 {
+                    let reason = outcome
+                        .first_error
+                        .map(|error| format!(": {error}"))
+                        .unwrap_or_default();
+                    self.status
+                        .push_str(&format!("; {} skipped{reason}", outcome.skipped));
+                }
             },
+            "select_all" => self.select_all()?,
             "folder_sync" => {
                 let id = message
                     .get("id")
@@ -2605,6 +2674,16 @@ impl Mail {
                 self.status = "Settings saved".into();
             },
             "select" | "related" => {
+                // Related rows have no checkboxes: a click there, or a click
+                // back in the main list, replaces the related Select All.
+                let related = action == "related";
+                if (related || self.related_focus) && !self.checked.is_empty() {
+                    self.checked.clear();
+                    self.mark_list_dirty();
+                    // "Selected N message(s)" no longer describes anything.
+                    self.status.clear();
+                }
+                self.related_focus = related;
                 if let Some(id) = message
                     .get("id")
                     .and_then(Data::as_i64)
@@ -2997,7 +3076,8 @@ impl Native for Mail {
         }
     }
     fn tick(&mut self, host: &Handle) {
-        let tick_start = std::time::Instant::now();
+        // Names the step when a tick stalls the UI thread.
+        let mut laps = crate::perf::Laps::new("tick").quiet();
         let mut mail_changed = false;
         let mut calendar_changed = false;
         let mut other_changed = match self.poll_images() {
@@ -3007,6 +3087,7 @@ impl Native for Mail {
                 true
             },
         };
+        laps.lap("images");
         calendar_changed |= self.poll_calendar_folder().unwrap_or_else(|e| {
             self.error = format!("{e:#}");
             true
@@ -3015,11 +3096,13 @@ impl Native for Mail {
             self.error = format!("{e:#}");
             true
         });
+        laps.lap("calendar");
         other_changed |= self.poll_unsubscribe();
         other_changed |= self.poll_security().unwrap_or_else(|error| {
             self.error = format!("{error:#}");
             true
         });
+        laps.lap("unsubscribe+security");
         let mut done = false;
         let mut sync_changed = false;
         if let Some(receiver) = &self.discovery_job {
@@ -3098,6 +3181,7 @@ impl Native for Mail {
                 other_changed = true;
             }
         }
+        laps.lap("jobs");
         let mut maildir_changed = false;
         if let Some(worker) = &self.maildir {
             for event in worker.events.try_iter() {
@@ -3150,6 +3234,7 @@ impl Native for Mail {
                 }
             }
         }
+        laps.lap("maildir+msgvault");
         let run_slow = mail_changed
             || self
                 .last_slow_tick
@@ -3166,6 +3251,7 @@ impl Native for Mail {
             };
             mail_changed |= outside;
             maildir_changed |= outside;
+            laps.lap("outside");
         }
         if maildir_changed {
             self.wake_background_workers();
@@ -3186,11 +3272,13 @@ impl Native for Mail {
                 Err(error) => self.error = format!("{error:#}"),
             }
         }
+        laps.lap("maildir reader");
         if run_slow {
             other_changed |= self.poll_spamsieve().unwrap_or_else(|e| {
                 self.spamsieve.error = Some(format!("{e:#}"));
                 true
             });
+            laps.lap("spamsieve");
             match self.poll_workers() {
                 Ok(true) => {
                     sync_changed = true;
@@ -3204,6 +3292,7 @@ impl Native for Mail {
                     other_changed = true;
                 },
             }
+            laps.lap("workers");
             if self.search_indexer.is_some() {
                 mail_changed |= self.poll_search_indexer();
             } else {
@@ -3223,6 +3312,7 @@ impl Native for Mail {
                     },
                 }
             }
+            laps.lap("indexer");
             match self.mailbox_tick() {
                 Ok(counted) => mail_changed |= counted,
                 Err(error) => {
@@ -3231,6 +3321,7 @@ impl Native for Mail {
                 },
             }
         }
+        laps.lap("mailbox tick");
         // Completed background reads update published state without scheduling the same reads again.
         other_changed |= self.poll_background().unwrap_or_else(|error| {
             self.error = format!("{error:#}");
@@ -3244,6 +3335,7 @@ impl Native for Mail {
             self.error = format!("{error:#}");
             true
         });
+        laps.lap("replies");
         let throttle_interval = std::time::Duration::from_millis(1500);
         let flush_due = self.deferred_mail_refresh
             && self
@@ -3267,10 +3359,16 @@ impl Native for Mail {
                 let start = std::time::Instant::now();
                 self.related_cache.invalidate();
                 self.related_dirty = true;
-                let refreshed = self.refresh();
+                let refreshed = self.refresh_in_background();
                 crate::perf::ui("tick.refresh", start);
-                if let Err(error) = refreshed.and_then(|()| self.publish(host)) {
-                    host.fail(format!("{error:#}"));
+                match refreshed {
+                    // The page's arrival publishes; nothing else is new yet.
+                    Ok(true) if !other_changed => {},
+                    refreshed => {
+                        if let Err(error) = refreshed.and_then(|_| self.publish(host)) {
+                            host.fail(format!("{error:#}"));
+                        }
+                    },
                 }
             }
         } else if other_changed {
@@ -3280,6 +3378,7 @@ impl Native for Mail {
         } else if calendar_changed && let Err(error) = self.publish_calendar(host) {
             host.fail(format!("{error:#}"));
         }
+        laps.lap("refresh+publish");
         if sync_changed {
             self.push_sync_slice();
         }
@@ -3287,6 +3386,7 @@ impl Native for Mail {
             if let Err(error) = self.publish_badges(host) {
                 host.fail(format!("{error:#}"));
             }
+            laps.lap("badges");
             if let Some(event) = self.outside.composer.take() {
                 let id = self.outside.composer_id.take();
                 if let Err(error) = self.composer_event(host, event, id.as_deref()) {
@@ -3296,13 +3396,11 @@ impl Native for Mail {
             if let Err(error) = self.refresh_composers(host, maildir_changed) {
                 host.fail(error.to_string());
             }
+            laps.lap("composers");
         }
-        if mail_changed
-            || other_changed
-            || calendar_changed
-            || tick_start.elapsed() >= crate::perf::SLOW
-        {
-            crate::perf::ui("tick", tick_start);
+        // A tick that changed something logs its laps at debug level too.
+        if mail_changed || other_changed || calendar_changed {
+            laps.loud();
         }
     }
 }

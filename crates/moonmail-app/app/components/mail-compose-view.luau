@@ -56,8 +56,8 @@ local function field(label, name, draft, trailing, mail, state)
 	}
 end
 
-local function tool(icon, tip, msg, disabled)
-	return ui.button { icon = icon, tooltip = tip, small = true, variant = "ghost", msg = msg, disabled = disabled }
+local function tool(layout, icon, tip, msg, disabled)
+	return layout_button { layout = layout, compact = true, icon = icon, tooltip = tip, variant = "ghost", msg = msg, disabled = disabled }
 end
 
 local protocols = { { value = "", label = "No security" }, { value = "smime", label = "S/MIME" }, { value = "openpgp", label = "OpenPGP" } }
@@ -89,6 +89,7 @@ end
 
 local function build(props)
 	local mail, state = props.mail, props.state
+	local layout = props.layout or (mail.preferences or {}).layout or "mail"
 	local draft = mail.draft
 	if not draft then
 		return ui.column { grow = true, gap = "none",
@@ -96,7 +97,7 @@ local function build(props)
 			ui.column { class = "form", grow = true, justify = "center", align = "center",
 				ui.text { "This draft is no longer open.", tone = "muted" },
 				if mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } else nil,
-				ui.button { label = "Close", msg = "close" },
+				layout_button { layout = layout, label = "Close", msg = "close" },
 			},
 		}
 	end
@@ -109,15 +110,15 @@ local function build(props)
 			ui.icon { name = "file-text", tone = "accent" },
 			ui.column { grow = true, ui.text { item.name, truncate = true } },
 			ui.text { if item.bytes < 1024 then tostring(item.bytes) .. " B" elseif item.bytes < 1048576 then string.format("%.1f KiB", item.bytes / 1024) else string.format("%.1f MiB", item.bytes / 1048576), size = "small", tone = "muted" },
-			tool("close", "Remove attachment", { action = "draft_detach", id = draft.id, part = item.id }),
+			tool(layout, "close", "Remove attachment", { action = "draft_detach", id = draft.id, part = item.id }),
 		})
 	end
 	return ui.column { class = "compose-window", grow = true, gap = "none",
 		ui.row { class = "compose-toolbar", height = 62, shrink = false, align = "center", drag = true,
 			ui.row { width = 78, shrink = false },
 			ui.column { grow = true, gap = "none", ui.text { heading, weight = "semibold" }, ui.text { "Saved locally as you type", size = "small", tone = "muted" } },
-			if redirect then nil else tool("paperclip", "Attach files", { attach_draft = draft.id }),
-			ui.row { class = "compose-send-group", height = 34, shrink = false, align = "center", gap = "none",
+			if redirect then nil else tool(layout, "paperclip", "Attach files", { attach_draft = draft.id }),
+			ui.row { class = "compose-send-group compose-send-group-" .. layout, height = 34, shrink = false, align = "center", gap = "none",
 				ui.row { class = if send_disabled then "compose-send-action compose-send-disabled" else "compose-send-action", width = 84, height = 32, shrink = false, align = "center", justify = "center", gap = "small",
 					state = if send_disabled then "disabled" else nil,
 					tooltip = if mail.demo then "Sending is unavailable in demo mode" elseif mail.busy then "Wait for the current operation to finish" else "Send message",
@@ -131,13 +132,13 @@ local function build(props)
 			},
 		},
 		if mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } else nil,
-		if state.send_options then ui.row { class = "compose-options", justify = "end", shrink = false, ui.button { label = "Queue only", small = true, msg = { action = "queue_only", id = draft.id } } } else nil,
+		if state.send_options then ui.row { class = "compose-options", justify = "end", shrink = false, layout_button { layout = layout, compact = true, label = "Queue only", msg = { action = "queue_only", id = draft.id } } } else nil,
 		ui.column { class = "compose-envelope", shrink = false, gap = "none",
 			ui.row { class = "compose-field", height = 40, shrink = false, align = "center", gap = "small",
 				ui.column { width = 48, shrink = false, ui.text { "From", tone = "muted", size = "small" } },
 				from_menu { mail = mail, state = state, draft = draft },
 			},
-			field("To", "recipients", draft, ui.button { label = "Cc / Bcc", variant = "ghost", small = true, msg = "toggle-cc" }, mail, state),
+			field("To", "recipients", draft, layout_button { layout = layout, compact = true, label = "Cc / Bcc", variant = "ghost", msg = "toggle-cc" }, mail, state),
 			if state.cc or draft.cc ~= "" or draft.bcc ~= "" then field("Cc", "cc", draft, nil, mail, state) else nil,
 			if state.cc or draft.cc ~= "" or draft.bcc ~= "" then field("Bcc", "bcc", draft, nil, mail, state) else nil,
 			if redirect then nil else field("Subject", "subject", draft, nil, mail, state),
@@ -156,13 +157,13 @@ local function build(props)
 		},
 		if #attachments > 0 then ui.column { class = "compose-attachments", height = math.min(#attachments * 42 + 12, 96), shrink = false, scroll = true, gap = "small", table.unpack(attachments) } else nil,
 		ui.row { class = "compose-footer", height = 45, shrink = false, align = "center",
-			if redirect then nil else tool("paperclip", "Attach files", { attach_draft = draft.id }),
-			if redirect then nil else tool("square-pen", "Insert signature", { action = "draft_signature", id = draft.id }, not draft.identity or draft.identity.signature == ""),
-			if redirect then ui.text { "Resent unchanged", size = "small", tone = "muted" } else ui.button { label = if draft.markdown then "Markdown" else "Plain text", small = true, variant = if draft.markdown then "primary" else "ghost", tooltip = if draft.markdown then "Sends your text as typed plus an HTML version rendered from its Markdown. Click for plain text only." else "Sends plain text only. Click to also send an HTML version rendered from Markdown.", msg = { action = "draft_markdown", id = draft.id } },
+			if redirect then nil else tool(layout, "paperclip", "Attach files", { attach_draft = draft.id }),
+			if redirect then nil else tool(layout, "square-pen", "Insert signature", { action = "draft_signature", id = draft.id }, not draft.identity or draft.identity.signature == ""),
+			if redirect then ui.text { "Resent unchanged", size = "small", tone = "muted" } else layout_button { layout = layout, compact = true, label = if draft.markdown then "Markdown" else "Plain text", variant = if draft.markdown then "primary" else "ghost", tooltip = if draft.markdown then "Sends your text as typed plus an HTML version rendered from its Markdown. Click for plain text only." else "Sends plain text only. Click to also send an HTML version rendered from Markdown.", msg = { action = "draft_markdown", id = draft.id } },
 			if redirect then nil else security_controls(mail, draft),
 			ui.spacer {},
-			ui.button { label = "Save & close", small = true, variant = "ghost", msg = { action = "draft_close", id = draft.id } },
-			tool("trash-2", "Discard draft", { action = "draft_discard", id = draft.id }),
+			layout_button { layout = layout, compact = true, label = "Save & close", variant = "ghost", msg = { action = "draft_close", id = draft.id } },
+			tool(layout, "trash-2", "Discard draft", { action = "draft_discard", id = draft.id }),
 		},
 	}
 end

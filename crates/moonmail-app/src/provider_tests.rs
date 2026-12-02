@@ -2326,6 +2326,8 @@ fn scramble_masks_rendered_mail_and_restores_the_original_view() -> Result<()> {
             });
             snapshot["selected"]["summary"]["address"] = json!("private@hidden.test");
             snapshot["selected"]["summary"]["subject"] = json!("Private selected subject");
+            snapshot["reader_selected"]["summary"]["address"] = json!("private@hidden.test");
+            snapshot["reader_selected"]["summary"]["subject"] = json!("Private selected subject");
             snapshot["rows"][0]["subject"] = json!("Private list subject");
             snapshot["status"] = json!("Private sync status");
             snapshot["draft"] = json!({"id":"demo","recipients":"Private recipient","subject":"Private draft","body":"Private body","account":"private@example.test","cc":"","bcc":"","reply_id":""});
