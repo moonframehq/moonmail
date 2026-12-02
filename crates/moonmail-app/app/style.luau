@@ -217,17 +217,19 @@ return style {
 		[".mail-col-handle-active"] = { background = "accent/30" },
 		[".mail-col-handle-line"] = { background = "border" },
 		[".mail-table-cell"] = { padding = { 0, 7 }, clip = true },
-		[".mail-table-row"] = { font = "mono", background = "background", border = "none" },
+		-- A keyed row that leaves the list (archived, trashed, moved) collapses
+		-- and fades where it was while the rows under it move up.
+		[".mail-table-row"] = { font = "mono", background = "background", border = "none", transition = "slide-fade 180ms" },
 		[".mail-table-row-even"] = { background = "stripe" },
 		[".mail-table-row:hover"] = { background = "muted" },
 		[".mail-table-row:selected"] = { background = "selection" },
 		-- After the stripe, so a selected even row is not drawn as a stripe.
 		[".mail-table-row-even:selected"] = { background = "selection" },
-		[".mail-table-row-primary-selected"] = { font = "mono", background = "selection-active", color = "#ffffff", border = "none" },
-		[".mail-card-row"] = { background = "background", border = "bottom", border_color = "foreground/8", padding = { 6, 12 }, gap = 2 },
+		[".mail-table-row-primary-selected"] = { font = "mono", background = "selection-active", color = "#ffffff", border = "none", transition = "slide-fade 180ms" },
+		[".mail-card-row"] = { background = "background", border = "bottom", border_color = "foreground/8", padding = { 6, 12 }, gap = 2, transition = "slide-fade 180ms" },
 		[".mail-card-row:hover"] = { background = "foreground/5" },
 		[".mail-card-row:selected"] = { background = "selection-active", color = "#ffffff" },
-		[".mail-card-row-selected"] = { background = "selection-active", color = "#ffffff", border = "bottom", border_color = "foreground/8", padding = { 6, 12 }, gap = 2 },
+		[".mail-card-row-selected"] = { background = "selection-active", color = "#ffffff", border = "bottom", border_color = "foreground/8", padding = { 6, 12 }, gap = 2, transition = "slide-fade 180ms" },
 		[".mail-list-header"] = { background = "chrome", border = "bottom", border_color = "border", padding = { 0, 10 }, gap = 6 },
 		[".mail-sort-pill"] = { padding = { 0, 6 }, gap = 2, radius = 5, color = "muted-foreground" },
 		[".mail-sort-pill:hover"] = { background = "foreground/7", color = "foreground" },

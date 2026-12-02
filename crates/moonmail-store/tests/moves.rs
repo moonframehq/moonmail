@@ -296,7 +296,11 @@ fn a_queued_move_shows_filed_at_once_and_a_failed_one_comes_back() -> Result {
         Some(inbox),
         MoveTarget::Role(MailboxRole::Archive),
     )?;
-    let operation = archive.move_operations()?[0].id;
+    let queued = &archive.move_operations()?[0];
+    let operation = queued.id;
+    // Mail Operations shows when it was queued, and when it finished.
+    assert!(queued.created > 0);
+    assert_eq!(queued.finished, None);
     // Before the server answers: gone from Inbox, listed in Archive.
     for _ in ["queued", "running"] {
         assert_eq!(listed(&archive, folder(inbox))?, [ids[1]]);
@@ -306,8 +310,11 @@ fn a_queued_move_shows_filed_at_once_and_a_failed_one_comes_back() -> Result {
         assert_eq!(archive.unified_inbox_unread()?, 1);
         assert!(archive.claim_move(operation)? || archive.has_pending_move(ids[0])?);
     }
+    assert_eq!(archive.move_operations()?[0].finished, None, "running");
     // The server refused it: the message is back where it was.
     archive.finish_move(operation, "failed", "Refused")?;
+    let settled = &archive.move_operations()?[0];
+    assert!(settled.finished.is_some_and(|at| at >= settled.created));
     assert_eq!(listed(&archive, folder(inbox))?.len(), 2);
     assert!(listed(&archive, folder(filed))?.is_empty());
     assert_eq!(inbox_count(&archive)?, (2, 2));

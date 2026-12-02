@@ -33,9 +33,13 @@ pub struct MoveOperation {
     pub uid: u32,
     pub state: String,
     pub detail: String,
+    /// When it was queued, in Unix seconds.
+    pub created: i64,
+    /// When it settled, in Unix seconds; none while queued or running.
+    pub finished: Option<i64>,
 }
 
-const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind
+const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind,o.created,o.finished
     FROM move_operations o JOIN messages m ON m.id=o.message_id
     JOIN mailboxes s ON s.id=o.source_id JOIN mailboxes d ON d.id=o.destination_id";
 
@@ -198,6 +202,8 @@ impl Archive {
                 uid: row.get(9)?,
                 state: row.get(10)?,
                 detail: row.get(11)?,
+                created: row.get(13)?,
+                finished: row.get(14)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -214,7 +220,7 @@ impl Archive {
 
     pub fn fail_queued_move(&self, id: i64, detail: &str) -> Result<()> {
         self.connection.execute(
-            "UPDATE move_operations SET state='failed',detail=?2 WHERE id=?1 AND state='queued'",
+            "UPDATE move_operations SET state='failed',detail=?2,finished=unixepoch() WHERE id=?1 AND state='queued'",
             params![id, detail],
         )?;
         Ok(())
@@ -256,7 +262,7 @@ impl Archive {
                 )?;
             }
             transaction.execute(
-                "UPDATE move_operations SET state=?2,detail=detail || ?3 WHERE id=?1 AND state='running'",
+                "UPDATE move_operations SET state=?2,detail=detail || ?3,finished=unixepoch() WHERE id=?1 AND state='running'",
                 params![id, state, detail],
             )?;
         }
@@ -265,14 +271,14 @@ impl Archive {
     }
 
     pub fn cancel_move(&self, id: i64) -> Result<()> {
-        if self.connection.execute("UPDATE move_operations SET state='cancelled',detail='Cancelled before dispatch' WHERE id=?1 AND state IN ('queued','failed')", [id])? == 0 {
+        if self.connection.execute("UPDATE move_operations SET state='cancelled',detail='Cancelled before dispatch',finished=unixepoch() WHERE id=?1 AND state IN ('queued','failed')", [id])? == 0 {
             return Err(Error::Invalid("Only queued or failed moves can be cancelled"));
         }
         Ok(())
     }
 
     pub fn dismiss_unknown_move(&self, id: i64) -> Result<()> {
-        if self.connection.execute("UPDATE move_operations SET state='dismissed',detail='Uncertain result reviewed by user; no retry was sent' WHERE id=?1 AND state='unknown'", [id])? == 0 {
+        if self.connection.execute("UPDATE move_operations SET state='dismissed',detail='Uncertain result reviewed by user; no retry was sent',finished=unixepoch() WHERE id=?1 AND state='unknown'", [id])? == 0 {
             return Err(Error::Invalid("Move is not awaiting outcome review"));
         }
         Ok(())
@@ -326,7 +332,7 @@ impl Archive {
                 params![source, epoch, uid],
             )?;
             transaction.execute(
-                "UPDATE move_operations SET state=?2,detail=?3 WHERE id=?1 AND state='queued'",
+                "UPDATE move_operations SET state=?2,detail=?3,finished=unixepoch() WHERE id=?1 AND state='queued'",
                 params![id, state, detail],
             )?;
         }
@@ -336,7 +342,7 @@ impl Archive {
 
     /// Startup only, under the archive's application lock; never on worker open.
     pub fn recover_interrupted_moves(&self) -> Result<()> {
-        self.connection.execute("UPDATE move_operations SET state='unknown',detail=detail || 'Interrupted during move. Sync and inspect source/destination before dismissing.' WHERE state='running'", [])?;
+        self.connection.execute("UPDATE move_operations SET state='unknown',detail=detail || 'Interrupted during move. Sync and inspect source/destination before dismissing.',finished=unixepoch() WHERE state='running'", [])?;
         Ok(())
     }
 }
