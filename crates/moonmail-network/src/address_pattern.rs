@@ -124,21 +124,112 @@ fn regex_restricts_domains(pattern: &str) -> bool {
     if at_sites.is_empty() {
         return false;
     }
-    for (at, depth) in at_sites {
-        if is_optional_quantifier(&branch[at + 1..]) {
+    for (start, end, depth) in at_sites {
+        if is_optional_quantifier(&branch[end..]) {
             return false;
         }
-        if depth > 0 && !enclosing_groups_require_at(branch, at) {
+        if depth > 0 && !enclosing_groups_require_at(branch, start, end) {
             return false;
         }
-        let Some(domain_expr) = extract_domain_expr(branch, at) else {
+        let Some(domain_expr) = extract_domain_expr(branch, end) else {
             return false;
         };
-        if domain_expr.is_empty() || !domain_is_restricted(&format!("^(?:{domain_expr})$")) {
+        if domain_expr.is_empty() {
+            return false;
+        }
+        let flags = active_flags_at(branch, start);
+        if !domain_is_restricted(&format!("^(?:{flags}{domain_expr})$")) {
             return false;
         }
     }
     true
+}
+
+/// Collect inline flag directives (`(?x)`, `(?-i)`) and enclosing flag-group
+/// headers (`(?x:...)`) that are active at byte index `target`.
+fn active_flags_at(s: &str, target: usize) -> String {
+    let bytes = s.as_bytes();
+    let mut scopes: Vec<String> = vec![String::new()];
+    let mut i = 0usize;
+    let mut class_depth = 0usize;
+    let mut escaped = false;
+    while i < target && i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
+            } else if b == b']' {
+                class_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                class_depth = 1;
+                i = advance_class_open(bytes, i);
+            },
+            b'(' if bytes.get(i + 1) == Some(&b'?') => {
+                let rest = &s[i + 2..target.min(s.len())];
+                let end = rest.find([')', ':']);
+                if let Some(pos) = end {
+                    let body = &rest[..pos];
+                    let valid_flags = !body.is_empty()
+                        && body
+                            .bytes()
+                            .all(|c| matches!(c, b'i' | b'm' | b's' | b'U' | b'x' | b'R' | b'-'));
+                    if valid_flags && rest.as_bytes()[pos] == b')' {
+                        if let Some(current) = scopes.last_mut() {
+                            current.push_str(&format!("(?{body})"));
+                        }
+                        i += pos + 3;
+                        continue;
+                    }
+                    if valid_flags && rest.as_bytes()[pos] == b':' {
+                        scopes.push(format!("(?{body})"));
+                        i += pos + 3;
+                        continue;
+                    }
+                }
+                scopes.push(String::new());
+                i += 1;
+            },
+            b'(' => {
+                scopes.push(String::new());
+                i += 1;
+            },
+            b')' => {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+                i += 1;
+            },
+            _ => i += 1,
+        }
+    }
+    scopes.concat()
+}
+
+/// Advance past `[` (plus optional `^` and literal leading `]`) when entering a character class.
+fn advance_class_open(bytes: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
+    }
+    i
 }
 
 /// Strip balanced outer `^`/`$` anchors and non-capturing/capturing wrapper groups.
@@ -178,25 +269,47 @@ fn unwrap_single_outer_group(s: &str) -> Option<&str> {
     }
     let bytes = s.as_bytes();
     let mut depth = 0usize;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
+            } else if b == b']' {
+                class_depth -= 1;
+            }
+            i += 1;
             continue;
         }
         match b {
-            b'\\' => escaped = true,
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => depth += 1,
-            b')' if !in_class => {
+            b'[' => {
+                class_depth = 1;
+                i = advance_class_open(bytes, i);
+            },
+            b'(' => {
+                depth += 1;
+                i += 1;
+            },
+            b')' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 && i != bytes.len() - 1 {
                     return None;
                 }
+                i += 1;
             },
-            _ => {},
+            _ => i += 1,
         }
     }
     if depth != 0 {
@@ -204,8 +317,6 @@ fn unwrap_single_outer_group(s: &str) -> Option<&str> {
     }
     let inner = &s[1..s.len() - 1];
     if let Some(rest) = inner.strip_prefix("?:") {
-        Some(rest)
-    } else if let Some(rest) = inner.strip_prefix("?i:") {
         Some(rest)
     } else if inner.starts_with('?') {
         None
@@ -218,52 +329,115 @@ fn split_top_level_branches(s: &str) -> Vec<&str> {
     let mut branches = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut escaped = false;
-    for (i, b) in s.bytes().enumerate() {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
+            } else if b == b']' {
+                class_depth -= 1;
+            }
+            i += 1;
             continue;
         }
         match b {
-            b'\\' => escaped = true,
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => depth += 1,
-            b')' if !in_class => depth = depth.saturating_sub(1),
-            b'|' if !in_class && depth == 0 => {
+            b'[' => {
+                class_depth = 1;
+                i = advance_class_open(bytes, i);
+            },
+            b'(' => {
+                depth += 1;
+                i += 1;
+            },
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            },
+            b'|' if depth == 0 => {
                 branches.push(&s[start..i]);
                 start = i + 1;
+                i += 1;
             },
-            _ => {},
+            _ => i += 1,
         }
     }
     branches.push(&s[start..]);
     branches
 }
 
-/// Find every literal `@` outside `[...]` character classes along with its paren depth.
-fn find_at_sites(s: &str) -> Vec<(usize, usize)> {
+/// Find every literal `@` separator (`@`, `\@`, `[@]`, `[\@]`) outside general
+/// character classes, returning `(start, end, paren_depth)`.
+fn find_at_sites(s: &str) -> Vec<(usize, usize, usize)> {
     let mut sites = Vec::new();
     let mut depth = 0usize;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut escaped = false;
-    for (i, b) in s.bytes().enumerate() {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
-            if b == b'@' && !in_class {
-                sites.push((i, depth));
+            if b == b'@' && class_depth == 0 {
+                sites.push((i - 1, i + 1, depth));
             }
             escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
+            } else if b == b']' {
+                class_depth -= 1;
+            }
+            i += 1;
             continue;
         }
         match b {
-            b'\\' => escaped = true,
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => depth += 1,
-            b')' if !in_class => depth = depth.saturating_sub(1),
-            b'@' if !in_class => sites.push((i, depth)),
-            _ => {},
+            b'[' => {
+                if bytes[i..].starts_with(b"[@]") {
+                    sites.push((i, i + 3, depth));
+                    i += 3;
+                } else if bytes[i..].starts_with(b"[\\@]") {
+                    sites.push((i, i + 4, depth));
+                    i += 4;
+                } else {
+                    class_depth = 1;
+                    i = advance_class_open(bytes, i);
+                }
+            },
+            b'(' => {
+                depth += 1;
+                i += 1;
+            },
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            },
+            b'@' => {
+                sites.push((i, i + 1, depth));
+                i += 1;
+            },
+            _ => i += 1,
         }
     }
     sites
@@ -276,30 +450,53 @@ fn is_optional_quantifier(after: &str) -> bool {
 /// When an `@` sits inside one or more groups, ensure none of those enclosing
 /// groups is optional or has a sibling alternation branch that omits `@`
 /// (unless another `@` appears outside the group).
-fn enclosing_groups_require_at(s: &str, at: usize) -> bool {
+fn enclosing_groups_require_at(s: &str, start: usize, end: usize) -> bool {
     let mut stack = Vec::new();
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut escaped = false;
     let mut enclosing = Vec::new();
-    for (i, b) in s.bytes().enumerate() {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
+            } else if b == b']' {
+                class_depth -= 1;
+            }
+            i += 1;
             continue;
         }
         match b {
-            b'\\' => escaped = true,
-            b'[' if !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => stack.push(i),
-            b')' if !in_class => {
+            b'[' => {
+                class_depth = 1;
+                i = advance_class_open(bytes, i);
+            },
+            b'(' => {
+                stack.push(i);
+                i += 1;
+            },
+            b')' => {
                 if let Some(open) = stack.pop()
-                    && open < at
-                    && at < i
+                    && open < start
+                    && end <= i
                 {
                     enclosing.push((open, i));
                 }
+                i += 1;
             },
-            _ => {},
+            _ => i += 1,
         }
     }
     for (open, close) in enclosing {
@@ -331,14 +528,15 @@ fn group_body(inner: &str) -> &str {
     }
 }
 
-/// Extract the domain sub-expression that follows `@` at `at`, concatenating
-/// any outer suffix after enclosing groups (e.g. `(foo@|bar@)pen\.so` -> `pen\.so`).
-fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
+/// Extract the domain sub-expression that follows an `@` separator ending at
+/// `after_at`, concatenating any outer suffix after enclosing groups
+/// (e.g. `(foo@|bar@)pen\.so` -> `pen\.so`).
+fn extract_domain_expr(s: &str, after_at: usize) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = String::new();
-    let mut i = at + 1;
+    let mut i = after_at;
     let mut depth = 0usize;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
@@ -349,28 +547,41 @@ fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
             i += ch.len_utf8();
             continue;
         }
-        match b {
-            b'\\' => {
-                out.push('\\');
-                escaped = true;
-                i += 1;
-            },
-            b'[' if !in_class => {
-                in_class = true;
+        if b == b'\\' {
+            out.push('\\');
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' {
+                class_depth += 1;
                 out.push('[');
                 i += 1;
-            },
-            b']' if in_class => {
-                in_class = false;
+            } else if b == b']' {
+                class_depth -= 1;
                 out.push(']');
                 i += 1;
+            } else {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'[' => {
+                class_depth = 1;
+                let next = advance_class_open(bytes, i);
+                out.push_str(&s[i..next]);
+                i = next;
             },
-            b'(' if !in_class => {
+            b'(' => {
                 depth += 1;
                 out.push('(');
                 i += 1;
             },
-            b')' if !in_class => {
+            b')' => {
                 if depth > 0 {
                     depth -= 1;
                     out.push(')');
@@ -384,12 +595,12 @@ fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
                     i += 1;
                 }
             },
-            b'|' if !in_class && depth == 0 => {
+            b'|' if depth == 0 => {
                 // End of this branch inside an enclosing group: skip sibling branches
                 // until the matching `)` so we can still collect any shared outer suffix.
                 i += 1;
                 let mut skip_depth = 0usize;
-                let mut skip_class = false;
+                let mut skip_class = 0usize;
                 let mut skip_escaped = false;
                 let mut found_close = false;
                 while i < bytes.len() {
@@ -399,12 +610,30 @@ fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
                         i += 1;
                         continue;
                     }
+                    if sb == b'\\' {
+                        skip_escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if skip_class > 0 {
+                        if sb == b'[' {
+                            skip_class += 1;
+                        } else if sb == b']' {
+                            skip_class -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
                     match sb {
-                        b'\\' => skip_escaped = true,
-                        b'[' if !skip_class => skip_class = true,
-                        b']' if skip_class => skip_class = false,
-                        b'(' if !skip_class => skip_depth += 1,
-                        b')' if !skip_class => {
+                        b'[' => {
+                            skip_class = 1;
+                            i = advance_class_open(bytes, i);
+                        },
+                        b'(' => {
+                            skip_depth += 1;
+                            i += 1;
+                        },
+                        b')' => {
                             if skip_depth == 0 {
                                 if is_optional_quantifier(&s[i + 1..]) {
                                     return None;
@@ -414,10 +643,10 @@ fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
                                 break;
                             }
                             skip_depth -= 1;
+                            i += 1;
                         },
-                        _ => {},
+                        _ => i += 1,
                     }
-                    i += 1;
                 }
                 if !found_close {
                     break;
@@ -430,7 +659,7 @@ fn extract_domain_expr(s: &str, at: usize) -> Option<String> {
             },
         }
     }
-    if in_class || escaped || depth != 0 {
+    if class_depth != 0 || escaped || depth != 0 {
         return None;
     }
     Some(out)
@@ -490,12 +719,24 @@ mod tests {
 
     #[test]
     fn supports_regex_and_wildcard_patterns() -> Result<()> {
-        for raw in [r".*@pen\.so", r"*@pen\.so", "*@pen.so", r"^.+@pen\.so$"] {
+        for raw in [
+            r".*@pen\.so",
+            r"*@pen\.so",
+            "*@pen.so",
+            r"^.+@pen\.so$",
+            r".*[\@]pen\.so",
+            r".*[@]pen\.so",
+            r".*\@pen\.so",
+            r"(?-i:.*@pen\.so)",
+            r"(?x:.* @ pen\.so)",
+        ] {
             let pattern =
                 AddressPattern::compile(raw)?.ok_or(Error::Invalid("expected compiled pattern"))?;
             assert!(pattern.matches("fabien@pen.so"), "{raw}");
             assert!(pattern.matches("github@pen.so"), "{raw}");
-            assert!(pattern.matches("GitHub+alerts@PEN.SO"), "{raw}");
+            if !raw.contains("?-i") {
+                assert!(pattern.matches("GitHub+alerts@PEN.SO"), "{raw}");
+            }
             assert!(!pattern.matches("github@penXso"), "{raw}");
             assert!(!pattern.matches("github@other.org"), "{raw}");
             assert!(!pattern.matches("not-an-address"), "{raw}");
@@ -549,6 +790,7 @@ mod tests {
         for bad in [
             "no-at-sign",
             "[^@]+",
+            "[^]@]+",
             ".*@.*",
             "*@*",
             ".+@.+",
@@ -562,12 +804,17 @@ mod tests {
             "support@[^a]+",
             r"support@\S+",
             r"support\@.*",
+            "support[@].*",
+            r"support[\@].*",
+            r"(?x)support@ . *",
+            r"(?x:support@ . *)",
             r"support@(pen\.so|.*)",
             r"(support@.*)",
             r"fabien@pen\.so|support@.*",
             r"fabien@pen\.so|.*",
             r"^support(@pen\.so|.+)$",
             r"support@?pen\.so",
+            r"support[@]?pen\.so",
             r"support(@pen\.so)?",
             "(*@pen.so",
             "[unclosed@pen.so",
