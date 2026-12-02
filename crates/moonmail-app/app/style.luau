@@ -221,6 +221,8 @@ return style {
 		[".mail-table-row-even"] = { background = "stripe" },
 		[".mail-table-row:hover"] = { background = "muted" },
 		[".mail-table-row:selected"] = { background = "selection" },
+		-- After the stripe, so a selected even row is not drawn as a stripe.
+		[".mail-table-row-even:selected"] = { background = "selection" },
 		[".mail-table-row-primary-selected"] = { font = "mono", background = "selection-active", color = "#ffffff", border = "none" },
 		[".mail-card-row"] = { background = "background", border = "bottom", border_color = "foreground/8", padding = { 6, 12 }, gap = 2 },
 		[".mail-card-row:hover"] = { background = "foreground/5" },

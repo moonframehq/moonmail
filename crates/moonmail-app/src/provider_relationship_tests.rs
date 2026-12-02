@@ -361,6 +361,7 @@ fn a_main_list_click_drops_a_correspondence_select_all() -> Result<()> {
     // Delete would otherwise file messages no longer highlighted anywhere.
     mail.handle(data(json!({"action":"select","id":ids[2].0})))?;
     assert!(mail.checked.is_empty());
+    assert!(mail.status.is_empty(), "{}", mail.status);
     assert_eq!(mail.move_selection(), [ids[2]]);
     Ok(())
 }
