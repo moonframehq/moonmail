@@ -321,3 +321,100 @@ fn a_queued_move_shows_filed_at_once_and_a_failed_one_comes_back() -> Result {
     assert_eq!(archive.unified_inbox_unread()?, 2);
     Ok(())
 }
+
+#[test]
+fn undo_cancels_a_queued_move_and_reverses_a_finished_one() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("a", "INBOX")?;
+    let trash = archive.mailbox("a", "Trash")?;
+    archive.mailbox_server_role(trash, Some(MailboxRole::Trash))?;
+    let raw =
+        b"From: test@example.org\r\nMessage-ID: <undo@example.org>\r\nSubject: Oops\r\n\r\nBody";
+    let ingest = |archive: &mut Archive, mailbox, origin: &str, uid| {
+        archive.ingest(
+            &StalwartParser::default(),
+            &FileBlobs::new(dir.path()),
+            IncomingMessage {
+                account: "a",
+                mailbox,
+                origin,
+                epoch: 7,
+                uid: Some(uid),
+                seen: false,
+                starred: false,
+                received_at: 1,
+                raw,
+            },
+        )
+    };
+    let id = ingest(&mut archive, inbox, "imap:inbox:7:1", 1)?;
+    let listed = |archive: &Archive, mailbox| -> Result<Vec<_>> {
+        Ok(archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(mailbox),
+                    ..Default::default()
+                },
+                10,
+            )?
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .collect())
+    };
+
+    // A queued move is undone by cancelling it: nothing reaches the server.
+    archive.queue_moves(&[id], Some(inbox), MoveTarget::Role(MailboxRole::Trash))?;
+    let queued = archive.move_operations()?[0].id;
+    assert!(listed(&archive, inbox)?.is_empty());
+    assert_eq!(archive.undo_move(queued)?, "INBOX");
+    assert_eq!(archive.move_operations()?[0].state, "cancelled");
+    assert_eq!(listed(&archive, inbox)?, [id]);
+    assert!(archive.pending_moves("a")?.is_empty());
+
+    // A finished move: the server copy gets a new UID, which sync records
+    // as a new local message in Trash.
+    archive.queue_moves(&[id], Some(inbox), MoveTarget::Role(MailboxRole::Trash))?;
+    let moved = archive.pending_moves("a")?[0].id;
+    assert!(archive.claim_move(moved)?);
+    archive.finish_move(moved, "done", "acknowledged")?;
+    assert!(
+        archive.undo_move(moved).is_err(),
+        "not in Trash locally until sync sees it"
+    );
+    let copy = ingest(&mut archive, trash, "imap:trash:7:40", 40)?;
+    assert_ne!(copy, id);
+    assert_eq!(archive.undo_move(moved)?, "INBOX");
+    let reverse = archive.pending_moves("a")?.remove(0);
+    assert_eq!(
+        (
+            reverse.message_id,
+            reverse.source_id,
+            reverse.destination_id,
+            reverse.uid,
+            reverse.undo_of
+        ),
+        (copy, trash, inbox, 40, Some(moved))
+    );
+    let original = |archive: &Archive| -> Result<_> {
+        Ok(archive
+            .move_operations()?
+            .into_iter()
+            .find(|op| op.id == moved)
+            .ok_or("original move")?)
+    };
+    assert_eq!(original(&archive)?.undone_by, Some(reverse.id));
+    // It lists back in the Inbox at once, before the server answers.
+    assert!(listed(&archive, inbox)?.contains(&copy));
+    assert!(listed(&archive, trash)?.is_empty());
+    assert!(archive.undo_move(moved).is_err(), "undone only once");
+
+    // Undoing the undo while it is queued makes the original undoable again.
+    archive.undo_move(reverse.id)?;
+    assert_eq!(original(&archive)?.undone_by, None);
+    assert_eq!(listed(&archive, trash)?, [copy]);
+    archive.undo_move(moved)?;
+    assert!(original(&archive)?.undone_by.is_some());
+    Ok(())
+}

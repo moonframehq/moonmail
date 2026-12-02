@@ -2253,6 +2253,17 @@ impl Mail {
                 })?;
                 self.status = "Mail operation updated".into();
             },
+            "undo_move" => {
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Choose a mail operation")?;
+                let folder =
+                    self.write_high("move_operation_undo", move |archive| archive.undo_move(id))?;
+                self.related_dirty = true;
+                self.refresh()?;
+                self.status = format!("Undone: the message goes back to {folder}");
+            },
             "fonts_load" => {
                 if self.font_families.is_empty() {
                     self.font_families = crate::fonts::installed();

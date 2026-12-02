@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -350,6 +350,19 @@ impl Archive {
                     .execute_batch("ALTER TABLE move_operations ADD COLUMN finished INTEGER;")?;
             }
             transaction.execute_batch("PRAGMA user_version=37;")?;
+        }
+        if version < 38 {
+            // A move queued by Undo names the finished move it reverses.
+            let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('move_operations') WHERE name='undo_of')", [], |row| row.get(0))?;
+            if !exists {
+                transaction.execute_batch(
+                    "ALTER TABLE move_operations ADD COLUMN undo_of INTEGER REFERENCES move_operations(id);",
+                )?;
+            }
+            transaction.execute_batch(
+                "CREATE INDEX IF NOT EXISTS move_undo ON move_operations(undo_of) WHERE undo_of IS NOT NULL;
+                 PRAGMA user_version=38;",
+            )?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;

@@ -121,15 +121,29 @@ local function collect_operations(mail)
 			guidance = "The original message remains safely in " .. (item.source or "its source folder") .. ". Cancel this failed transfer to clear it."
 		elseif st == "unknown" then
 			guidance = "Uncertain transfers are never automatically repeated. Run Sync and check both " .. (item.source or "source") .. " and " .. (item.destination or "destination") .. " before dismissing."
-		elseif st == "queued" or st == "running" then
-			guidance = if is_copy then "Queued copies keep the original message intact and upload on the next Sync (up to 100 per run)." else "Queued moves survive app restart and upload on the next Sync (up to 100 per run)."
+		elseif st == "queued" then
+			guidance = if is_copy then "Queued copies keep the original message intact and upload on the next Sync (up to 100 per run). Undo cancels it before anything reaches the server." else "Queued moves survive app restart and upload on the next Sync (up to 100 per run). Undo cancels it before anything reaches the server."
+		elseif st == "running" then
+			guidance = "Sync is sending this transfer now. Undo is available once it finishes."
+		elseif item.undone_by then
+			guidance = "Undone: operation #" .. tostring(item.undone_by) .. " moves it back to " .. (item.source or "its source folder") .. "."
+		elseif st == "done" and not is_copy then
+			guidance = "Transfer completed and recorded in the durable local journal. Undo moves it back to " .. (item.source or "its source folder") .. " on the next Sync."
 		else
 			guidance = "Transfer completed and recorded in the durable local journal."
 		end
-		local cancel_msg = if st == "queued" or st == "failed" then { action = "cancel_move", id = item.id } else nil
+		if item.undo_of then
+			guidance = "Undo of operation #" .. tostring(item.undo_of) .. ". " .. guidance
+		end
+		-- Undo: a queued transfer is cancelled; a finished move is reversed.
+		local undo_msg = if st == "queued" or (st == "done" and not is_copy and not item.undone_by) then { action = "undo_move", id = item.id } else nil
+		local cancel_msg = if st == "failed" then { action = "cancel_move", id = item.id } else nil
 		local actions = {}
+		if undo_msg then
+			table.insert(actions, { label = "Undo", icon = "undo-2", msg = undo_msg, to = "provider:mail", primary = true })
+		end
 		if cancel_msg then
-			table.insert(actions, { label = if st == "failed" then "Cancel failed operation" else "Cancel operation", msg = cancel_msg, to = "provider:mail", danger = st == "failed" })
+			table.insert(actions, { label = "Cancel failed operation", msg = cancel_msg, to = "provider:mail", danger = true })
 		end
 		if st == "unknown" then
 			table.insert(actions, { label = "I checked both folders — dismiss", msg = { action = "dismiss_move", id = item.id }, to = "provider:mail", warn = true })
@@ -137,10 +151,12 @@ local function collect_operations(mail)
 		if item.message_id then
 			table.insert(actions, { label = "Show message", msg = { action = "select", id = item.message_id } })
 		end
+		local status_label = STATUS_LABELS[st] or st
+		if item.undone_by then status_label = "Undone" end
 		table.insert(rows, {
 			key = "move:" .. tostring(item.id),
 			id = item.id,
-			kind_label = if is_copy then "Copy" else "Move",
+			kind_label = if is_copy then "Copy" elseif item.undo_of then "Undo move" else "Move",
 			-- Unix seconds: queued, and settled once it is no longer pending.
 			created = item.created,
 			finished = item.finished,
@@ -152,12 +168,13 @@ local function collect_operations(mail)
 			uid = item.uid or 0,
 			epoch = item.epoch or 0,
 			state = st,
-			status_label = STATUS_LABELS[st] or st,
+			status_label = status_label,
 			severity = SEVERITY[st] or 9,
-			tone = state_tone(st),
+			tone = if item.undone_by then "muted" else state_tone(st),
 			detail = detail,
 			guidance = guidance,
 			cancel_msg = cancel_msg,
+			undo_msg = undo_msg,
 			actions = actions,
 		})
 	end
@@ -354,18 +371,23 @@ local function build(props)
 	local checked = state.ops_checked or {}
 	local cancelable_keys = {}
 	local checked_msgs = {}
+	local checked_undo = {}
 	local all_cancelable_checked = true
 	for _, op in filtered do
-		if op.cancel_msg then
+		local bulk_msg = op.undo_msg or op.cancel_msg
+		if bulk_msg then
 			table.insert(cancelable_keys, op.key)
-			if checked[op.key] then
-				table.insert(checked_msgs, op.cancel_msg)
-			else
+			if not checked[op.key] then
 				all_cancelable_checked = false
+			elseif op.undo_msg then
+				table.insert(checked_undo, op.undo_msg)
+			else
+				table.insert(checked_msgs, op.cancel_msg)
 			end
 		end
 	end
 	if #cancelable_keys == 0 then all_cancelable_checked = false end
+	local checked_count = #checked_msgs + #checked_undo
 
 	local selected_op = nil
 	if state.ops_selected then
@@ -423,18 +445,19 @@ local function build(props)
 		},
 	}
 
-	local bulk_bar = if #checked_msgs > 0 then
+	local bulk_bar = if checked_count > 0 then
 		ui.row { height = 34, shrink = false, align = "center", class = "ops-bulk-bar",
-			ui.text { tostring(#checked_msgs) .. (if #checked_msgs == 1 then " operation checked" else " operations checked"), size = "small", tone = "accent", weight = "semibold" },
+			ui.text { tostring(checked_count) .. (if checked_count == 1 then " operation checked" else " operations checked"), size = "small", tone = "accent", weight = "semibold" },
 			ui.spacer {},
-			layout_button { layout = layout, compact = true, variant = "danger", label = "Cancel selected (" .. tostring(#checked_msgs) .. ")", msg = { ops_bulk_cancel = checked_msgs } },
+			if #checked_undo > 0 then layout_button { layout = layout, compact = true, variant = "primary", icon = "undo-2", label = "Undo selected (" .. tostring(#checked_undo) .. ")", msg = { ops_bulk_cancel = checked_undo } } else nil,
+			if #checked_msgs > 0 then layout_button { layout = layout, compact = true, variant = "danger", label = "Cancel selected (" .. tostring(#checked_msgs) .. ")", msg = { ops_bulk_cancel = checked_msgs } } else nil,
 			layout_button { layout = layout, compact = true, variant = "ghost", label = "Clear selection", msg = "ops-clear-checked" },
 		}
 	else nil
 
 	local table_header = ui.row { height = 25, shrink = false, gap = "none", class = "mail-table-heading",
 		ui.row { width = 26, shrink = false, align = "center", justify = "center", class = "mail-table-heading-cell",
-			tooltip = "Select all cancelable operations",
+			tooltip = "Select all operations you can undo or cancel",
 			msg = if #cancelable_keys > 0 then { ops_toggle_all = cancelable_keys, value = not all_cancelable_checked } else nil,
 			check_box(all_cancelable_checked, true),
 		},
@@ -467,9 +490,9 @@ local function build(props)
 					selected = is_sel,
 					msg = { ops_select = op.key },
 					ui.row { width = 26, shrink = false, align = "center", justify = "center",
-						msg = if op.cancel_msg then { ops_toggle = op.key } else nil,
-						tooltip = if op.cancel_msg then "Select for bulk cancel" else nil,
-						check_box(is_checked, op.cancel_msg ~= nil),
+						msg = if op.undo_msg or op.cancel_msg then { ops_toggle = op.key } else nil,
+						tooltip = if op.undo_msg then "Select to undo" elseif op.cancel_msg then "Select to cancel" else nil,
+						check_box(is_checked, op.undo_msg ~= nil or op.cancel_msg ~= nil),
 					},
 					ui.row { width = 22, shrink = false, align = "center", justify = "center",
 						ui.row { width = 7, height = 7, shrink = false, style = { background = DOT_COLORS[op.tone] or "muted-foreground", radius = 999 } },
@@ -527,6 +550,7 @@ local function build(props)
 			table.insert(action_buttons, layout_button {
 				layout = layout,
 				compact = true,
+				icon = act.icon,
 				label = act.label,
 				variant = variant,
 				disabled = act.disabled == true,

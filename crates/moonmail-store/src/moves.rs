@@ -37,9 +37,14 @@ pub struct MoveOperation {
     pub created: i64,
     /// When it settled, in Unix seconds; none while queued or running.
     pub finished: Option<i64>,
+    /// The finished move this one reverses, when Undo queued it.
+    pub undo_of: Option<i64>,
+    /// The move that reverses this one, unless it was cancelled or failed.
+    pub undone_by: Option<i64>,
 }
 
-const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind,o.created,o.finished
+const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind,o.created,o.finished,o.undo_of,
+    (SELECT u.id FROM move_operations u WHERE u.undo_of=o.id AND u.state NOT IN ('cancelled','failed') ORDER BY u.id DESC LIMIT 1)
     FROM move_operations o JOIN messages m ON m.id=o.message_id
     JOIN mailboxes s ON s.id=o.source_id JOIN mailboxes d ON d.id=o.destination_id";
 
@@ -204,6 +209,8 @@ impl Archive {
                 detail: row.get(11)?,
                 created: row.get(13)?,
                 finished: row.get(14)?,
+                undo_of: row.get(15)?,
+                undone_by: row.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -275,6 +282,89 @@ impl Archive {
             return Err(Error::Invalid("Only queued or failed moves can be cancelled"));
         }
         Ok(())
+    }
+
+    /// Undo a move from Mail Operations and return the folder the message
+    /// goes back to. A queued move is cancelled, so nothing reaches the
+    /// server. A finished move queues the reverse move, which the next Sync
+    /// uploads; the message lists in its old folder at once. A plain IMAP
+    /// server gives the moved copy a new UID, which sync records as a new
+    /// local message, so the copy in the destination is found by message,
+    /// then identical bytes, then Message-ID. Until sync has seen it there,
+    /// nothing is queued. Failed, uncertain and copy operations are refused:
+    /// their source is intact or their outcome needs a person to check.
+    pub fn undo_move(&mut self, id: i64) -> Result<String> {
+        let transaction = self.connection.transaction()?;
+        let operation = transaction
+            .query_row(
+                "SELECT o.message_id,o.source_id,o.destination_id,s.name,o.kind,o.state,
+                 EXISTS(SELECT 1 FROM move_operations u WHERE u.undo_of=o.id AND u.state NOT IN ('cancelled','failed'))
+                 FROM move_operations o JOIN mailboxes s ON s.id=o.source_id WHERE o.id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, bool>(6)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let (message, source, destination, source_name, kind, state, undone) = operation;
+        if state == "queued" {
+            transaction.execute("UPDATE move_operations SET state='cancelled',detail='Undone before dispatch',finished=unixepoch() WHERE id=?1 AND state='queued'", [id])?;
+            transaction.commit()?;
+            return Ok(source_name);
+        }
+        if kind != "move" {
+            return Err(Error::Invalid(
+                "A copy left the original in place; move or delete the copy instead",
+            ));
+        }
+        if state != "done" {
+            return Err(Error::Invalid(
+                "Only queued or finished moves can be undone; the message never left a failed move's folder",
+            ));
+        }
+        if undone {
+            return Err(Error::Invalid("This move is already undone"));
+        }
+        let copy: Option<i64> = transaction
+            .query_row(
+                "SELECT m.id FROM messages origin JOIN occurrences o ON o.mailbox_id=?2
+                 JOIN messages m ON m.id=o.message_id AND m.account=origin.account
+                 WHERE origin.id=?1 AND (m.id=origin.id OR m.blob=origin.blob
+                     OR (origin.rfc_id IS NOT NULL AND m.rfc_id=origin.rfc_id))
+                 ORDER BY m.id=origin.id DESC, m.blob=origin.blob DESC, o.uid DESC LIMIT 1",
+                params![message, destination],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let copy = MessageId(copy.ok_or(Error::Invalid(
+            "Moonmail has not seen this message in its new folder yet; Sync, then Undo",
+        ))? as u64);
+        let train = transaction.query_row(
+            "SELECT enabled AND train FROM spamsieve_settings",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if train {
+            crate::spamsieve::train_move(&transaction, copy, Some(destination), source)?;
+        }
+        transfer_one(&transaction, copy, Some(destination), source, false)?;
+        // A remote copy queues a move; a local one has moved already.
+        transaction.execute(
+            "UPDATE move_operations SET undo_of=?1 WHERE id=(SELECT MAX(id) FROM move_operations
+             WHERE message_id=?2 AND source_id=?3 AND destination_id=?4 AND state='queued')",
+            params![id, copy.0 as i64, destination, source],
+        )?;
+        transaction.commit()?;
+        Ok(source_name)
     }
 
     pub fn dismiss_unknown_move(&self, id: i64) -> Result<()> {
