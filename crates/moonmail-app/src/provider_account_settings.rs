@@ -145,6 +145,9 @@ impl Mail {
             "account_update" => {
                 account.name = text("name").trim().to_owned();
                 account.label = text("label").trim().to_owned();
+                if let Some(pattern) = message.get("address_pattern").and_then(Data::as_str) {
+                    account.address_pattern = pattern.trim().to_owned();
+                }
                 self.status = "Account saved".into();
             },
             "account_offline" => {
@@ -284,13 +287,17 @@ mod tests {
         mail.handle(data(
             json!({"action":"account_offline","account":"alice@stal.test","offline":true}),
         ))?;
-        mail.handle(data(json!({"action":"account_update","account":"alice@stal.test","name":" Alice Example ","label":"Work"})))?;
+        mail.handle(data(json!({"action":"account_update","account":"alice@stal.test","name":" Alice Example ","label":"Work","address_pattern":" *@stal\\.test "})))?;
         mail.handle(data(json!({"action":"mailbox_schedule","account":"alice@stal.test","mailbox":"Lists","minutes":60})))?;
         mail.handle(data(json!({"action":"mailbox_schedule","account":"alice@stal.test","mailbox":"Archive","minutes":0})))?;
         let saved = Account::load_for(dir.path(), "alice@stal.test")?.context("saved")?;
         assert_eq!(
-            (saved.name.as_str(), saved.label.as_str()),
-            ("Alice Example", "Work")
+            (
+                saved.name.as_str(),
+                saved.label.as_str(),
+                saved.address_pattern.as_str(),
+            ),
+            ("Alice Example", "Work", r"*@stal\.test")
         );
         assert!(saved.offline);
         assert_eq!(saved.mailbox_schedules.get("Lists"), Some(&60));
@@ -318,6 +325,13 @@ mod tests {
             mail.handle(data(json!({"action":"account_update","account":"alice@stal.test","name":"Line\r\nBreak"})))
                 .is_err()
         );
+        assert!(
+            mail.handle(data(json!({"action":"account_update","account":"alice@stal.test","name":"Alice Example","label":"Work","address_pattern":"*@*"})))
+                .is_err()
+        );
+        mail.handle(data(json!({"action":"account_update","account":"alice@stal.test","name":"Alice Example","label":"Work","address_pattern":""})))?;
+        let cleared = Account::load_for(dir.path(), "alice@stal.test")?.context("saved")?;
+        assert!(cleared.address_pattern.is_empty());
         Ok(())
     }
 }

@@ -75,11 +75,13 @@ impl Mail {
             &moonmail_mime::StalwartParser::default(),
             &FileBlobs::new(&self.root),
         )?;
-        let identity = moonmail_network::choose_identity(
-            &archive.identities(&account)?,
+        let identity = self.choose_reply_identity(
             &account,
+            &archive.identities(&account)?,
             Some(&headers),
-        );
+            None,
+            Some(&raw),
+        )?;
         let mut draft = match action {
             "reply_list" => {
                 let list = moonmail_mime::list_post_address(&raw)

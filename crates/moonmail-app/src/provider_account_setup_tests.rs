@@ -118,6 +118,7 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
         json!({"account_tls":"imap","value":"starttls"}),
         json!({"account_field":"name","value":"Alice Example"}),
         json!({"account_field":"label","value":"Stalwart"}),
+        json!({"account_field":"address_pattern","value":"*@stal\\.test"}),
     ] {
         workspace.send("shell", "settings", data(message));
     }
@@ -140,8 +141,9 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
     assert_eq!(field("imap_tls"), Some("starttls"));
     assert_eq!(field("name"), Some("Alice Example"));
     assert_eq!(field("label"), Some("Stalwart"));
+    assert_eq!(field("address_pattern"), Some(r"*@stal\.test"));
 
-    // The dialog's fields become the account's From name and description.
+    // The dialog's fields become the account's From name, description and pattern.
     let account = accounts::configured(
         moonmail_network::Provider::Other,
         "alice@stal.test",
@@ -150,6 +152,7 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
     assert_eq!(account.smtp_port, 1465);
     assert_eq!(account.name, "Alice Example");
     assert_eq!(account.label, "Stalwart");
+    assert_eq!(account.address_pattern, r"*@stal\.test");
     Ok(())
 }
 
@@ -161,7 +164,7 @@ fn account_details_and_certificate_review_render() -> Result<()> {
     let mut snapshot = mail.snapshot()?;
     let sha = moonmail_network::fingerprint(b"synthetic");
     let account = json!({"email":"alice@stal.test","provider":"other","name":"Alice Example",
-        "label":"Stalwart","offline":true,"transport":"imap",
+        "label":"Stalwart","address_pattern":"*@stal\\.test","offline":true,"transport":"imap",
         "certificate_pins":[{"host":"mail.stal.test","sha256":sha}]});
     snapshot["account_details"] = json!([account]);
     snapshot["certificate_refused"] = json!(true);
@@ -190,6 +193,8 @@ fn account_details_and_certificate_review_render() -> Result<()> {
     for expected in [
         "Stalwart",
         "Alice Example <alice@stal.test>",
+        "Address pattern",
+        r"Pattern *@stal\\.test",
         "Take Online",
         "Trusted certificate · mail.stal.test",
         "Trust This Certificate for This Account",

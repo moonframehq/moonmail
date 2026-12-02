@@ -271,7 +271,7 @@ fn synchronize_prioritized<I: IncomingMail>(
                     if drafts == Some(mailbox) {
                         match crate::remote_drafts::sync(
                             incoming,
-                            &account.email,
+                            account,
                             store,
                             blobs,
                             (&folder.name, mailbox, result.epoch),
@@ -363,7 +363,7 @@ pub(crate) fn sync_focused_folder<I: IncomingMail>(
     if drafts == Some(mailbox) {
         crate::remote_drafts::sync(
             incoming,
-            &account.email,
+            account,
             store,
             blobs,
             (folder, mailbox, epoch),

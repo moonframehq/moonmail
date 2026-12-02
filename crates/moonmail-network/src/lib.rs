@@ -1,6 +1,7 @@
 //! Connection-owning mail workers and provider authentication.
 mod account;
 mod account_connection;
+mod address_pattern;
 mod attached_message;
 mod auth;
 mod certificate_probe;
@@ -46,6 +47,7 @@ mod sync;
 pub use {
     account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
     account_connection::check_account,
+    address_pattern::AddressPattern,
     auth::{Auth, AuthError, LoginSecret, calendar_key, has_packaged_google_client, oauth_bearer},
     certificate_probe::{CertificateDetails, probe_certificates},
     certificate_trust::{
@@ -53,7 +55,8 @@ pub use {
         smtp_certificate_refused,
     },
     composition::{
-        ReplyMode, append_quote, compose_list_reply, compose_reply, compose_reply_with_identities,
+        ReplyMode, append_quote, compose_list_reply, compose_reply, compose_reply_for_account,
+        compose_reply_with_identities,
     },
     credentials::{CredentialStore, Keychain, KeychainError},
     delivery::{
@@ -62,7 +65,10 @@ pub use {
     },
     error::{Error, Result},
     forwarding::{attached_message_name, compose_forward, compose_forward_as_attachment},
-    identities::{choose_identity, insert_signature, validate_identity},
+    identities::{
+        choose_identity, choose_identity_for_account, insert_signature, is_pattern_identity,
+        pattern_identity, validate_identity,
+    },
     incoming::{
         CopyOutcome, DraftAppend, ExpungeOutcome, FolderOutcome, IncomingMail, InventoryBatch,
         KeywordOutcome, MoveOutcome, RemoteFolder, RemoteMessage, RemoteSnapshot, RemoteUid,

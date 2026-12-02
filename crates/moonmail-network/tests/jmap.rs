@@ -711,3 +711,40 @@ fn report_junk_delivers_to_the_fastmail_learning_mailbox_after_keyword_rejection
     worker.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn submission_and_identity_check_support_rfc8621_wildcard_identities() -> Result {
+    let (url, worker) = server(7, |n, base, r| match n {
+        0 => session(base),
+        1 | 2 => method(
+            &r,
+            "Identity/get",
+            json!({"list":[
+                {"id":"exact-primary","email":"fabien@pen.so"},
+                {"id":"wildcard-domain","email":"*@pen.so"}
+            ]}),
+        ),
+        3 => method(&r, "Mailbox/get", folders()),
+        4 => json(json!({"accountId":"account","blobId":"upload","size":MIME.len()})),
+        5 => method(
+            &r,
+            "Email/import",
+            json!({"created":{"message":{"id":"draft"}}}),
+        ),
+        _ => {
+            let send = &r.json()["methodCalls"][0][1]["create"]["send"];
+            assert_eq!(send["identityId"], "wildcard-domain");
+            assert_eq!(send["envelope"]["mailFrom"]["email"], "github@pen.so");
+            method(
+                &r,
+                "EmailSubmission/set",
+                json!({"created":{"send":{"id":"submission"}}}),
+            )
+        },
+    });
+    let mut client = Client::discover(&url, "fixture".into())?;
+    client.check_identity("github@pen.so")?;
+    client.submit("github@pen.so", &["peer@example.test".into()], MIME)?;
+    worker.join().unwrap();
+    Ok(())
+}

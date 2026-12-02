@@ -5493,6 +5493,7 @@ dependencies = [
  "native-tls",
  "oauth2",
  "open",
+ "regex",
  "reqwest",
  "rpassword",
  "rusqlite",

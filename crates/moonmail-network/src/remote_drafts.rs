@@ -1,7 +1,7 @@
 use {
     crate::{
-        DraftAppend, Error, ExpungeOutcome, IncomingMail, Result, SyncError, store::SyncStore,
-        sync::check_cancel,
+        Account, AddressPattern, DraftAppend, Error, ExpungeOutcome, IncomingMail, Result,
+        SyncError, store::SyncStore, sync::check_cancel,
     },
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MimeAttachments, MimeParser},
@@ -59,16 +59,36 @@ fn encode(draft: &Draft, message_id: &str, attachments: &FileBlobs) -> Result<Ve
 
 fn decode(
     raw: &[u8],
-    account: &str,
+    account: &Account,
+    pattern: Option<&AddressPattern>,
     body: String,
     attachments: &FileBlobs,
     identities: &[moonmail_store::Identity],
 ) -> Result<Draft> {
     let parsed = moonmail_mime::StalwartParser::default().parse(raw)?;
     let (headers, _) = mailparse::parse_headers(raw)?;
+    let identity = parsed.from.first().and_then(|from| {
+        if let Some(explicit) = identities.iter().find(|alias| {
+            crate::recipients::address_key(&alias.address)
+                == crate::recipients::address_key(&from.address)
+        }) {
+            return Some(explicit.clone());
+        }
+        if crate::recipients::address_key(&from.address)
+            != crate::recipients::address_key(&account.email)
+            && pattern.is_some_and(|p| p.matches(&from.address))
+        {
+            return Some(crate::identities::build_pattern_identity(
+                account,
+                &from.address,
+                from.name.as_deref(),
+            ));
+        }
+        None
+    });
     let mut draft = Draft {
         id: uuid::Uuid::new_v4().to_string(),
-        account: account.into(),
+        account: account.email.clone(),
         recipients: headers.get_all_values("To").join(", "),
         cc: headers.get_all_values("Cc").join(", "),
         bcc: headers.get_all_values("Bcc").join(", "),
@@ -76,16 +96,7 @@ fn decode(
         body,
         reply_id: parsed.in_reply_to.unwrap_or_default(),
         references: parsed.references,
-        identity: parsed
-            .from
-            .first()
-            .and_then(|from| {
-                identities.iter().find(|alias| {
-                    crate::recipients::address_key(&alias.address)
-                        == crate::recipients::address_key(&from.address)
-                })
-            })
-            .cloned(),
+        identity,
         ..Draft::default()
     };
     let parser = moonmail_mime::MailparseParser;
@@ -112,17 +123,21 @@ fn decode(
 
 pub(crate) fn sync<I: IncomingMail>(
     incoming: &mut I,
-    account: &str,
+    account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
     (folder, mailbox, epoch): (&str, i64, u32),
     cancelled: &impl Fn() -> bool,
 ) -> std::result::Result<(), SyncError<I::Error>> {
     let attachments = blobs.draft_attachments();
-    let identities = store.reader().identities(account)?;
+    let account_email = account.email.as_str();
+    let identities = store.reader().identities(account_email)?;
+    let pattern = AddressPattern::compile(&account.address_pattern)
+        .ok()
+        .flatten();
     let mut first_error = None;
     if !store.is_managed() {
-        let account = account.to_owned();
+        let account = account_email.to_owned();
         let folder = folder.to_owned();
         store.write_low("retire_missing_drafts", move |archive| {
             archive.retire_missing_drafts(&account, &folder, mailbox)
@@ -131,16 +146,17 @@ pub(crate) fn sync<I: IncomingMail>(
     let mut after = 0;
     loop {
         check_cancel(cancelled)?;
-        let Some(source) = store
-            .reader()
-            .unimported_draft(account, folder, mailbox, epoch, after)?
+        let Some(source) =
+            store
+                .reader()
+                .unimported_draft(account_email, folder, mailbox, epoch, after)?
         else {
             break;
         };
         let uid = source.uid;
         after = uid;
         if let Some(id) = source.upload {
-            let account = account.to_owned();
+            let account = account_email.to_owned();
             let folder = folder.to_owned();
             if store.write_low("accept_draft_upload", move |archive| {
                 archive.accept_draft_upload(&account, &folder, epoch, uid, &id)
@@ -151,7 +167,14 @@ pub(crate) fn sync<I: IncomingMail>(
         let raw = blobs
             .get(&source.blob)
             .map_err(|e| SyncError::Draft(Box::new(e.into())))?;
-        let draft = match decode(&raw, account, source.body, &attachments, &identities) {
+        let draft = match decode(
+            &raw,
+            account,
+            pattern.as_ref(),
+            source.body,
+            &attachments,
+            &identities,
+        ) {
             Ok(draft) => draft,
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -166,7 +189,7 @@ pub(crate) fn sync<I: IncomingMail>(
     let mut after = 0;
     for _ in 0..100 {
         check_cancel(cancelled)?;
-        let account_owned = account.to_owned();
+        let account_owned = account_email.to_owned();
         let dirty = store.write_low("dirty_draft", move |archive| {
             archive.dirty_draft(&account_owned, after)
         })?;
@@ -198,7 +221,7 @@ pub(crate) fn sync<I: IncomingMail>(
             .map_err(SyncError::Incoming)?
         {
             DraftAppend::Saved { epoch, uid } => {
-                let account = account.to_owned();
+                let account = account_email.to_owned();
                 let folder = folder.to_owned();
                 store.write_low("accept_draft_upload", move |archive| {
                     archive.accept_draft_upload(&account, &folder, epoch, uid, &message_id)

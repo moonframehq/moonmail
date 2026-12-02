@@ -58,6 +58,7 @@ oauth2                   = { default-features = false, version = "5" }
 open                     = "5"
 percent-encoding         = "2"
 rcgen                    = { default-features = false, features = ["aws_lc_rs", "pem"], version = "0.14.10" }
+regex                    = "1"
 reqwest                  = { default-features = false, features = ["blocking", "json", "rustls-tls"], version = "0.12" }
 roxmltree                = "0.21"
 rpassword                = "7"

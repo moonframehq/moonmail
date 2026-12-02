@@ -23,6 +23,7 @@ local function choose_provider(state, provider, account)
 		sent_copy = account.sent_copy or "server",
 		jmap_url = account.jmap_url or "", jmap_auth = account.jmap_auth or "bearer", jmap_username = account.jmap_username or "",
 		name = if editing then account.name or "" else "", label = if editing then account.label or "" else "",
+		address_pattern = if editing then account.address_pattern or "" else "",
 	}
 	state.server_settings = provider == "other"
 	if provider == "microsoft" and not editing then state.server_config.smtp_host = microsoft_smtp(state.email) end
@@ -279,12 +280,12 @@ return mod {
 			elseif msg.account_details then
 				local account = msg.account_details
 				if state.details_account == account.email then state.details_account = nil
-				else state.details_account = account.email; state.details_name = account.name or ""; state.details_label = account.label or "" end
+				else state.details_account = account.email; state.details_name = account.name or ""; state.details_label = account.label or ""; state.details_address_pattern = account.address_pattern or "" end
 			elseif msg.calendar_endpoint then
 				state.calendar_endpoints = state.calendar_endpoints or {}
 				state.calendar_endpoints[msg.calendar_endpoint] = msg.value
 			elseif msg.details_field then
-				if msg.details_field == "name" then state.details_name = msg.value elseif msg.details_field == "label" then state.details_label = msg.value end
+				if msg.details_field == "name" then state.details_name = msg.value elseif msg.details_field == "label" then state.details_label = msg.value elseif msg.details_field == "address_pattern" then state.details_address_pattern = msg.value end
 			elseif msg.account_field and state.server_config then
 				if state.server_config[msg.account_field] ~= nil then state.server_config[msg.account_field] = msg.value end
 			elseif msg.account_tls and state.server_config then

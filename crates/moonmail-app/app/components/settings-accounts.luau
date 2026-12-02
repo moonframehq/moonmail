@@ -45,6 +45,7 @@ return component {
 			local title = if account.label and account.label ~= "" then account.label else provider.name
 			local sender = if account.name and account.name ~= "" then account.name .. " <" .. account.email .. ">" else account.email
 			local usage = if account.offline then "Offline · no sync or sending" elseif account.email == mail.account then "Default for new messages" else "Available in the From menu"
+			if account.address_pattern and account.address_pattern ~= "" then usage = usage .. " · Pattern " .. account.address_pattern end
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
 				badge(provider.icon, if account.offline then "#8b929b" else provider.color), ui.column { grow = true, gap = "small", ui.text { title, weight = "semibold" }, ui.text { sender, tone = "muted" }, ui.text { usage, tone = "muted", size = "small" } },
 				ui.column { gap = "small", align = "end",
@@ -74,11 +75,13 @@ return component {
 					})
 				end
 				table.insert(accounts, ui.column { class = "mm-account-details", gap = "small",
-					ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-details-name", value = state.details_name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { details_field = "name" }, to = "settings" } },
-					ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Description" } }, ui.input { id = "account-details-label", value = state.details_label or "", placeholder = provider.name, grow = true, change = { details_field = "label" }, to = "settings" } },
+					ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-details-name", value = state.details_name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { details_field = "name" }, to = "settings" } },
+					ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Description" } }, ui.input { id = "account-details-label", value = state.details_label or "", placeholder = provider.name, grow = true, change = { details_field = "label" }, to = "settings" } },
+					ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Address pattern" } }, ui.input { id = "account-details-address-pattern", value = state.details_address_pattern or "", placeholder = "e.g. *@example.com or .*@example\\.com", grow = true, change = { details_field = "address_pattern" }, to = "settings" } },
+					ui.text { "Replies to matching addresses use the recipient address in From.", tone = "muted", size = "small" },
 					ui.row { justify = "end", gap = "small",
 						ui.button { label = if account.offline then "Take Online" else "Take Offline", small = true, msg = { action = "account_offline", account = account.email, offline = not account.offline }, to = "provider:mail", disabled = busy },
-						ui.button { label = "Save", small = true, variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "" }, to = "provider:mail", disabled = busy },
+						ui.button { label = "Save", small = true, variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "", address_pattern = state.details_address_pattern or "" }, to = "provider:mail", disabled = busy },
 					},
 					ui.text { "Offline keeps this account’s local mail and drafts but stops its sync, IDLE and sending until you take it online.", tone = "muted", size = "small" },
 					if #pins > 0 then ui.column { gap = "small", table.unpack(pins) } else nil,
@@ -100,7 +103,7 @@ return component {
 			ui.text { "Choose a sending account in the composer’s From menu. Passwords and OAuth tokens stay in macOS Keychain.", class = "mm-caption" },
 			if calendar.writing then ui.text { "Updating calendar…", tone = "muted", size = "small" } elseif calendar.error and calendar.error ~= "" then ui.text { calendar.error, class = "error" } else nil,
 			if status and status ~= "" then ui.text { status, tone = "muted", size = "small" } else nil,
-			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 700 elseif state.provider_list then 640 elseif selected then 540 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
+			dialog { open = state.add_account, dismiss = "cancel-account", to = "settings", width = 620, height = if state.server_settings then 740 elseif state.provider_list then 640 elseif selected then 580 else 280, title = if state.editing_account then "Reconnect account" else "Add Account", hint = false, close = false,
 				buttons = { { label = if busy then "Close" else "Cancel", msg = "cancel-account" } },
 				ui.column { class = "mm-add-account", gap = "small",
 					ui.text { "Enter your email address", weight = "semibold" },
@@ -113,8 +116,9 @@ return component {
 					if selected then ui.column { class = "mm-account-result",
 						ui.row { align = "center", badge(selected.icon, selected.color), ui.text { selected.name, weight = "semibold", size = "large" } },
 						ui.text { if selected.id == "fastmail" and (state.server_config or {}).transport == "jmap" then "Sync and send through Fastmail JMAP. Sign in with Fastmail or enter an API token with mail and submission access." elseif selected.id == "google" then "Read and reply through Gmail’s IMAP and SMTP services. Labels appear as mailboxes; All Mail is your archive." elseif selected.id == "microsoft" then "For accounts with IMAP and SMTP AUTH enabled. Uses delegated browser sign-in, not Exchange/EWS." elseif selected.id == "other" and (state.server_config or {}).transport == "jmap" then "Sync and send through your JMAP server. Moonmail checks its session, Mail and Submission capabilities, and your sending identity before connecting." elseif selected.id == "other" then "Enter your server settings below. Moonmail verifies IMAP and SMTP before connecting." else "Use browser sign-in where available, or enter an app password in a native secure dialog. Both mail services are checked before connecting.", tone = "muted", size = "small" },
-						ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-name", value = (state.server_config or {}).name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { account_field = "name" }, to = "settings", disabled = busy } },
-						ui.row { align = "center", gap = "small", ui.row { width = 96, shrink = false, ui.text { "Description" } }, ui.input { id = "account-label", value = (state.server_config or {}).label or "", placeholder = selected.name, grow = true, change = { account_field = "label" }, to = "settings", disabled = busy } },
+						ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Your name" } }, ui.input { id = "account-name", value = (state.server_config or {}).name or "", placeholder = "Shown in From, e.g. Alice Example", grow = true, change = { account_field = "name" }, to = "settings", disabled = busy } },
+						ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Description" } }, ui.input { id = "account-label", value = (state.server_config or {}).label or "", placeholder = selected.name, grow = true, change = { account_field = "label" }, to = "settings", disabled = busy } },
+						ui.row { align = "center", gap = "small", ui.row { width = 110, shrink = false, ui.text { "Address pattern" } }, ui.input { id = "account-address-pattern", value = (state.server_config or {}).address_pattern or "", placeholder = "e.g. *@example.com or .*@example\\.com", grow = true, change = { account_field = "address_pattern" }, to = "settings", disabled = busy } },
 						if selected.client and not (selected.id == "google" and mail.google_oauth_packaged) then ui.column { gap = "small",
 							ui.text { if selected.id == "google" then "Use Sign in with Google if your build includes a desktop client, or import your own." else "Import a registered desktop OAuth client once for this Mac.", tone = "muted", size = "small" },
 							ui.row { ui.button { label = "Import OAuth client…", small = true, msg = "import-oauth-client", to = "settings", disabled = busy or mail.demo } },
