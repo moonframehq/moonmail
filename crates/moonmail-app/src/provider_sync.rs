@@ -506,6 +506,46 @@ mod tests {
 
     #[test]
     fn layout_buttons_adapt_classes_across_all_three_layouts() -> Result<()> {
+        use moonframe::moonframe_core::Node;
+
+        fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+            visit(node);
+            match node {
+                Node::Stack(stack) => {
+                    for child in &stack.children {
+                        walk(child, visit);
+                    }
+                },
+                Node::Split(split) => {
+                    for pane in &split.panes {
+                        for child in &pane.children {
+                            walk(child, visit);
+                        }
+                    }
+                },
+                Node::List(list) => {
+                    for row in &list.rows {
+                        walk(row, visit);
+                    }
+                },
+                Node::Panel(panel) => {
+                    for child in &panel.children {
+                        walk(child, visit);
+                    }
+                },
+                Node::Popover(popover) => {
+                    for child in &popover.anchor {
+                        walk(child, visit);
+                    }
+                    walk(&popover.content, visit);
+                },
+                Node::Overlay(overlay) => {
+                    walk(&overlay.content, visit);
+                },
+                _ => {},
+            }
+        }
+
         let dir = tempfile::tempdir()?;
         moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &FileBlobs::new(dir.path()))?;
         let mut mail = Mail::new(dir.path().into(), true);
@@ -543,31 +583,67 @@ mod tests {
                 "layout {layout_name} should render {expected_btn}"
             );
 
-            // Switch to Mail Operations and verify the segment bar, Sync now
-            // button, and Filter operations field all adapt to the layout.
+            // Switch to Mail Operations and verify the exact segment bar, Sync now
+            // button, Tags button, and Filter operations wrapper each carry the
+            // active layout's class (not just the outer shell toolbar).
             workspace.send("shell", "shell", "operations".into());
             let ops_diag = workspace.shell().view_diagnostics("shell");
             anyhow::ensure!(ops_diag.is_empty(), "{layout_name} ops: {ops_diag:?}");
-            let ops_tree = format!(
-                "{:?}",
-                workspace
-                    .shell()
-                    .view()
-                    .context("No ops view")?
-                    .snapshot()
-                    .tree
-            );
+            let ops_root = workspace.shell().view().context("No ops view")?;
+            let mut ops_filter_classes: Option<Vec<String>> = None;
+            let mut ops_seg_classes: Option<Vec<String>> = None;
+            let mut sync_now_classes: Option<Vec<String>> = None;
+            let mut tags_classes: Option<Vec<String>> = None;
+            walk(ops_root, &mut |node| {
+                let Node::Stack(stack) = node else { return };
+                if stack.children.iter().any(|child| {
+                    matches!(child, Node::Input(input) if input.id.as_deref() == Some("ops-filter-input"))
+                }) {
+                    ops_filter_classes = Some(stack.look.class.clone());
+                }
+                if stack.children.iter().any(|child| {
+                    matches!(child, Node::Stack(seg) if seg.children.iter().any(|c| matches!(c, Node::Text(t) if t.text == "Needs attention")))
+                }) {
+                    ops_seg_classes = Some(stack.look.class.clone());
+                }
+                if stack
+                    .children
+                    .iter()
+                    .any(|child| matches!(child, Node::Text(t) if t.text.starts_with("Sync now")))
+                {
+                    sync_now_classes = Some(stack.look.class.clone());
+                }
+                if stack
+                    .children
+                    .iter()
+                    .any(|child| matches!(child, Node::Text(t) if t.text == "Tags…"))
+                {
+                    tags_classes = Some(stack.look.class.clone());
+                }
+            });
+            let filter_classes = ops_filter_classes
+                .with_context(|| format!("{layout_name}: missing ops-filter-input parent"))?;
             assert!(
-                ops_tree.contains(expected_btn),
-                "operations {layout_name} should render {expected_btn}"
+                filter_classes.iter().any(|c| c == expected_search),
+                "operations filter in {layout_name} should carry {expected_search}, got {filter_classes:?}"
             );
+            let seg_classes = ops_seg_classes
+                .with_context(|| format!("{layout_name}: missing Mail Operations segment bar"))?;
             assert!(
-                ops_tree.contains(expected_seg),
-                "operations {layout_name} should render {expected_seg}"
+                seg_classes.iter().any(|c| c == expected_seg),
+                "operations segment bar in {layout_name} should carry {expected_seg}, got {seg_classes:?}"
             );
+            let sync_classes = sync_now_classes
+                .with_context(|| format!("{layout_name}: missing Sync now button"))?;
             assert!(
-                ops_tree.contains(expected_search),
-                "operations {layout_name} should render {expected_search}"
+                sync_classes.iter().any(|c| c == expected_btn),
+                "Sync now button in {layout_name} should carry {expected_btn}, got {sync_classes:?}"
+            );
+            let tags_btn_classes =
+                tags_classes.with_context(|| format!("{layout_name}: missing Tags button"))?;
+            assert!(
+                tags_btn_classes.iter().any(|c| c == expected_btn),
+                "Tags button in {layout_name} should carry {expected_btn}, got {tags_btn_classes:?}"
             );
             workspace.send("shell", "shell", "mail".into());
         }
