@@ -1592,7 +1592,7 @@ return mod {
 				end
 			end
 			local items = mail.rows
-			local anchor = mail.anchor
+			local anchor = if selected then mail.anchor else nil
 			local key = mail.list_key or "initial"
 			local threaded = mail.threaded
 			local date_asc = (mail.sort == "date" or mail.sort == nil) and mail.ascending == true

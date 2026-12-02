@@ -62,13 +62,11 @@ impl Mail {
     }
 
     fn current_single_in(&self, related: bool, ids: &[MessageId]) -> Option<MessageId> {
-        let selected = self.selected.as_ref().map(|detail| detail.summary.id);
-        let candidates = if related {
-            [selected, self.anchor]
-        } else {
-            [self.anchor, selected]
-        };
-        candidates
+        let selected = self.selected.as_ref().map(|detail| detail.summary.id)?;
+        if related {
+            return ids.contains(&selected).then_some(selected);
+        }
+        [self.anchor, Some(selected)]
             .into_iter()
             .flatten()
             .find(|candidate| ids.contains(candidate))
@@ -155,13 +153,15 @@ impl Mail {
                 {
                     self.checked.insert(existing);
                 }
+                let mut truncated = false;
                 for &msg_id in range {
                     if self.checked.len() >= MAX_SELECT_ALL && !self.checked.contains(&msg_id) {
+                        truncated = true;
                         break;
                     }
                     self.checked.insert(msg_id);
                 }
-                self.status = if self.checked.len() >= MAX_SELECT_ALL && total > MAX_SELECT_ALL {
+                self.status = if truncated || total > MAX_SELECT_ALL {
                     format!("Selected up to {MAX_SELECT_ALL} messages")
                 } else {
                     format_selected_status(self.checked.len())
@@ -582,6 +582,57 @@ mod tests {
         mail.handle(data(json!({"action":"related","id":asc[2].0})))?;
         mail.handle(data(json!({"action":"related","id":asc[4].0,"shift":true})))?;
         assert_eq!(mail.checked, HashSet::from([asc[2], asc[3], asc[4]]));
+        Ok(())
+    }
+
+    #[test]
+    fn deselecting_pinned_anchor_in_correspondence_never_reselects_it_on_next_cmd_or_shift_click()
+    -> Result<()> {
+        let (_dir, mut mail, rows) = seed_inbox(5, true)?;
+        let anchor = rows[0];
+        mail.handle(data(json!({"action":"select","id":anchor.0})))?;
+        let related = mail.related_message_ids()?;
+        let other = related
+            .iter()
+            .copied()
+            .find(|id| *id != anchor)
+            .context("expected another related message")?;
+
+        // Cmd-click the pinned anchor in Correspondence to deselect it.
+        mail.handle(data(
+            json!({"action":"related","id":anchor.0,"secondary":true}),
+        ))?;
+        assert!(mail.selected.is_none(), "reader must blank on deselection");
+        assert!(mail.checked.is_empty());
+        assert!(mail.move_selection().is_empty());
+        assert_eq!(
+            mail.anchor,
+            Some(anchor),
+            "Correspondence pane keeps its pinned anchor"
+        );
+
+        // Next Cmd-click on B in Correspondence must select only B, never re-selecting A.
+        mail.handle(data(
+            json!({"action":"related","id":other.0,"secondary":true}),
+        ))?;
+        assert!(mail.checked.is_empty());
+        assert_eq!(mail.move_selection(), vec![other]);
+        assert!(!mail.move_selection().contains(&anchor));
+
+        // Deselect B, then Shift-click another row: must also select only that row, never A..target.
+        mail.handle(data(
+            json!({"action":"related","id":other.0,"secondary":true}),
+        ))?;
+        assert!(mail.selected.is_none());
+        let third = related
+            .iter()
+            .copied()
+            .find(|id| *id != anchor && *id != other)
+            .context("expected third related message")?;
+        mail.handle(data(json!({"action":"related","id":third.0,"shift":true})))?;
+        assert!(mail.checked.is_empty());
+        assert_eq!(mail.move_selection(), vec![third]);
+        assert!(!mail.move_selection().contains(&anchor));
         Ok(())
     }
 
