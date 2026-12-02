@@ -1,7 +1,7 @@
 use {
     moonmail_core::{BlobStore, MailQuery, MailRepository, MailboxRole},
     moonmail_network::{
-        Account, CopyOutcome, IncomingMail, MoveOutcome, RemoteFolder, RemoteMessage,
+        Account, CopyOutcome, IncomingMail, MoveOutcome, Presence, RemoteFolder, RemoteMessage,
         RemoteSnapshot, synchronize,
     },
     moonmail_store::{Archive, FileBlobs, MoveTarget},
@@ -23,6 +23,9 @@ struct Server {
     fallback: &'static str,
     copies: usize,
     removals: usize,
+    /// The folder another app filed the synthetic message into.
+    filed_elsewhere: Option<&'static str>,
+    searches: usize,
 }
 
 impl Server {
@@ -44,6 +47,8 @@ impl Server {
             fallback: "unsupported",
             copies: 0,
             removals: 0,
+            filed_elsewhere: None,
+            searches: 0,
         }
     }
 }
@@ -154,6 +159,17 @@ impl IncomingMail for Server {
 
     fn copy_message(&mut self, uid: u32, destination: &str) -> io::Result<CopyOutcome> {
         self.copy_for_move(uid, destination)
+    }
+
+    fn find_message_id(&mut self, folder: &str, message_id: &str) -> io::Result<Presence> {
+        self.searches += 1;
+        Ok(
+            if message_id == "move@example.org" && self.filed_elsewhere == Some(folder) {
+                Presence::Found
+            } else {
+                Presence::Missing
+            },
+        )
     }
 
     fn remove_copied_source(&mut self, uid: u32) -> io::Result<MoveOutcome> {
@@ -672,6 +688,65 @@ fn reports_after_a_learning_folder_disappears_fall_back_to_junk_or_mark_in_place
                     .any(|op| op.state == "blocked")
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_move_another_app_already_made_is_done_and_a_vanished_one_fails_without_sending() -> Result {
+    for filed in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let blobs = FileBlobs::new(dir.path());
+        let account = Account::fastmail("me@example.org")?;
+        let mut archive = Archive::open(dir.path())?;
+        let mut server = Server::new();
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        let id = archive.page(&MailQuery::default(), 10)?.rows[0].id;
+        archive.queue_moves(&[id], None, MoveTarget::Role(MailboxRole::Archive))?;
+        // Another app acts on the server before Moonmail's next sync.
+        server.folders.get_mut("INBOX").ok_or("no INBOX")?.clear();
+        if filed {
+            server
+                .folders
+                .get_mut("Conserves")
+                .ok_or("no archive")?
+                .push(201);
+            server.filed_elsewhere = Some("Conserves");
+        }
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert_eq!(
+            server.moves + server.copies + server.removals,
+            0,
+            "nothing is sent"
+        );
+        assert_eq!(server.searches, 1, "the destination is checked once");
+        let operation = &archive.move_operations()?[0];
+        let (state, said) = if filed {
+            ("done", "Already in Conserves")
+        } else {
+            ("failed", "No longer in INBOX")
+        };
+        assert_eq!(operation.state, state);
+        assert!(operation.detail.starts_with(said), "{}", operation.detail);
+        let inbox = archive.role_mailbox(&account.email, MailboxRole::Inbox)?;
+        let filed_box = archive.role_mailbox(&account.email, MailboxRole::Archive)?;
+        let listed = |archive: &Archive, mailbox| -> Result<usize> {
+            Ok(archive
+                .page(
+                    &MailQuery {
+                        mailbox: Some(mailbox),
+                        ..Default::default()
+                    },
+                    10,
+                )?
+                .rows
+                .len())
+        };
+        // A failed one does not come back to Inbox: the server says it is gone.
+        assert_eq!(listed(&archive, inbox)?, 0);
+        assert_eq!(listed(&archive, filed_box)?, usize::from(filed));
+        synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+        assert_eq!(server.moves, 0, "a settled transfer is never sent later");
     }
     Ok(())
 }

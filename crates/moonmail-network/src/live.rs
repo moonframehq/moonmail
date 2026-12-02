@@ -281,7 +281,12 @@ impl Control {
                 failures = failures.saturating_add(1);
                 self.emit(LiveStatus::Error { error, retry });
                 let deadline = retry.map(|d| Instant::now() + d);
-                while self.command() < SYNC {
+                // A change the user just queued (FLUSH) retries a temporary
+                // failure now rather than after the backoff. A permanent one,
+                // such as a refused password, waits for an explicit Sync so
+                // filing mail never repeats a failing sign-in.
+                let wake = if deadline.is_some() { FLUSH } else { SYNC };
+                while self.command() < wake {
                     if let Some(end) = deadline {
                         if Instant::now() >= end {
                             break;
@@ -643,6 +648,42 @@ mod tests {
             1,
             "permanent connection failure must pause until explicit Sync"
         );
+        // Filing mail does not retry a refused sign-in either.
+        live.flush();
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_change_retries_a_temporary_failure_without_waiting_for_backoff()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let account = Account::fastmail("me@example.com")?;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let live = LiveAccount::start_with(dir.path().to_owned(), account, 5, move |_| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            Err(Error::Io(std::io::ErrorKind::ConnectionRefused.into()))
+        })?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while !live
+            .events()
+            .any(|event| matches!(event, LiveStatus::Error { retry: Some(_), .. }))
+        {
+            assert!(Instant::now() < end, "timed out waiting for the backoff");
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        // The backoff is 30 s; a queued move tries again at once.
+        live.flush();
+        while attempts.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < end,
+                "a queued change waited for the backoff"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
         Ok(())
     }
 }

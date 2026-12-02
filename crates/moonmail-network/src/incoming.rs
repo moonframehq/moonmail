@@ -84,6 +84,15 @@ pub enum FolderOutcome {
     Unsupported,
 }
 
+/// Whether a folder holds a message with a given Message-ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Found,
+    Missing,
+    /// The adapter or server cannot search headers: no conclusion.
+    Unknown,
+}
+
 pub enum CopyOutcome {
     /// No mutating command was sent; targeted removal is unavailable as well.
     Unsupported,
@@ -220,6 +229,17 @@ pub trait IncomingMail {
         _value: bool,
     ) -> std::result::Result<KeywordOutcome, Self::Error> {
         Ok(KeywordOutcome::Unsupported)
+    }
+    /// Look `message_id` (without angle brackets) up in `folder`, changing
+    /// nothing on the server. Used when a queued transfer's source is already
+    /// gone, to tell "another app filed it there" from "it is gone". May change
+    /// the selected mailbox; callers select again before mutating.
+    fn find_message_id(
+        &mut self,
+        _folder: &str,
+        _message_id: &str,
+    ) -> std::result::Result<Presence, Self::Error> {
+        Ok(Presence::Unknown)
     }
     /// Select the source and validate one UID without mutating it. The selected
     /// mailbox remains current for flags/MOVE. Native adapters should bound this
@@ -683,6 +703,25 @@ impl IncomingMail for RustImap {
 
     fn remove_copied_source(&mut self, uid: u32) -> Result<MoveOutcome> {
         crate::imap_copy::remove(&mut self.session, uid)
+    }
+
+    fn find_message_id(&mut self, folder: &str, message_id: &str) -> Result<Presence> {
+        // A quoted IMAP string: no line breaks, quotes and backslashes escaped.
+        if message_id.is_empty() || message_id.chars().any(|c| c.is_control() || !c.is_ascii()) {
+            return Ok(Presence::Unknown);
+        }
+        let quoted = message_id.replace('\\', "\\\\").replace('"', "\\\"");
+        self.session.examine(folder)?;
+        match self
+            .session
+            .uid_search(format!("HEADER Message-ID \"{quoted}\""))
+        {
+            Ok(found) if found.is_empty() => Ok(Presence::Missing),
+            Ok(_) => Ok(Presence::Found),
+            // Some servers refuse HEADER search: no conclusion either way.
+            Err(imap::Error::No(_) | imap::Error::Bad(_)) => Ok(Presence::Unknown),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn select_uid(&mut self, folder: &str, uid: u32) -> Result<RemoteUid> {

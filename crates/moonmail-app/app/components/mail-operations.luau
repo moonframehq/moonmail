@@ -102,7 +102,10 @@ local function collect_operations(mail)
 		local st = item.state or "queued"
 		local detail = if item.detail and item.detail ~= "" then item.detail else (if st == "queued" then "Waiting for next Sync." else "No server detail recorded.")
 		local guidance
-		if st == "failed" then
+		if st == "failed" and (string.find(detail, "^No longer in") or string.find(detail, "^Source UIDVALIDITY")) then
+			-- The server no longer has it where it was queued from.
+			guidance = "Moonmail sent nothing. The next Sync shows where the message is now. Cancel this failed transfer to clear it."
+		elseif st == "failed" then
 			guidance = "The original message remains safely in " .. (item.source or "its source folder") .. ". Cancel this failed transfer to clear it."
 		elseif st == "unknown" then
 			guidance = "Uncertain transfers are never automatically repeated. Run Sync and check both " .. (item.source or "source") .. " and " .. (item.destination or "destination") .. " before dismissing."

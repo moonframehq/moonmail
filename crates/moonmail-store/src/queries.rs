@@ -23,9 +23,25 @@ pub(crate) fn inbox_folders() -> String {
     )
 }
 
+/// The occurrence `o` is leaving its folder: a queued or running move takes
+/// it out, so lists and counts show it gone before the server confirms. A
+/// move that failed, or whose outcome is unknown, shows it there again. A
+/// copy leaves it in place. The state list repeats `move_active_source`'s, so
+/// that partial index answers the lookup.
+const LEAVING: &str = "EXISTS(SELECT 1 FROM move_operations mo
+    WHERE mo.source_id=o.mailbox_id AND mo.epoch=o.epoch AND mo.uid=o.uid
+    AND mo.state IN ('queued','running','unknown') AND mo.state<>'unknown' AND mo.kind='move')";
+
+/// The message `m` is on its way into folder `?`: a queued or running move
+/// or copy files it there, so the destination lists it at once. Served by the
+/// `move_active_message` partial index.
+const ARRIVING: &str = "EXISTS(SELECT 1 FROM move_operations mo
+    WHERE mo.message_id=m.id AND mo.destination_id=?
+    AND mo.state IN ('queued','running','unknown') AND mo.state<>'unknown')";
+
 fn inbox_occurrences() -> String {
     format!(
-        "inbox_occurrences AS NOT MATERIALIZED (SELECT o.* FROM occurrences o WHERE o.mailbox_id IN ({}))",
+        "inbox_occurrences AS NOT MATERIALIZED (SELECT o.* FROM occurrences o WHERE o.mailbox_id IN ({}) AND NOT {LEAVING})",
         inbox_folders()
     )
 }
@@ -104,10 +120,10 @@ impl Archive {
         let mut clauses = vec![live.to_owned()];
         let mut arguments = Vec::<Value>::new();
         if let Some(mailbox) = query.mailbox {
-            clauses.push(
-                "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND o.mailbox_id=?)"
-                    .into(),
-            );
+            clauses.push(format!(
+                "(EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND o.mailbox_id=? AND NOT {LEAVING}) OR {ARRIVING})"
+            ));
+            arguments.push(mailbox.into());
             arguments.push(mailbox.into());
         }
         if let Some(account) = &query.account {
@@ -160,7 +176,7 @@ impl MailRepository for Archive {
     type Error = Error;
 
     fn mailboxes(&self) -> Result<Vec<Mailbox>> {
-        let mut statement = self.connection.prepare_cached(&format!("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,{EFFECTIVE_ROLE},b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE"))?;
+        let mut statement = self.connection.prepare_cached(&format!("SELECT b.id,b.account,b.name,COUNT(o.message_id),COALESCE(SUM(o.seen=0),0),b.delimiter,b.selectable,{EFFECTIVE_ROLE},b.epoch,b.sync_enabled FROM mailboxes b LEFT JOIN occurrences o ON o.mailbox_id=b.id AND NOT {LEAVING} WHERE b.active=1 GROUP BY b.id ORDER BY b.name COLLATE NOCASE"))?;
         let rows = statement.query_map([], |row| {
             Ok(Mailbox {
                 epoch: row.get(8)?,

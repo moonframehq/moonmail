@@ -71,8 +71,8 @@ pub use {
     },
     incoming::{
         CopyOutcome, DraftAppend, ExpungeOutcome, FolderOutcome, IncomingMail, InventoryBatch,
-        KeywordOutcome, MoveOutcome, RemoteFolder, RemoteMessage, RemoteSnapshot, RemoteUid,
-        RustImap, ScanError, ScanOutcome,
+        KeywordOutcome, MoveOutcome, Presence, RemoteFolder, RemoteMessage, RemoteSnapshot,
+        RemoteUid, RustImap, ScanError, ScanOutcome,
     },
     jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},

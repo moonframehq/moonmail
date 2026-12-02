@@ -42,7 +42,9 @@ const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s
 impl Archive {
     /// Queue up to 100 explicit messages atomically, preserving the source's
     /// UIDVALIDITY/UID. A grouped row means its representative message only.
-    /// No optimistic remote occurrence changes: pending moves stay visible.
+    /// Remote occurrences change only when the server confirms; until then
+    /// list queries show the message in its destination rather than its
+    /// source (see `LEAVING` in queries), and a failed move restores it.
     /// Local (UID-less) messages move within their account in this transaction.
     pub fn queue_moves(
         &mut self,
@@ -273,6 +275,62 @@ impl Archive {
         if self.connection.execute("UPDATE move_operations SET state='dismissed',detail='Uncertain result reviewed by user; no retry was sent' WHERE id=?1 AND state='unknown'", [id])? == 0 {
             return Err(Error::Invalid("Move is not awaiting outcome review"));
         }
+        Ok(())
+    }
+
+    /// The Message-ID header of `id`, without angle brackets, when it has one.
+    pub fn message_rfc_id(&self, id: MessageId) -> Result<Option<String>> {
+        let rfc: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT rfc_id FROM messages WHERE id=?1",
+                [id.0 as i64],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(rfc
+            .map(|id| {
+                id.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_owned()
+            })
+            .filter(|id| !id.is_empty()))
+    }
+
+    /// Settle a queued transfer whose source UID the server no longer holds
+    /// (same UIDVALIDITY): `done` when it is already in the destination, else
+    /// `failed`. Nothing was sent. The server's answer is authoritative, so the
+    /// stale source occurrence and its pending flags go now rather than at the
+    /// next folder scan, and a failed move does not reappear in its source.
+    pub fn settle_vanished_move(&mut self, id: i64, state: &str, detail: &str) -> Result<()> {
+        if !matches!(state, "done" | "failed") {
+            return Err(Error::Invalid("invalid move result"));
+        }
+        let transaction = self.connection.transaction()?;
+        let operation = transaction
+            .query_row(
+                "SELECT source_id,epoch,uid,message_id FROM move_operations WHERE id=?1 AND state='queued'",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?, row.get::<_, i64>(3)?)),
+            )
+            .optional()?;
+        if let Some((source, epoch, uid, message)) = operation {
+            transaction.execute(
+                "DELETE FROM occurrences WHERE mailbox_id=?1 AND epoch=?2 AND uid=?3 AND message_id=?4",
+                params![source, epoch, uid, message],
+            )?;
+            transaction.execute(
+                "DELETE FROM flag_operations WHERE mailbox_id=?1 AND epoch=?2 AND uid=?3",
+                params![source, epoch, uid],
+            )?;
+            transaction.execute(
+                "UPDATE move_operations SET state=?2,detail=?3 WHERE id=?1 AND state='queued'",
+                params![id, state, detail],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 

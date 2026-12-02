@@ -71,9 +71,43 @@ fn apply_batch<I: IncomingMail>(
         let source = incoming
             .select_uid(&operation.source, operation.uid)
             .map_err(SyncError::Incoming)?;
-        if source.epoch != operation.epoch || !source.exists {
+        if source.epoch != operation.epoch {
             store.write_low("fail_queued_move", move |archive| {
-                archive.fail_queued_move(op_id, "Source UID/UIDVALIDITY changed; move was not sent")
+                archive.fail_queued_move(
+                    op_id,
+                    "Source UIDVALIDITY changed; nothing was sent. Sync shows where the message is now",
+                )
+            })?;
+            continue;
+        }
+        if !source.exists {
+            // Another app moved or deleted it after this was queued. Nothing
+            // has been sent; look in the destination before calling it failed.
+            let presence = match store.reader().message_rfc_id(operation.message_id)? {
+                Some(rfc) => incoming
+                    .find_message_id(&operation.destination, &rfc)
+                    .map_err(SyncError::Incoming)?,
+                None => crate::Presence::Unknown,
+            };
+            let (state, detail) = if presence == crate::Presence::Found {
+                (
+                    "done",
+                    format!(
+                        "Already in {} on the server (another app filed it); nothing was sent",
+                        operation.destination
+                    ),
+                )
+            } else {
+                (
+                    "failed",
+                    format!(
+                        "No longer in {} on the server (another app moved or deleted it); nothing was sent",
+                        operation.source
+                    ),
+                )
+            };
+            store.write_low("settle_vanished_move", move |archive| {
+                archive.settle_vanished_move(op_id, state, &detail)
             })?;
             continue;
         }

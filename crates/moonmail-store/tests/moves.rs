@@ -244,3 +244,73 @@ fn bulk_moves_are_atomic_account_scoped_and_local_moves_preserve_message_identit
     );
     Ok(())
 }
+
+#[test]
+fn a_queued_move_shows_filed_at_once_and_a_failed_one_comes_back() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("a", "INBOX")?;
+    let filed = archive.mailbox("a", "Archive")?;
+    archive.mailbox_server_role(filed, Some(MailboxRole::Archive))?;
+    let mut ids = Vec::new();
+    for uid in 1..=2 {
+        ids.push(archive.ingest(
+            &StalwartParser::default(),
+            &FileBlobs::new(dir.path()),
+            IncomingMessage {
+                account: "a",
+                mailbox: inbox,
+                origin: &format!("imap:{uid}"),
+                epoch: 7,
+                uid: Some(uid),
+                seen: false,
+                starred: false,
+                received_at: i64::from(uid),
+                raw: format!("From: test@example.org\r\nSubject: {uid}\r\n\r\nBody").as_bytes(),
+            },
+        )?);
+    }
+    let listed = |archive: &Archive, query: MailQuery| -> Result<Vec<_>> {
+        Ok(archive
+            .page(&query, 10)?
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .collect())
+    };
+    let folder = |mailbox| MailQuery {
+        mailbox: Some(mailbox),
+        ..Default::default()
+    };
+    let unified = MailQuery {
+        unified_inbox: true,
+        ..Default::default()
+    };
+    let inbox_count = |archive: &Archive| -> Result<(u64, u64)> {
+        let row = archive.mailboxes()?.into_iter().find(|b| b.id == inbox);
+        Ok(row.map_or((0, 0), |b| (b.total, b.unread)))
+    };
+
+    archive.queue_moves(
+        &ids[..1],
+        Some(inbox),
+        MoveTarget::Role(MailboxRole::Archive),
+    )?;
+    let operation = archive.move_operations()?[0].id;
+    // Before the server answers: gone from Inbox, listed in Archive.
+    for _ in ["queued", "running"] {
+        assert_eq!(listed(&archive, folder(inbox))?, [ids[1]]);
+        assert_eq!(listed(&archive, unified.clone())?, [ids[1]]);
+        assert_eq!(listed(&archive, folder(filed))?, [ids[0]]);
+        assert_eq!(inbox_count(&archive)?, (1, 1));
+        assert_eq!(archive.unified_inbox_unread()?, 1);
+        assert!(archive.claim_move(operation)? || archive.has_pending_move(ids[0])?);
+    }
+    // The server refused it: the message is back where it was.
+    archive.finish_move(operation, "failed", "Refused")?;
+    assert_eq!(listed(&archive, folder(inbox))?.len(), 2);
+    assert!(listed(&archive, folder(filed))?.is_empty());
+    assert_eq!(inbox_count(&archive)?, (2, 2));
+    assert_eq!(archive.unified_inbox_unread()?, 2);
+    Ok(())
+}

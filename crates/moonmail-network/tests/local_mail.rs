@@ -1362,3 +1362,86 @@ fn focusing_drafts_in_manual_mode_imports_remote_drafts_for_editing() -> Result 
     })?;
     Ok(())
 }
+
+/// Another client files or deletes a message after Moonmail queued its own
+/// move. Moonmail sends nothing, checks the destination by Message-ID, and
+/// records done (already there) or failed (gone), never "remains in INBOX".
+#[test]
+fn a_move_another_client_made_first_is_recorded_without_sending() -> Result {
+    use {moonmail_core::MailQuery, moonmail_network::Presence, moonmail_store::MoveTarget};
+    let fixture = Fixture::new(false, false)?;
+    let a = fixture.peer(0, TlsMode::Implicit)?;
+    let mut setup = fixture.incoming(&a)?;
+    for n in 1..=2 {
+        let raw = format!(
+            "From: peer@example.org\r\nTo: {}\r\nSubject: Other client {n}\r\nMessage-ID: <other-{n}@example.org>\r\n\r\nSynthetic body {n}",
+            ACCOUNTS[0]
+        );
+        assert!(setup.append_sent("INBOX", raw.as_bytes())?);
+    }
+    assert_eq!(
+        setup.find_message_id("INBOX", "other-1@example.org")?,
+        Presence::Found
+    );
+    assert_eq!(
+        setup.find_message_id("Archive", "other-1@example.org")?,
+        Presence::Missing
+    );
+    drop(setup);
+    fixture.sync(&a)?;
+
+    let mut archive = Archive::open(a.root.path())?;
+    let inbox = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Inbox)?;
+    let filed = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Archive)?;
+    let folder = |mailbox| MailQuery {
+        mailbox: Some(mailbox),
+        ..Default::default()
+    };
+    let mut rows = archive.page(&folder(inbox), 10)?.rows;
+    rows.sort_by_key(|row| row.subject.clone());
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids.len(), 2);
+    archive.queue_moves(&ids, Some(inbox), MoveTarget::Role(MailboxRole::Archive))?;
+    drop(archive);
+
+    // The other client: files the first in Archive, deletes the second.
+    let mut other = fixture.incoming(&a)?;
+    let uids: Vec<_> = other
+        .snapshot("INBOX")?
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .collect();
+    other.move_message(uids[0], "Archive")?;
+    other.move_message(uids[1], "Trash")?;
+    drop(other);
+    fixture.sync(&a)?;
+
+    let archive = Archive::open(a.root.path())?;
+    let mut operations = archive.move_operations()?;
+    operations.sort_by_key(|operation| operation.subject.clone());
+    let outcome: Vec<_> = operations
+        .iter()
+        .map(|operation| {
+            (
+                operation.state.as_str(),
+                operation.detail.split(" (").next().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcome,
+        [
+            ("done", "Already in Archive on the server"),
+            ("failed", "No longer in INBOX on the server")
+        ]
+    );
+    assert!(archive.page(&folder(inbox), 10)?.rows.is_empty());
+    assert_eq!(archive.page(&folder(filed), 10)?.rows.len(), 1);
+    // Exactly the other client's two messages exist on the server: nothing was moved twice.
+    let mut check = fixture.incoming(&a)?;
+    assert!(check.snapshot("INBOX")?.messages.is_empty());
+    assert_eq!(check.snapshot("Archive")?.messages.len(), 1);
+    assert_eq!(check.snapshot("Trash")?.messages.len(), 1);
+    Ok(())
+}
