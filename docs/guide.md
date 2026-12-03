@@ -760,6 +760,50 @@ offline demo never connects.
 no sync, IDLE, polling or sending (Send leaves the message queued in Outbox) until
 **Take Online**. Its local mail, drafts and search stay available.
 
+**Make Read-Only** keeps an account syncing but stops Moonmail from changing its
+server: no sending, no read, flag, tag or label changes, no moves, copies or
+permanent deletions, no folder edits, no draft or Sent uploads, no calendar
+invitations or replies, and no one-click unsubscribe. IMAP folders
+are opened with `EXAMINE` and JMAP sessions only read. What you do meanwhile
+stays queued (in Mail Operations and the Outbox) and goes out after **Allow
+Changes**; when changes are waiting, Moonmail first says how many will be sent
+and asks you to confirm. The **Dry Run** screen in the activity bar lists each held-back change
+with the command the server would have received, such as
+`UID MOVE 12 "Archive" from INBOX`; it appears while an account is read-only or
+its log has entries, and **Clear log** empties it.
+
+The rule is enforced by the type system: every server write (the
+`RemoteChanges` trait, JMAP `change` and `upload`, `Submission`, the calendar's
+`invite` and `accept`, and one-click unsubscribe) takes a `WriteAccess`, which
+only `Account::write_access` creates and which a read-only account never gets.
+The raw IMAP connection and JMAP HTTP sender are private to their adapters, so
+no other code can send a command around the token. Connections for a read-only
+account also refuse writes at run time and open IMAP folders with `EXAMINE`.
+The test mail server keeps a tripwire of every command that could change mail;
+the read-only tests, including one running the background sync worker, check
+it stays empty.
+
+#### Read-only builds
+
+`just run-read-only` (or `just build-read-only` for a release binary) builds
+Moonmail with the `read-only` Cargo feature, for prototyping against real
+accounts without risk:
+
+- Every account is read-only whatever its setting. `WriteAccess` becomes a type
+  with no values, so the compiler proves no mail server write can run.
+- Calendar invitations and one-click unsubscribe take the same `WriteAccess`,
+  so they cannot run either. Mail to send stays in the Outbox.
+- The build keeps its own archive in
+  `~/Library/Application Support/moonmail-read-only`. On first launch it copies
+  `account.json` and `preferences.json` from the normal archive (never mail) and
+  then syncs from the servers; credentials come from the Keychain as usual.
+  Changes queued while prototyping therefore never reach the normal archive,
+  where a normal build would send them. Delete that folder to start over.
+  Setting `MOONMAIL_DATA_DIR` overrides it; do not point a read-only build at
+  the normal archive.
+- The status bar says "Read-only build", the **Dry Run** screen is always in the
+  activity bar, and **Make Read-Only** is unavailable in Settings.
+
 Outgoing Message-IDs use the sending address's domain
 (`<random-uuid@example.org>`); an alias uses its own domain.
 

@@ -289,6 +289,8 @@ return mod {
 			elseif msg.edit_account then
 				state.add_account = true; state.editing_account = true; state.email = msg.edit_account.email; state.provider_list = false; state.lookup_pending = false; state.lookup_note = nil
 				choose_provider(state, msg.edit_account.provider, msg.edit_account)
+			elseif msg.confirm_allow ~= nil then
+				state.confirm_allow = if msg.confirm_allow == "" then nil else msg.confirm_allow
 			elseif msg.account_details then
 				local account = msg.account_details
 				if state.details_account == account.email then state.details_account = nil

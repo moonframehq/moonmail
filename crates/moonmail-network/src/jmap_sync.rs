@@ -136,8 +136,17 @@ impl Client {
         if folders.is_none() || state.is_none() {
             self.refresh_folders(store, account)?;
         }
-        if store.reader().mail_edits_pending(account)? {
-            self.flush_edits(account, store, &stop)?;
+        // A read-only account keeps its edits queued until it is writable and
+        // logs what it would have sent.
+        match &self.write {
+            None => {
+                crate::dry_run::record(store, account)?;
+            },
+            Some(access) => {
+                if store.reader().mail_edits_pending(account)? {
+                    self.flush_edits(access, account, store, &stop)?;
+                }
+            },
         }
         let mut sync = Sync {
             client: self,

@@ -1,10 +1,16 @@
 use {
     super::{Fixture, Peer, Result},
     moonmail_core::MailboxRole,
-    moonmail_network::{IncomingMail, LiveAccount, LiveStatus, RustImap},
+    moonmail_network::{IncomingMail, LiveAccount, LiveStatus, RemoteChanges, RustImap},
     moonmail_store::{Archive, SyncCheckpoint},
     std::time::{Duration, Instant},
 };
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 
 fn checkpoint(peer: &Peer) -> Result<SyncCheckpoint> {
     let archive = Archive::open(peer.root.path())?;
@@ -18,6 +24,7 @@ pub(super) fn watch(fixture: &Fixture, recipient: &Peer) -> Result<(LiveAccount,
     // An empty, never-modified mailbox can have HIGHESTMODSEQ zero. Start
     // from a nonempty UID range so the next delivery exercises a real delta.
     fixture.incoming(recipient)?.append_sent(
+        &write()?,
         "INBOX",
         b"From: seed@moonmail.test\r\nSubject: IDLE baseline\r\n\r\nSynthetic baseline\r\n",
     )?;

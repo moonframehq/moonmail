@@ -1,7 +1,8 @@
 use {
     moonmail_core::{MailQuery, MailRepository},
     moonmail_network::{
-        Account, IncomingMail, RemoteFolder, RemoteMessage, RemoteSnapshot, ScanError, synchronize,
+        Account, IncomingMail, RemoteChanges, RemoteFolder, RemoteMessage, RemoteSnapshot,
+        ScanError, WriteAccess, synchronize,
     },
     moonmail_store::{Archive, FileBlobs},
     std::io,
@@ -16,6 +17,7 @@ struct Streamed {
 }
 impl IncomingMail for Streamed {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
         Ok(vec![RemoteFolder {
             name: "INBOX".into(),
@@ -24,9 +26,11 @@ impl IncomingMail for Streamed {
             role: None,
         }])
     }
+
     fn snapshot(&mut self, _: &str) -> io::Result<RemoteSnapshot> {
         Err(io::Error::other("unbounded snapshot must not be called"))
     }
+
     fn scan<S>(
         &mut self,
         _: &str,
@@ -52,13 +56,17 @@ impl IncomingMail for Streamed {
         }
         Ok(())
     }
+
     fn fetch(&mut self, uid: u32) -> io::Result<Option<Vec<u8>>> {
         self.fetched.push(uid);
         Ok(Some(
             format!("From: peer@example.org\r\nSubject: {uid}\r\n\r\nSynthetic").into_bytes(),
         ))
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+}
+
+impl RemoteChanges for Streamed {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         Ok(())
     }
 }
@@ -106,6 +114,7 @@ fn body_batches_respect_count_and_bytes_and_retry_only_omitted_uids() -> Result 
     }
     impl IncomingMail for Batched {
         type Error = io::Error;
+
         fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
             Ok(vec![RemoteFolder {
                 name: "INBOX".into(),
@@ -114,6 +123,7 @@ fn body_batches_respect_count_and_bytes_and_retry_only_omitted_uids() -> Result 
                 role: None,
             }])
         }
+
         fn snapshot(&mut self, _: &str) -> io::Result<RemoteSnapshot> {
             Ok(RemoteSnapshot {
                 epoch: 1,
@@ -134,6 +144,7 @@ fn body_batches_respect_count_and_bytes_and_retry_only_omitted_uids() -> Result 
                     .collect(),
             })
         }
+
         fn fetch_batch(
             &mut self,
             uids: &[u32],
@@ -146,11 +157,15 @@ fn body_batches_respect_count_and_bytes_and_retry_only_omitted_uids() -> Result 
                 .map(|uid| (*uid, format!("Subject: {uid}\r\n\r\nbody").into_bytes()))
                 .collect())
         }
+
         fn fetch(&mut self, uid: u32) -> io::Result<Option<Vec<u8>>> {
             self.singles.push(uid);
             Ok(Some(format!("Subject: {uid}\r\n\r\nbody").into_bytes()))
         }
-        fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+    }
+
+    impl RemoteChanges for Batched {
+        fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
             Ok(())
         }
     }

@@ -120,7 +120,9 @@ pub fn parse(list_unsubscribe: Option<&str>, post: Option<&str>) -> Unsubscribe 
 
 /// Send the RFC 8058 POST. No cookies, credentials, referrer or redirects; the
 /// resolver only connects to public addresses. Returns the HTTP status code.
-pub fn post(target: &str) -> Result<u16> {
+/// It changes the list's subscription, so it needs the receiving account's
+/// [`WriteAccess`]: a read-only account or build has none to pass.
+pub fn post(_access: &moonmail_network::WriteAccess, target: &str) -> Result<u16> {
     let url = one_click_url(target).context("One-click unsubscribe needs a public HTTPS URL")?;
     let client = Client::builder()
         .no_proxy()
@@ -188,6 +190,11 @@ mod tests {
         );
         assert!(injected.mailto.is_none());
         assert!(!parse(None, Some("List-Unsubscribe=One-Click")).available());
-        assert!(post("http://lists.example.org/u").is_err());
+        // A read-only build has no permission to try with.
+        if let Ok(access) = moonmail_network::Account::fastmail("writer@example.org")
+            .and_then(|account| account.write_access())
+        {
+            assert!(post(&access, "http://lists.example.org/u").is_err());
+        }
     }
 }

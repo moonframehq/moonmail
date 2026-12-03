@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -350,6 +350,10 @@ impl Archive {
                     .execute_batch("ALTER TABLE move_operations ADD COLUMN finished INTEGER;")?;
             }
             transaction.execute_batch("PRAGMA user_version=37;")?;
+        }
+        if version < 38 {
+            // The read-only dry-run log.
+            transaction.execute_batch(include_str!("dry_run.sql"))?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;

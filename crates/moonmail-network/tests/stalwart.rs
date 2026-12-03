@@ -18,6 +18,12 @@ use {
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 const ALICE: &str = "alice@moonmail.example.org";
 const BOB: &str = "bob@moonmail.example.org";
 
@@ -140,7 +146,7 @@ fn two_account_round_trip() -> Result {
     let outbox =
         archive.queue_with_message_id(&draft, ALICE, &blobs.put(&raw)?, &envelope, Some(&rfc))?;
     archive.prepare_sent_copy(outbox, false)?;
-    transmit_queued(&archive, ALICE, outbox, &blobs, &mut a)?;
+    transmit_queued(&archive, &write()?, ALICE, outbox, &blobs, &mut a)?;
     assert_eq!(archive.outbox_item(outbox)?.state, "sent");
     verify_event(events, b.account_id())?;
     println!("Recipient push verified after frozen outbox submission");
@@ -241,7 +247,7 @@ fn two_account_round_trip() -> Result {
             .iter()
             .any(|(_, _, n)| n == "Reviewed")
     );
-    b.destroy_email(&remote)?;
+    b.destroy_email(&write()?, &remote)?;
     sync(&b, BOB, &mut witness, &observed_blobs)?;
     assert!(membership(observer.path(), observed)?.is_empty());
     println!(

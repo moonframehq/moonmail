@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "address-pattern-reply", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "address-pattern-reply", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "dry-run", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
     args = parser.parse_args()
     protected_draft = args.view == "security-compose"
     if protected_draft:
@@ -172,6 +172,18 @@ def main():
                     db.execute("UPDATE occurrences SET epoch=7,uid=? WHERE message_id=? AND mailbox_id=?", (uid, message, source))
                     detail = {"queued": "Waiting for next Sync", "unknown": "Response lost. Sync and inspect both folders before dismissing.", "failed": "Destination folder disappeared; choose an active folder."}[state]
                     db.execute("INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?,?,?,7,?,?,?)", (message, source, destination, uid, state, detail))
+        if args.view == "dry-run":
+            with sqlite3.connect(root / "archive.sqlite3") as db:
+                rows = (
+                    ("flag:INBOX:7:12:seen:true", "flag", "Mark read", "UID STORE 12 +FLAGS.SILENT (\\Seen) in INBOX", "Thursday design review"),
+                    ("move:3", "move", "Move INBOX to Archive", "UID MOVE 14 \"Archive\" from INBOX", "Notes from the coast"),
+                    ("keyword:5", "keyword", "Add keyword $label1", "UID STORE 9 +FLAGS.SILENT ($label1) in INBOX", "A quieter place to work"),
+                    ("folder:2", "folder", "Create folder", "CREATE \"Projects/2027\"", "Projects/2027"),
+                    ("delete:4", "delete", "Delete permanently from Trash", "UID STORE 3 +FLAGS.SILENT (\\Deleted); UID EXPUNGE 3 in Trash", "Old newsletter"),
+                    ("send:1", "send", "Send to clara@example.org", "Submit from <you@example.com> to <clara@example.org>", "Lunch on Friday"),
+                )
+                for number, (key, kind, action, command, target) in enumerate(rows):
+                    db.execute("INSERT INTO dry_run(account,key,kind,action,command,target,first_at,last_at) VALUES ('you@example.com',?,?,?,?,?,?,?)", (key, kind, action, command, target, 1793700000 + number * 60, 1793700000 + number * 600))
         if args.view == "tags":
             with sqlite3.connect(root / "archive.sqlite3") as db:
                 message, mailbox = db.execute("SELECT o.message_id,o.mailbox_id FROM occurrences o JOIN messages m ON m.id=o.message_id ORDER BY m.date DESC,m.id DESC LIMIT 1").fetchone()

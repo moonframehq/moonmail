@@ -1,5 +1,5 @@
 use {
-    crate::{Account, Error, IncomingMail, Result, store::SyncStore},
+    crate::{Account, Error, RemoteChanges, Result, WriteAccess, store::SyncStore},
     moonmail_core::{BlobStore, MailRepository, MailboxRole},
     moonmail_store::{Archive, FileBlobs},
 };
@@ -18,8 +18,9 @@ pub enum SentCopyError<E: std::error::Error + 'static> {
     Ineligible,
 }
 
-pub fn save_sent_copy<I: IncomingMail>(
+pub fn save_sent_copy<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &Account,
     archive: &Archive,
     blobs: &FileBlobs,
@@ -41,7 +42,7 @@ pub fn save_sent_copy<I: IncomingMail>(
     if !archive.claim_sent_copy(id, &mailbox.name)? {
         return Err(SentCopyError::Ineligible);
     }
-    match incoming.append_sent(&mailbox.name, &raw) {
+    match incoming.append_sent(access, &mailbox.name, &raw) {
         Ok(true) => archive.sent_copy_result(id, "saved", "Saved accepted message to IMAP Sent")?,
         Ok(false) => {
             archive.sent_copy_result(id, "pending", "IMAP adapter does not support APPEND")?;
@@ -61,6 +62,7 @@ pub fn save_sent_copy<I: IncomingMail>(
 
 pub(crate) fn save_native(
     incoming: &mut crate::RustImap,
+    access: &WriteAccess,
     account: &Account,
     archive: &Archive,
     blobs: &FileBlobs,
@@ -70,16 +72,18 @@ pub(crate) fn save_native(
     if item.account == account.email && item.state == "sent" {
         match item.sent_copy_state.as_str() {
             "verify" | "confirm" => {
-                return crate::check_sent_copy(incoming, account, archive, blobs, id).map(drop);
+                return crate::check_sent_copy(incoming, access, account, archive, blobs, id)
+                    .map(drop);
             },
             "pending" if item.rfc_id.is_some() => {
-                return crate::check_sent_copy(incoming, account, archive, blobs, id).map(drop);
+                return crate::check_sent_copy(incoming, access, account, archive, blobs, id)
+                    .map(drop);
             },
             "verified" => return Ok(()),
             _ => {},
         }
     }
-    let result = save_sent_copy(incoming, account, archive, blobs, id);
+    let result = save_sent_copy(incoming, access, account, archive, blobs, id);
     if matches!(result, Err(SentCopyError::Ineligible)) {
         let item = archive.outbox_item(id)?;
         if item.account == account.email
@@ -103,6 +107,7 @@ pub(crate) fn save_native(
 
 pub(crate) fn save_native_store(
     incoming: &mut crate::RustImap,
+    access: &WriteAccess,
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
@@ -113,13 +118,13 @@ pub(crate) fn save_native_store(
         match item.sent_copy_state.as_str() {
             "verify" | "confirm" => {
                 return crate::sent_verification::check_sent_copy_store(
-                    incoming, account, store, blobs, id,
+                    incoming, access, account, store, blobs, id,
                 )
                 .map(drop);
             },
             "pending" if item.rfc_id.is_some() => {
                 return crate::sent_verification::check_sent_copy_store(
-                    incoming, account, store, blobs, id,
+                    incoming, access, account, store, blobs, id,
                 )
                 .map(drop);
             },
@@ -127,7 +132,7 @@ pub(crate) fn save_native_store(
             _ => {},
         }
     }
-    let result = save_sent_copy_store(incoming, account, store, blobs, id);
+    let result = save_sent_copy_store(incoming, access, account, store, blobs, id);
     if matches!(result, Err(SentCopyError::Ineligible)) {
         let item = store.reader().outbox_item(id)?;
         if item.account == account.email
@@ -149,8 +154,9 @@ pub(crate) fn save_native_store(
     })
 }
 
-fn save_sent_copy_store<I: IncomingMail>(
+fn save_sent_copy_store<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
@@ -178,7 +184,7 @@ fn save_sent_copy_store<I: IncomingMail>(
     })? {
         return Err(SentCopyError::Ineligible);
     }
-    match incoming.append_sent(&mailbox.name, &raw) {
+    match incoming.append_sent(access, &mailbox.name, &raw) {
         Ok(true) => {
             store.write_high("sent_copy_result", move |archive| {
                 archive.sent_copy_result(id, "saved", "Saved accepted message to IMAP Sent")

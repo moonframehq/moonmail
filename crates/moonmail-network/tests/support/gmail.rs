@@ -10,6 +10,12 @@ use {
     std::time::{Duration, Instant},
 };
 
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
+
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Do not print provider replies, mailbox bodies, credentials, or account addresses
@@ -128,6 +134,7 @@ impl Peer {
             "SMTP submission failed or uncertain; inspect test mailboxes before starting a new run",
             transmit_queued(
                 &archive,
+                &write()?,
                 &self.account.email,
                 outbox_id,
                 &blobs,

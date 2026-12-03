@@ -9,6 +9,7 @@ mod certificate_trust;
 mod composition;
 mod credentials;
 mod delivery;
+mod dry_run;
 mod error;
 mod folder_operations;
 mod folders;
@@ -43,6 +44,7 @@ mod sent_verification;
 mod store;
 mod submission;
 mod sync;
+mod write_access;
 
 pub use {
     account::{Account, JmapAuth, Provider, SentCopy, TlsMode, Transport, validate_address},
@@ -71,8 +73,8 @@ pub use {
     },
     incoming::{
         CopyOutcome, DraftAppend, ExpungeOutcome, FolderOutcome, IncomingMail, InventoryBatch,
-        KeywordOutcome, MoveOutcome, Presence, RemoteFolder, RemoteMessage, RemoteSnapshot,
-        RemoteUid, RustImap, ScanError, ScanOutcome,
+        KeywordOutcome, MoveOutcome, Presence, RemoteChanges, RemoteFolder, RemoteMessage,
+        RemoteSnapshot, RemoteUid, RustImap, ScanError, ScanOutcome,
     },
     jmap_endpoint::session_url as jmap_session_url,
     live::{LiveAccount, LiveStatus},
@@ -93,4 +95,5 @@ pub use {
         SyncError, sync_account, sync_account_cancellable, sync_accounts_with, synchronize,
         synchronize_cancellable,
     },
+    write_access::{READ_ONLY_BUILD, WriteAccess},
 };

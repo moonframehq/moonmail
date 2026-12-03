@@ -403,7 +403,7 @@ impl Control {
             return self.connected_jmap(root, account, writer, failures);
         }
         let mut imap = connect(account)?;
-        let idle = imap.session.capabilities()?.has_str("IDLE");
+        let idle = imap.has_capability("IDLE")?;
         let mut store = SyncStore::open(root, writer)?;
         {
             let email = account.email.clone();
@@ -513,11 +513,9 @@ impl Control {
             }
             // Folder scans and Sent-copy work may have selected another mailbox.
             // Reconcile INBOX once when entering IDLE to cover arrivals during that work.
-            imap.session.take_all_unsolicited().for_each(drop);
+            imap.unsolicited();
             let mut changed = true;
-            if store.reader().has_queued_keywords(&account.email)?
-                || store.reader().has_queued_moves(&account.email)?
-            {
+            if queued_writes(account, &store)? {
                 continue;
             }
             *failures = 0;
@@ -548,17 +546,15 @@ impl Control {
                             Err(crate::SyncError::Cancelled) => break,
                             Err(e) => return Err(e.into()),
                         }
-                        changed = imap.session.take_all_unsolicited().any(mailbox_changed);
-                        if store.reader().has_queued_keywords(&account.email)?
-                            || store.reader().has_queued_moves(&account.email)?
-                        {
+                        changed = imap.unsolicited().into_iter().any(mailbox_changed);
+                        if queued_writes(account, &store)? {
                             break;
                         }
                         continue;
                     }
                     self.emit(LiveStatus::Idle);
                     let renew = end.min(Instant::now() + Duration::from_secs(20 * 60));
-                    changed = imap.wire.idle(renew, || self.command() != NONE)?;
+                    changed = imap.idle(renew, || self.command() != NONE)?;
                 }
             } else {
                 self.emit(LiveStatus::Waiting);
@@ -569,6 +565,14 @@ impl Control {
             }
         }
     }
+}
+
+/// Changes still waiting for the server start another pass at once. A
+/// read-only account keeps them queued, so they must not keep it busy.
+fn queued_writes(account: &Account, store: &SyncStore<'_>) -> Result<bool> {
+    Ok(account.can_write()
+        && (store.reader().has_queued_keywords(&account.email)?
+            || store.reader().has_queued_moves(&account.email)?))
 }
 
 fn mailbox_changed(response: UnsolicitedResponse) -> bool {

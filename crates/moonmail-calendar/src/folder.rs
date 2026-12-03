@@ -1,6 +1,7 @@
 //! A read-only snapshot of expanded iCalendar events published by an external producer.
 use {
     crate::{Calendar, CalendarApi, Error, Event, Invitation, Window, ical},
+    moonmail_network::WriteAccess,
     std::{ffi::OsString, fs, io::Read, path::PathBuf, time::SystemTime},
 };
 
@@ -110,10 +111,10 @@ impl CalendarApi for Folder {
         Ok(result)
     }
 
-    fn invite(&self, _: &Calendar, _: &Invitation) -> Result<(), Error> {
+    fn invite(&self, _: &WriteAccess, _: &Calendar, _: &Invitation) -> Result<(), Error> {
         Err(Error::Invalid("Calendar folders are read-only"))
     }
-    fn accept(&self, _: &Calendar, _: &Event) -> Result<(), Error> {
+    fn accept(&self, _: &WriteAccess, _: &Calendar, _: &Event) -> Result<(), Error> {
         Err(Error::Invalid("Calendar folders are read-only"))
     }
 }

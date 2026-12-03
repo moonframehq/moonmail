@@ -1,5 +1,6 @@
 use {
     crate::{Calendar, CalendarApi, Error, Event, Invitation, Window, event::address, http, ical},
+    moonmail_network::WriteAccess,
     reqwest::{
         Method,
         blocking::{Client, RequestBuilder},
@@ -224,7 +225,7 @@ impl CalendarApi for CalDav {
         }
         Ok(events)
     }
-    fn invite(&self, c: &Calendar, i: &Invitation) -> Result<(), Error> {
+    fn invite(&self, _access: &WriteAccess, c: &Calendar, i: &Invitation) -> Result<(), Error> {
         let mut url = self.resolve(&self.root, &c.id)?;
         self.scheduling(&url)?;
         url.path_segments_mut()
@@ -239,7 +240,7 @@ impl CalendarApi for CalDav {
         )?;
         Ok(())
     }
-    fn accept(&self, c: &Calendar, e: &Event) -> Result<(), Error> {
+    fn accept(&self, _access: &WriteAccess, c: &Calendar, e: &Event) -> Result<(), Error> {
         if !e.pending || e.etag.is_empty() {
             return Err(Error::Invalid(
                 "Select a pending invitation with a revision",

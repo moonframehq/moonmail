@@ -58,6 +58,12 @@ pub struct Account {
     /// no sync, no IDLE, no sending.
     #[serde(default)]
     pub offline: bool,
+    /// A read-only account downloads mail but never changes the server: no
+    /// sending, no flag, keyword or label changes, no moves or deletions, no
+    /// folder edits, and no draft or Sent uploads. Changes made in Moonmail
+    /// stay queued and go out once the account is writable again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Automatic refresh per mailbox name, in minutes; 0 refreshes it only on
     /// an explicit Sync. Mailboxes not listed follow the account-wide interval.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -200,6 +206,7 @@ impl Account {
             label: String::new(),
             address_pattern: String::new(),
             offline: false,
+            read_only: false,
             mailbox_schedules: BTreeMap::new(),
             certificate_pins: Vec::new(),
         })

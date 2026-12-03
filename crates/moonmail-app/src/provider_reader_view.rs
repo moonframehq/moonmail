@@ -430,9 +430,14 @@ impl Mail {
                         let target = unsubscribe
                             .one_click
                             .context("This message offers no one-click unsubscribe")?;
+                        let account = self.archive()?.message_account(id)?;
+                        let access = Account::load_for(&self.root, &account)?
+                            .context("Reconnect this message's account")?
+                            .write_access()
+                            .context("This account is read-only; nothing is sent")?;
                         let (send, receive) = mpsc::channel();
                         std::thread::spawn(move || {
-                            let result = crate::reader_unsubscribe::post(&target)
+                            let result = crate::reader_unsubscribe::post(&access, &target)
                                 .map_err(|error| format!("{error:#}"));
                             let _ = send.send(result);
                         });

@@ -52,6 +52,8 @@ pub enum Error {
     SentCopyPending(#[source] Box<Error>),
     #[error(transparent)]
     Certificate(#[from] crate::CertificateError),
+    #[error("Read-only: Moonmail does not change this account's server")]
+    ReadOnly,
     #[error("{0}")]
     Invalid(&'static str),
 }

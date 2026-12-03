@@ -73,16 +73,22 @@ fn native_scan_skips_sparse_uid_holes_and_requires_final_tagged_success()
         })?;
         let mut found = Vec::new();
         let mut sizes = Vec::new();
-        let result = scan(&mut session, "INBOX", false, |epoch, upper, batch| {
-            assert_eq!((epoch, upper), (7, 2001));
-            sizes.push(batch.len());
-            for message in batch {
-                assert_eq!(message.received_at, 880_127_706);
-                assert_eq!(message.keywords, ["$Label1", "Work"]);
-                found.push(message.uid);
-            }
-            Ok::<_, io::Error>(())
-        });
+        let result = scan(
+            &mut session,
+            "INBOX",
+            false,
+            false,
+            |epoch, upper, batch| {
+                assert_eq!((epoch, upper), (7, 2001));
+                sizes.push(batch.len());
+                for message in batch {
+                    assert_eq!(message.received_at, 880_127_706);
+                    assert_eq!(message.keywords, ["$Label1", "Work"]);
+                    found.push(message.uid);
+                }
+                Ok::<_, io::Error>(())
+            },
+        );
         if fail {
             assert!(matches!(result, Err(ScanError::Incoming(_))));
             assert!(found.is_empty());
@@ -93,7 +99,7 @@ fn native_scan_skips_sparse_uid_holes_and_requires_final_tagged_success()
         }
     }
     let mut session = session("$TAG OK done\r\n")?;
-    let result = scan(&mut session, "INBOX", false, |_, _, batch| {
+    let result = scan(&mut session, "INBOX", false, false, |_, _, batch| {
         if batch.is_empty() {
             Ok(())
         } else {
@@ -135,7 +141,7 @@ fn unchanged_selection_skips_all_fetches_and_epoch_reset_or_nomodseq_scans()
     };
     let mut imap = scripted(vec![selected(7, 3, "HIGHESTMODSEQ 5")])?;
     assert!(
-        matches!(changes(&mut imap,"INBOX",true,false,false, Some(base),|_,_,_|Err(io::Error::other("unexpected scan")))?,ScanOutcome::Unchanged(value) if value==base)
+        matches!(changes(&mut imap,"INBOX",true,false,false,false, Some(base),|_,_,_|Err(io::Error::other("unexpected scan")))?,ScanOutcome::Unchanged(value) if value==base)
     );
     for (epoch, code) in [(8, "HIGHESTMODSEQ 5"), (7, "NOMODSEQ")] {
         let mut imap = scripted(vec![
@@ -147,6 +153,7 @@ fn unchanged_selection_skips_all_fetches_and_epoch_reset_or_nomodseq_scans()
                 &mut imap,
                 "INBOX",
                 true,
+                false,
                 false,
                 false,
                 Some(base),
@@ -181,6 +188,7 @@ fn qresync_stages_changed_flags_vanished_and_new_metadata() -> Result<(), Box<dy
         "INBOX",
         true,
         true,
+        false,
         false,
         Some(base),
         |_, _, batch| {
@@ -222,7 +230,7 @@ fn gmail_scan_and_label_store_use_extended_wire_commands() -> Result<(), Box<dyn
         .login("test", "test")
         .map_err(|(e, _)| e)?;
     let mut found = Vec::new();
-    scan(&mut session, "INBOX", true, |_, _, batch| {
+    scan(&mut session, "INBOX", true, false, |_, _, batch| {
         found.extend_from_slice(batch);
         Ok::<_, io::Error>(())
     })?;
@@ -267,6 +275,7 @@ fn gmail_delta_refreshes_labels_without_fetching_the_body() -> Result<(), Box<dy
         true,
         false,
         true,
+        false,
         Some(base),
         |_, _, batch| {
             if let InventoryBatch::Metadata([message]) = batch {

@@ -1,5 +1,5 @@
 use {
-    crate::{FolderOutcome, IncomingMail, RemoteFolder, SyncError, store::SyncStore},
+    crate::{FolderOutcome, RemoteChanges, RemoteFolder, SyncError, WriteAccess, store::SyncStore},
     moonmail_core::FolderChange,
     moonmail_store::FolderOperation,
     std::collections::BTreeSet,
@@ -61,8 +61,9 @@ fn valid_namespace(operation: &FolderOperation, folders: &[RemoteFolder]) -> boo
     }
 }
 
-pub(crate) fn apply<I: IncomingMail>(
+pub(crate) fn apply<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &str,
     folders: &[RemoteFolder],
     store: &mut SyncStore<'_>,
@@ -116,7 +117,7 @@ pub(crate) fn apply<I: IncomingMail>(
     })? {
         return Ok(false);
     }
-    match incoming.edit_folder(&operation.change) {
+    match incoming.edit_folder(access, &operation.change) {
         Ok(FolderOutcome::Applied) => {
             store.write_low("finish_folder_edit", move |archive| {
                 archive.finish_folder_edit(

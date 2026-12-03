@@ -1,8 +1,8 @@
 use {
     moonmail_core::{MailQuery, MailRepository, MailboxRole},
     moonmail_network::{
-        Account, IncomingMail, KeywordOutcome, MoveOutcome, Provider, RemoteFolder, RemoteMessage,
-        RemoteSnapshot, synchronize,
+        Account, IncomingMail, KeywordOutcome, MoveOutcome, Provider, RemoteChanges, RemoteFolder,
+        RemoteMessage, RemoteSnapshot, WriteAccess, synchronize,
     },
     moonmail_store::{Archive, FileBlobs, GmailMetadata, MoveTarget},
     std::io,
@@ -20,6 +20,7 @@ struct Gmail {
 
 impl IncomingMail for Gmail {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
         let mut roles = vec![
             ("INBOX", MailboxRole::Inbox),
@@ -39,6 +40,7 @@ impl IncomingMail for Gmail {
             })
             .collect())
     }
+
     fn snapshot(&mut self, folder: &str) -> io::Result<RemoteSnapshot> {
         self.scans.push(folder.into());
         let mut labels = std::collections::BTreeSet::from(["My Project".to_owned()]);
@@ -70,13 +72,22 @@ impl IncomingMail for Gmail {
         };
         Ok(RemoteSnapshot { epoch: 7, messages })
     }
+
     fn fetch(&mut self, _uid: u32) -> io::Result<Option<Vec<u8>>> {
         self.downloads += 1;
         Ok(Some(
             b"From: peer@example.org\r\nSubject: synthetic\r\n\r\nShared".to_vec(),
         ))
     }
-    fn move_message(&mut self, uid: u32, destination: &str) -> io::Result<MoveOutcome> {
+}
+
+impl RemoteChanges for Gmail {
+    fn move_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<MoveOutcome> {
         assert_eq!(
             self.scans.last().map(String::as_str),
             Some("Tous les messages")
@@ -86,8 +97,10 @@ impl IncomingMail for Gmail {
         self.reported = true;
         Ok(MoveOutcome::Moved)
     }
+
     fn gmail_label(
         &mut self,
+        _access: &WriteAccess,
         folder: &str,
         epoch: u32,
         uid: u32,
@@ -101,7 +114,8 @@ impl IncomingMail for Gmail {
         }
         Ok(KeywordOutcome::Applied)
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         unreachable!()
     }
 }

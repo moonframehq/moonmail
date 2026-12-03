@@ -1,5 +1,6 @@
 use {
     crate::{Calendar, CalendarApi, Error, Event, Invitation, Window, http},
+    moonmail_network::WriteAccess,
     reqwest::{
         Method,
         blocking::{Client, RequestBuilder},
@@ -153,7 +154,7 @@ impl CalendarApi for Google {
             })
             .collect())
     }
-    fn invite(&self, c: &Calendar, i: &Invitation) -> Result<(), Error> {
+    fn invite(&self, _access: &WriteAccess, c: &Calendar, i: &Invitation) -> Result<(), Error> {
         let url = self.url(&["calendars", &c.id, "events"])?;
         let body = json!({
             "id":i.uid, "summary":i.title,
@@ -168,7 +169,7 @@ impl CalendarApi for Google {
         )?;
         Ok(())
     }
-    fn accept(&self, c: &Calendar, e: &Event) -> Result<(), Error> {
+    fn accept(&self, _access: &WriteAccess, c: &Calendar, e: &Event) -> Result<(), Error> {
         if !e.pending || e.own_attendee.is_empty() || e.etag.is_empty() {
             return Err(Error::Invalid("Refresh the pending invitation"));
         }
@@ -187,7 +188,8 @@ impl CalendarApi for Google {
     }
 }
 
-#[cfg(test)]
+// A read-only build sends no guest update; see `http::tests`.
+#[cfg(all(test, not(feature = "read-only")))]
 mod tests {
     use {
         super::*,
@@ -198,6 +200,11 @@ mod tests {
             time::Duration,
         },
     };
+    /// Permission to change the test server, from a writable synthetic account.
+    fn write() -> moonmail_network::Result<WriteAccess> {
+        moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+    }
+
     #[test]
     fn pages_and_conditional_guest_updates_follow_the_calendar_api()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -282,7 +289,7 @@ mod tests {
             "2026-12-04T10:00:00Z".parse()?,
             "2026-12-04T11:00:00Z".parse()?,
         )?;
-        client.invite(&c, &i)?;
+        client.invite(&write()?, &c, &i)?;
         let event = client
             .events(
                 &c,
@@ -294,7 +301,7 @@ mod tests {
             .pop()
             .ok_or("missing event")?;
         assert!(event.pending);
-        client.accept(&c, &event)?;
+        client.accept(&write()?, &c, &event)?;
         client.verify_account("bob@example.test")?;
         server.join().map_err(|_| "fixture failed")??;
         Ok(())

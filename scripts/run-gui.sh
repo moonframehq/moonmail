@@ -5,9 +5,10 @@
 # starts through a small launcher app: LaunchServices opens apps in Aqua.
 # Commands that prompt on the terminal (`password`, `connect`) need a Terminal
 # window. MOONMAIL_RUN_LOG sends output to a file instead of this terminal.
+# MOONMAIL_FEATURES selects Cargo features, such as `read-only`.
 set -eu
 
-cargo build --locked -p moonmail-app
+cargo build --locked -p moonmail-app ${MOONMAIL_FEATURES:+--features "$MOONMAIL_FEATURES"}
 root=$(pwd)
 binary=$root/target/debug/moonmail
 
