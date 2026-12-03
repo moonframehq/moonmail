@@ -65,3 +65,26 @@ fn queued_changes_are_logged_once_with_their_server_commands() -> Result {
     assert!(archive.dry_runs(10)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn counts_and_logs_every_queued_change_beyond_a_display_page() -> Result {
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path())?;
+    let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
+    for uid in 1..=250 {
+        db.execute(
+            "INSERT INTO expunge_operations(account,mailbox,epoch,uid) VALUES ('me@example.org','Trash',7,?1)",
+            [uid],
+        )?;
+    }
+    // Another account's queue counts for that account only.
+    db.execute(
+        "INSERT INTO expunge_operations(account,mailbox,epoch,uid) VALUES ('other@example.org','Trash',7,1)",
+        [],
+    )?;
+    assert_eq!(archive.held_back("me@example.org")?, 250);
+    assert_eq!(archive.held_messages("me@example.org")?, 0);
+    assert_eq!(archive.record_dry_run("me@example.org")?, 250);
+    assert_eq!(archive.dry_runs(1000)?.len(), 250);
+    Ok(())
+}

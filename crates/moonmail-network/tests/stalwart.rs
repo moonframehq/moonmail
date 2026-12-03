@@ -29,7 +29,7 @@ const BOB: &str = "bob@moonmail.example.org";
 
 fn peer(session: &str, key: &str, email: &str) -> Result<Client> {
     let token = SecretString::from(std::env::var(key).map_err(|_| "Missing fixture token")?);
-    let client = Client::discover(session, token)?;
+    let client = Client::discover(session, token)?.with_write_access(write()?);
     client.check_identity(email)?;
     Ok(client)
 }

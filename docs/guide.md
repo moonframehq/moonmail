@@ -766,8 +766,9 @@ permanent deletions, no folder edits, no draft or Sent uploads, no calendar
 invitations or replies, and no one-click unsubscribe. IMAP folders
 are opened with `EXAMINE` and JMAP sessions only read. What you do meanwhile
 stays queued (in Mail Operations and the Outbox) and goes out after **Allow
-Changes**; when changes are waiting, Moonmail first says how many will be sent
-and asks you to confirm. The **Dry Run** screen in the activity bar lists each held-back change
+Changes**; when changes are waiting, Moonmail first says how many the next Sync
+will send and asks you to confirm. Messages in the Outbox are not sent then;
+send them from the Outbox when you are ready. The **Dry Run** screen in the activity bar lists each held-back change
 with the command the server would have received, such as
 `UID MOVE 12 "Archive" from INBOX`; it appears while an account is read-only or
 its log has entries, and **Clear log** empties it.

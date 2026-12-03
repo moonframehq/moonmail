@@ -1566,17 +1566,24 @@ impl Mail {
         // What read-only accounts held back, newest first.
         snapshot["dry_runs"] = json!(archive.dry_runs(200)?);
         snapshot["read_only_build"] = json!(moonmail_network::READ_ONLY_BUILD);
-        // What allowing changes would send, per read-only account.
+        // Per read-only account: changes that allowing changes sends, and
+        // Outbox messages that still wait for an explicit Send.
         let mut held_back = serde_json::Map::new();
+        let mut held_messages = serde_json::Map::new();
         for account in Account::load_all(&self.root)? {
             if account.read_only {
                 held_back.insert(
                     account.email.clone(),
                     json!(archive.held_back(&account.email)?),
                 );
+                held_messages.insert(
+                    account.email.clone(),
+                    json!(archive.held_messages(&account.email)?),
+                );
             }
         }
         snapshot["held_back"] = json!(held_back);
+        snapshot["held_messages"] = json!(held_messages);
         snapshot["outbox_reader"] = json!(self.outbox_reader);
         snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
         snapshot["outbox_show_history"] = json!(self.outbox_show_history);

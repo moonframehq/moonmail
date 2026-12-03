@@ -19,7 +19,9 @@ fn peer(email: &str, token: &str) -> Result<(Account, Client)> {
     let account = Account::fastmail(&std::env::var(email)?)?;
     let token =
         SecretString::from(std::env::var(token).map_err(|_| "Missing Fastmail test token")?);
-    let client = Client::fastmail(token).map_err(|_| "Fastmail session discovery failed")?;
+    let client = Client::fastmail(token)
+        .map_err(|_| "Fastmail session discovery failed")?
+        .with_write_access(write()?);
     Ok((account, client))
 }
 #[test]

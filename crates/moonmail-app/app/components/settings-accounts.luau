@@ -53,6 +53,7 @@ return component {
 			local title = if account.label and account.label ~= "" then account.label else provider.name
 			local sender = if account.name and account.name ~= "" then account.name .. " <" .. account.email .. ">" else account.email
 			local held = (mail.held_back or {})[account.email] or 0
+			local waiting = (mail.held_messages or {})[account.email] or 0
 			local usage = if account.offline then "Offline · no sync or sending" elseif account.email == mail.account then "Default for new messages" else "Available in the From menu"
 			if (account.read_only or mail.read_only_build) and not account.offline then usage = "Read-only · syncs, never sends or changes the server · " .. usage end
 			if account.address_pattern and account.address_pattern ~= "" then usage = usage .. " · Pattern " .. account.address_pattern end
@@ -100,7 +101,8 @@ return component {
 					ui.text { "Offline keeps this account’s local mail and drafts but stops its sync, IDLE and sending until you take it online.", tone = "muted", size = "small" },
 					if account.read_only and held > 0 and state.confirm_allow == account.email then
 						ui.column { gap = "small", class = "mm-account-details",
-							ui.text { tostring(held) .. (if held == 1 then " change" else " changes") .. " held back while read-only will go to the server now: moves, flags, tags, deletions, drafts and messages to send. The Dry Run screen lists them.", weight = "medium" },
+							ui.text { tostring(held) .. (if held == 1 then " change" else " changes") .. " held back while read-only will go to the server on the next Sync: flags, tags, moves, deletions, folder edits, drafts and Sent copies. The Dry Run screen lists them.", weight = "medium" },
+							if waiting > 0 then ui.text { tostring(waiting) .. (if waiting == 1 then " message stays" else " messages stay") .. " in the Outbox; nothing is sent until you send it from there.", size = "small", tone = "muted" } else nil,
 							ui.row { justify = "end", gap = "small",
 								btn { label = "Cancel", variant = "ghost", msg = { confirm_allow = "" }, to = "settings" },
 								btn { label = "Allow and Send " .. tostring(held), variant = "danger", msg = { action = "account_read_only", account = account.email, read_only = false, confirmed = true }, to = "provider:mail", disabled = busy },

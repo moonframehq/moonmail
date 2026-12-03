@@ -39,7 +39,7 @@ pub struct MoveOperation {
     pub finished: Option<i64>,
 }
 
-const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind,o.created,o.finished
+pub(crate) const SELECT: &str = "SELECT o.id,o.message_id,m.subject,s.account,o.source_id,s.name,o.destination_id,d.name,o.epoch,o.uid,o.state,o.detail,o.kind,o.created,o.finished
     FROM move_operations o JOIN messages m ON m.id=o.message_id
     JOIN mailboxes s ON s.id=o.source_id JOIN mailboxes d ON d.id=o.destination_id";
 
@@ -185,7 +185,11 @@ impl Archive {
         )
     }
 
-    fn read_moves(&self, sql: &str, account: Option<&str>) -> Result<Vec<MoveOperation>> {
+    pub(crate) fn read_moves(
+        &self,
+        sql: &str,
+        account: Option<&str>,
+    ) -> Result<Vec<MoveOperation>> {
         let mut statement = self.connection.prepare(sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(account), |row| {
             Ok(MoveOperation {
