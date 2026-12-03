@@ -335,7 +335,7 @@ fn copy_fallback_verifies_bytes_and_epochs_before_targeted_removal_and_never_ret
         archive.queue_moves(&[id], None, MoveTarget::Role(MailboxRole::Archive))?;
         if scenario == "record_failure" {
             let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
-            db.execute_batch("CREATE TRIGGER fail_copy_receipt BEFORE UPDATE OF detail ON move_operations WHEN NEW.detail LIKE 'COPY acknowledged%' BEGIN SELECT RAISE(ABORT,'synthetic receipt persistence failure'); END;")?;
+            db.execute_batch("CREATE TRIGGER fail_copy_receipt BEFORE UPDATE OF detail ON move_operations WHEN NEW.detail LIKE 'Server reported destination%' BEGIN SELECT RAISE(ABORT,'synthetic receipt persistence failure'); END;")?;
         }
         server.supported = false;
         server.fallback = scenario;
@@ -377,7 +377,7 @@ fn copy_fallback_verifies_bytes_and_epochs_before_targeted_removal_and_never_ret
             assert!(
                 operation
                     .detail
-                    .contains("COPY acknowledged destination UIDVALIDITY")
+                    .contains("Server reported destination UIDVALIDITY")
             );
         }
         drop(archive);

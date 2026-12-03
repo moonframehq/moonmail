@@ -2582,6 +2582,17 @@ fn activity_bar_and_operations_table_shell_behavior() -> Result<()> {
         .collect();
     assert_eq!(cancels.len(), 2);
 
+    // A queued move offers Undo, alone or checked with others.
+    workspace.send("shell", "shell", data(json!({"ops_select":"move:2"})));
+    workspace.send("shell", "shell", data(json!({"ops_toggle":"move:2"})));
+    let undo_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(undo_tree.contains("Undo cancels it before anything reaches the server"));
+    assert!(undo_tree.contains("Undo selected (1)"));
+    mail.handle(data(json!({"action":"undo_move","id":2})))?;
+    assert!(mail.status.contains("INBOX"), "{}", mail.status);
+    let undone = mail.snapshot()?;
+    assert_eq!(undone["unresolved_operations"], 2);
+
     assert!(
         workspace.problems().is_empty(),
         "{:?}",

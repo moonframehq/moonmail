@@ -67,7 +67,14 @@ pub enum ExpungeOutcome {
     Unsupported,
 }
 pub enum MoveOutcome {
+    /// Acknowledged; the server reported no usable destination UID.
     Moved,
+    /// Acknowledged with a one-message COPYUID mapping: the destination
+    /// copy's UIDVALIDITY and UID.
+    MovedTo {
+        epoch: u32,
+        uid: u32,
+    },
     Unsupported,
 }
 
@@ -255,7 +262,8 @@ pub trait IncomingMail {
             exists: snapshot.messages.iter().any(|message| message.uid == uid),
         })
     }
-    /// Move one UID from the selected mailbox. Unsupported means no command was
+    /// Move one UID from the selected mailbox. MovedTo carries the destination
+    /// UID when the server reports one. Unsupported means no command was
     /// sent. Any error may follow a successful remote mutation and is uncertain.
     /// This method never performs a copy/delete fallback itself.
     fn move_message(
@@ -529,7 +537,7 @@ impl IncomingMail for RustImap {
             return Ok(ExpungeOutcome::Removed);
         }
         Ok(match crate::imap_copy::remove(&mut self.session, uid)? {
-            MoveOutcome::Moved => {
+            MoveOutcome::Moved | MoveOutcome::MovedTo { .. } => {
                 if self
                     .session
                     .uid_fetch(uid.to_string(), "(UID)")?
@@ -685,8 +693,7 @@ impl IncomingMail for RustImap {
         if !self.session.capabilities()?.has_str("MOVE") {
             return Ok(MoveOutcome::Unsupported);
         }
-        self.session.uid_mv(uid.to_string(), destination)?;
-        Ok(MoveOutcome::Moved)
+        crate::imap_copy::move_one(&mut self.session, uid, destination)
     }
 
     fn copy_for_move(&mut self, uid: u32, destination: &str) -> Result<CopyOutcome> {
