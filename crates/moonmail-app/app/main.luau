@@ -235,11 +235,12 @@ end
 local function thread_disclosure(mail, on_bright)
 	if not mail.branch and (mail.thread_count or 1) <= 1 then return nil end
 	return ui.row { width = 20, height = ROW, align = "center", justify = "center", tooltip = if mail.expanded then "Collapse replies" else "Expand replies",
-		msg = { action = if mail.branch then "thread_branch" else "expand", group = mail.group, id = mail.id }, to = "provider:mail",
+		cursor = "pointer",
+		pointer = { row_disclosure = { action = if mail.branch then "thread_branch" else "expand", group = mail.group, id = mail.id } },
 		ui.icon { name = if mail.expanded then "chevron-down" else "chevron-right", size = "small", style = if on_bright then { color = "#ffffffc8" } else nil } }
 end
 
-local function rows(messages, selected_id, related, key, threaded, layout, outgoing, font_size, scroll_to, follow_bottom, loading, opt_mut)
+local function rows(messages, selected_id, multi_selected, related, key, threaded, layout, outgoing, font_size, scroll_to, follow_bottom, loading, opt_mut)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -272,7 +273,7 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 				if opt_mut.starred[row_key] ~= nil then starred = opt_mut.starred[row_key] end
 				hidden = opt_mut.hidden[row_key] == true
 			end
-			local is_selected = selected_id == mail.id
+			local is_selected = if multi_selected then mail.checked == true else selected_id == mail.id
 			local bright = is_selected and not related
 			local text_color = if bright then (if hidden then "#ffffffa8" else "#ffffff") else nil
 			local cells = {}
@@ -307,10 +308,11 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 				key = row_key,
 				height = ROW, shrink = false, gap = "none", padding = "none",
 				class = row_class,
-				-- Related rows have no checkboxes: Select All highlights them instead.
-				selected = is_selected or (related and mail.checked == true),
-				msg = { action = if outgoing then "outbox_select" elseif related then "related" else "select", id = mail.id },
-				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.icon { name = if mail.checked then "square-check" else "square", size = "small", tone = if bright then nil elseif mail.checked then "accent" else "muted", style = if bright then { color = if mail.checked then "#ffffff" else "#ffffffc8" } else nil } } else nil,
+				selected = is_selected,
+				cursor = if outgoing then nil else "pointer",
+				msg = if outgoing then { action = "outbox_select", id = mail.id } else nil,
+				pointer = if outgoing then nil else { row_click = mail.id, related = related },
+				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Select this message for a bulk move (a thread row selects only its representative)", ui.icon { name = if mail.checked then "square-check" else "square", size = "small", tone = if bright then nil elseif mail.checked then "accent" else "muted", style = if bright then { color = if mail.checked then "#ffffff" else "#ffffffc8" } else nil } } else nil,
 				if not related and not outgoing then cell(if unread then "●" else "", 24, false, if bright then nil else "accent", nil, nil, if bright then "#ffffff" else nil) else nil,
 				if not related and not outgoing then ui.row { width = 24, shrink = false, align = "center", justify = "center", if starred then ui.icon { name = "app-flag", style = { font_size = 13, color = if bright then "flag-selected" else "flag" } } else nil } else nil,
 				if not related and not outgoing then ui.row { width = 22, shrink = false, align = "center", justify = "center", if mail.attachments then ui.icon { name = "paperclip", size = "small", tone = if bright then nil else "muted", style = if bright then { color = "#ffffffc8" } else nil } else nil } else nil,
@@ -320,7 +322,7 @@ local function rows(messages, selected_id, related, key, threaded, layout, outgo
 	}
 end
 
-local function mail_app_rows(messages, selected_id, key, threaded, outgoing, list_font_size, scroll_to, follow_bottom, opt_mut)
+local function mail_app_rows(messages, selected_id, multi_selected, key, threaded, outgoing, list_font_size, scroll_to, follow_bottom, opt_mut)
 	local items = messages or {}
 	if #items == 0 then
 		return ui.column { grow = true, padding = "large", justify = "center", align = "center",
@@ -359,12 +361,14 @@ local function mail_app_rows(messages, selected_id, key, threaded, outgoing, lis
 			local thread_width = if threaded then 20 + math.min(mail.depth or 0, 5) * 12 else 0
 			local marker_width = if mail.checked then 14 else 7
 			local subject_pad = marker_width + 6 + (if threaded then thread_width + 6 else 0)
-			local is_selected = selected_id == mail.id
+			local is_selected = if multi_selected then mail.checked == true else selected_id == mail.id
 			return ui.column { key = row_key, height = card_height, shrink = false, justify = "center", class = if is_selected then "mail-card-row-selected" else "mail-card-row", selected = is_selected,
-				msg = { action = if outgoing then "outbox_select" else "select", id = mail.id },
+				cursor = if outgoing then nil else "pointer",
+				msg = if outgoing then { action = "outbox_select", id = mail.id } else nil,
+				pointer = if outgoing then nil else { row_click = mail.id, related = false },
 				ui.row { align = "center", shrink = false, style = { gap = 6 },
 					if threaded then ui.row { width = thread_width, shrink = false, justify = "end", align = "center", thread_disclosure(mail, is_selected) } else nil,
-					if mail.checked then ui.row { width = marker_width, shrink = false, align = "center", justify = "center", msg = { action = "toggle_selection", id = mail.id }, tooltip = "Uncheck message", ui.icon { name = "square-check", tone = if is_selected then nil else "accent", style = { font_size = meta_size, color = if is_selected then "#ffffff" else nil } } }
+					if mail.checked then ui.row { width = marker_width, shrink = false, align = "center", justify = "center", cursor = "pointer", pointer = { row_checkbox = mail.id }, tooltip = "Uncheck message", ui.icon { name = "square-check", tone = if is_selected then nil else "accent", style = { font_size = meta_size, color = if is_selected then "#ffffff" else nil } } }
 					elseif unread then ui.row { width = marker_width, height = 7, shrink = false, style = { background = if is_selected then "#ffffff" else "accent", radius = 999 } }
 					else ui.row { width = marker_width, shrink = false },
 					ui.column { grow = true, ui.text { mail.sender or "", truncate = true, style = { font_size = sender_size, weight = if unread then "bold" else "semibold", color = if is_selected then "#ffffff" else nil } } },
@@ -526,6 +530,7 @@ local observed = {
 local function new_optimistic()
 	return {
 		nav_seq = -1,
+		clear_checked_seq = -1,
 		selected_id = nil,
 		scope = nil,
 		sort_seq = -1,
@@ -558,18 +563,34 @@ local function apply_optimistic_action(state, msg)
 	end
 	local act = msg.action
 	if act == "select" and msg.id then
+		if msg.shift or msg.secondary then
+			opt.clear_checked_seq = -1
+			return
+		end
 		opt.selected_id = msg.id
 		opt.nav_seq = observed.seq
+		opt.clear_checked_seq = observed.seq
 		if observed.mark_read then
 			reset_stale_mutations(opt)
 			opt.unread[tostring(msg.id)] = false
 			opt.mut_seq = observed.seq
 			opt.mut_write_gen = observed.write_gen
 		end
+	elseif act == "related" then
+		if msg.shift or msg.secondary then
+			opt.clear_checked_seq = -1
+		else
+			opt.clear_checked_seq = observed.seq
+		end
+	elseif act == "select_all" or act == "toggle_selection" then
+		opt.clear_checked_seq = -1
+	elseif act == "clear_selection" then
+		opt.clear_checked_seq = observed.seq
 	elseif act == "inbox" or act == "folder" or act == "account" then
 		opt.scope = { kind = act, id = msg.id, account = msg.account }
 		opt.selected_id = nil
 		opt.nav_seq = observed.seq
+		opt.clear_checked_seq = observed.seq
 	elseif act == "sort" and msg.field then
 		local cur_field = if observed.seq <= (opt.sort_seq or -1) and opt.sort_field then opt.sort_field else (observed.sort or "date")
 		local cur_asc = if observed.seq <= (opt.sort_seq or -1) and opt.sort_field then opt.sort_ascending else (observed.ascending == true)
@@ -976,6 +997,35 @@ return mod {
 			return state, { { to = "provider:mail", msg = { action = "cancel_sync" } } }
 		elseif type(msg) == "table" then
 			if msg.cancelled then return state
+			elseif msg.row_click then
+				if msg.phase == "down" and (msg.button == nil or msg.button == "left") then
+					local action_msg = {
+						action = if msg.related then "related" else "select",
+						id = msg.row_click,
+						shift = msg.shift == true,
+						secondary = (msg.secondary == true) or (msg.cmd == true),
+					}
+					state.pane = "mail"
+					apply_optimistic_action(state, action_msg)
+					return state, { { to = "provider:mail", msg = action_msg } }
+				end
+				return state
+			elseif msg.row_checkbox then
+				if msg.phase == "down" and (msg.button == nil or msg.button == "left") then
+					local action_msg = if msg.shift then
+						{ action = "select", id = msg.row_checkbox, shift = true, secondary = (msg.secondary == true) or (msg.cmd == true) }
+					else
+						{ action = "toggle_selection", id = msg.row_checkbox }
+					state.pane = "mail"
+					apply_optimistic_action(state, action_msg)
+					return state, { { to = "provider:mail", msg = action_msg } }
+				end
+				return state
+			elseif msg.row_disclosure then
+				if msg.phase == "down" and (msg.button == nil or msg.button == "left") then
+					return state, { { to = "provider:mail", msg = msg.row_disclosure } }
+				end
+				return state
 			elseif msg.sync_hover then
 				if msg.phase == "hover" or msg.phase == "leave" then
 					state.sync_hovered = msg.phase == "hover"
@@ -1533,8 +1583,10 @@ return mod {
 				else ui.browser { id = "message-reader", url = if state.rich and mail.html_url ~= "" then mail.html_url else mail.plain_url } },
 			} else ui.column { class = "form", ui.text { "No message selected", tone = "muted" } }
 		end
+		local checked_cleared = mail_seq <= (opt.clear_checked_seq or -1)
+		local effective_checked_count = if checked_cleared then 0 else (mail.checked_count or 0)
 		local no_action = not selected or mail.selected_moving
-		local no_bulk = outgoing or not selected and (mail.checked_count or 0) == 0
+		local no_bulk = outgoing or not selected and effective_checked_count == 0
 		local count = if outgoing then (if mail.outbox_show_history then mail.outbox_count else mail.outbox_pending_count) or 0 else mail.page_count or 0
 		-- True totals for every page of this list (scope_count), never the loaded page.
 		local scope = mail.scope_count or { total = mail.page_count or 0, unread = 0 }
@@ -1562,7 +1614,7 @@ return mod {
 				end
 			end
 			local items = mail.rows
-			local anchor = mail.anchor
+			local anchor = if selected then mail.anchor else nil
 			local key = mail.list_key or "initial"
 			local threaded = mail.threaded
 			local date_asc = (mail.sort == "date" or mail.sort == nil) and mail.ascending == true
@@ -1615,6 +1667,8 @@ return mod {
 			local related_scroll = if #related > 0 then (if related_ver > 0 then { row = if related_asc then #related else 1, seq = related_ver } elseif related_asc then { row = #related, seq = 1 } else nil) else nil
 			local related_list_key = (if mail.related_thread then "thread" else "pairs") .. "-" .. (mail.related_sort or "date") .. "-" .. tostring(mail.related_ascending == true)
 			local related_selected = if nav_active and opt.selected_id then opt.selected_id elseif selected then selected.summary.id else nil
+			local main_multi = not outgoing and not mail.related_focus and effective_checked_count > 0
+			local related_multi = mail.related_focus == true and effective_checked_count > 0
 			local correspondence_pane = if outgoing then nil else ui.column { grow = true, gap = "none",
 				ui.row { height = 30, class = "correspondence-title", shrink = false, align = "center",
 					ui.text { if mail.related_thread then "Reply Thread" else "Correspondence", weight = "medium" },
@@ -1622,13 +1676,13 @@ return mod {
 					lbtn(layout, { icon = "list", variant = "ghost", on = mail.related_thread == true, tooltip = if mail.related_thread then "Show Correspondence" else "Show reply thread", msg = { action = "related_mode", anchor = mail.anchor }, to = "provider:mail" }),
 				},
 				table_header(true, state, mail),
-				rows(related, related_selected, true, related_list_key, false, columns(mail, true, state), false, list_font_size, related_scroll, related_asc, related_loading, opt_mut),
+				rows(related, related_selected, related_multi, true, related_list_key, false, columns(mail, true, state), false, list_font_size, related_scroll, related_asc, related_loading, opt_mut),
 				if related_more or mail.related_previous then ui.row { height = 30, class = "mail-table-footer", shrink = false, align = "center", action(layout, "First", "related_first", { anchor = mail.anchor }, { variant = "ghost" }), lbtn(layout, { label = "Next", variant = "ghost", disabled = not related_more, msg = { action = "related_next", anchor = mail.anchor }, to = "provider:mail" }) } else nil,
 			}
 			if effective_position == "left" then
 				local mail_app_list_pane = ui.column { grow = true, gap = "none",
 					left_list_header(state, mail, outgoing),
-					(not outgoing and first_sync_prompt(mail, sync, layout)) or mail_app_rows(items, anchor, key, threaded, outgoing, list_font_size, list_scroll_to, not outgoing and date_asc, opt_mut),
+					(not outgoing and first_sync_prompt(mail, sync, layout)) or mail_app_rows(items, anchor, main_multi, key, threaded, outgoing, list_font_size, list_scroll_to, not outgoing and date_asc, opt_mut),
 					list_footer,
 				}
 				mail_body = ui.hsplit { id = "mail-app-columns-v1", divider = false,
@@ -1643,7 +1697,7 @@ return mod {
 			else
 				local message_list_pane = ui.column { grow = true, gap = "none",
 					list_header,
-					(not outgoing and first_sync_prompt(mail, sync, layout)) or rows(items, anchor, false, key, threaded, list_columns, outgoing, list_font_size, list_scroll_to, not outgoing and date_asc, false, opt_mut),
+					(not outgoing and first_sync_prompt(mail, sync, layout)) or rows(items, anchor, main_multi, false, key, threaded, list_columns, outgoing, list_font_size, list_scroll_to, not outgoing and date_asc, false, opt_mut),
 					list_footer,
 				}
 				mail_body = ui.vsplit { id = "message-table-and-preview", divider = false,
@@ -1668,8 +1722,8 @@ return mod {
 		end
 		local alerts = ui.column { gap = "none", shrink = false,
 			if showing_calendar and cal_state.error and cal_state.error ~= "" then ui.text { cal_state.error, class = "error" } elseif mail.error and mail.error ~= "" then ui.text { mail.error, class = "error" } elseif mail.spamsieve_error and (mail.spamsieve or {}).enabled then ui.text { "SpamSieve paused · see Settings → Junk Mail", class = "error" } else nil,
-			if state.pane ~= "calendars" and not outgoing and (mail.checked_count or 0) > 0 then ui.row { height = 34, shrink = false, padding = "small", align = "center", class = "reader-notice",
-				ui.text { tostring(mail.checked_count) .. " message(s) checked · thread rows select only their representative", tone = "accent" },
+			if state.pane ~= "calendars" and not outgoing and effective_checked_count > 0 then ui.row { height = 34, shrink = false, padding = "small", align = "center", class = "reader-notice",
+				ui.text { tostring(effective_checked_count) .. (if effective_checked_count == 1 then " message selected" else " messages selected") .. (if mail.threaded and not mail.related_focus then " · thread rows select only their representative" else ""), tone = "accent" },
 				ui.spacer {}, action(layout, "Clear selection", "clear_selection", nil, { variant = "ghost" }),
 			} else nil,
 		}

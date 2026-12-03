@@ -275,6 +275,55 @@ impl Mail {
             mail.selected = None;
             mail.seek_message(false, true)?;
         }
+        if matches!(
+            view,
+            "selection-shift-table" | "selection-cmd-card" | "selection-all-table"
+        ) {
+            mail.background = None;
+            mail.reader_worker = None;
+            mail.count_scope()?;
+            let ids = mail.visible_message_ids()?;
+            match view {
+                "selection-shift-table" => {
+                    if ids.len() >= 5 {
+                        mail.handle(Data::map([
+                            ("action", Data::from("select")),
+                            ("id", Data::Integer(ids[0].0 as i64)),
+                        ]))?;
+                        mail.handle(Data::map([
+                            ("action", Data::from("select")),
+                            ("id", Data::Integer(ids[4].0 as i64)),
+                            ("shift", Data::Bool(true)),
+                        ]))?;
+                    }
+                },
+                "selection-cmd-card" => {
+                    if ids.len() >= 5 {
+                        mail.handle(Data::map([
+                            ("action", Data::from("select")),
+                            ("id", Data::Integer(ids[0].0 as i64)),
+                        ]))?;
+                        for idx in [2usize, 4] {
+                            mail.handle(Data::map([
+                                ("action", Data::from("select")),
+                                ("id", Data::Integer(ids[idx].0 as i64)),
+                                ("secondary", Data::Bool(true)),
+                            ]))?;
+                        }
+                    }
+                },
+                "selection-all-table" => {
+                    if let Some(first) = ids.first() {
+                        mail.handle(Data::map([
+                            ("action", Data::from("select")),
+                            ("id", Data::Integer(first.0 as i64)),
+                        ]))?;
+                    }
+                    mail.handle(Data::map([("action", Data::from("select_all"))]))?;
+                },
+                _ => {},
+            }
+        }
         let selected = mail
             .selected
             .as_ref()

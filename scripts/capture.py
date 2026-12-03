@@ -73,7 +73,7 @@ ASSISTANT_CHAT = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "address-pattern-reply", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "dry-run", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
+    parser.add_argument("view", choices=("mail", "security-details", "security-compose", "calendars", "calendars-day", "calendars-week", "calendars-year", "inbox", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "selection-shift-table", "selection-cmd-card", "selection-all-table", "threads", "thread-warning", "unread-navigation", "correspondence", "search-results", "partitions", "mailbox-chooser", "move-chooser", "copy-chooser", "folders", "tags", "rules", "columns", "column-settings", "export", "compose", "from-menu", "address-pattern-reply", "forward", "drafts", "attachments", "reader-files", "links", "images", "identities", "identity-compose", "settings", "fonts", "junk-settings", "sync-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup", "outbox", "outbox-top", "people", "feedback", "assistant", "organize", "operations", "dry-run", "toolbar", "toolbar-custom", "safety-verified", "safety-route", "safety-unsafe", "safety-reader"), default="mail", nargs="?")
     args = parser.parse_args()
     protected_draft = args.view == "security-compose"
     if protected_draft:
@@ -100,6 +100,12 @@ def main():
             (root / "preferences.json").write_text(json.dumps({"reader_renderer": "native", "toolbar": toolbar}))
         if args.view in ("list-top", "list-left"):
             (root / "preferences.json").write_text(json.dumps({"layout": "mailmate", "list_position": args.view[5:], "reader_renderer": "native"}))
+        if args.view == "selection-shift-table":
+            (root / "preferences.json").write_text(json.dumps({"layout": "mailmate", "list_position": "top", "reader_renderer": "native"}))
+        if args.view == "selection-cmd-card":
+            (root / "preferences.json").write_text(json.dumps({"layout": "mail", "list_position": "left", "reader_renderer": "native"}))
+        if args.view == "selection-all-table":
+            (root / "preferences.json").write_text(json.dumps({"layout": "moonmail", "list_position": "top", "reader_renderer": "native"}))
         if args.view == "security-details":
             fixture = repo / "fixtures/crypto/smime-opaque.eml"
             subprocess.run([binary, "import", fixture], env=env, check=True, timeout=30)
@@ -217,7 +223,7 @@ def main():
         if source.count(marker) != 1:
             raise RuntimeError("Update the capture harness for the shell's initial view")
         settings_views = ("settings", "fonts", "junk-settings", "sync-settings", "column-settings", "accounts", "address-pattern-settings", "add-account", "providers", "gmail-setup", "imap-setup", "jmap-setup")
-        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
+        pane = "settings" if args.view in settings_views else "mail" if args.view in ("inbox", "security-details", "feedback", "assistant", "scrambled", "list-top", "list-left", "layout-mailmate", "layout-mail", "layout-moonmail", "selection-shift-table", "selection-cmd-card", "selection-all-table", "threads", "thread-warning", "unread-navigation", "images", "correspondence", "search-results", "columns", "toolbar-custom", "safety-reader") else "compose" if args.view in ("forward", "identity-compose") else args.view
         if args.view.startswith("calendars"):
             pane = "calendars"
             folder = root / "Calendars"

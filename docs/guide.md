@@ -193,6 +193,18 @@ automatically retried: sync, inspect both folders, then dismiss the record.
 Existing read/star intent is applied before moving; new flag edits wait until the
 move finishes or is cancelled. Local demo/import moves apply immediately.
 
+**Undo** in **Mail operations** reverses a move or a Trash, one at a time or
+checked in bulk. A queued move is cancelled, so nothing reaches the server. A
+finished move queues the reverse move, and the message lists in its old folder
+at once. The server gives the moved copy a new UID; Undo moves back exactly
+that copy, using the UID the server reported for the move, or the one copy
+there with identical bytes when the server reported none. It waits until sync
+has seen the copy (run Sync and Undo again) and refuses when several identical
+copies leave it ambiguous. Undoing the queued reverse move makes the original undoable again.
+Copies, failed and uncertain moves have no Undo: the source is intact, or the
+outcome needs checking first. Local moves apply at once and keep no record, and
+the history holds the latest 100 transfers.
+
 **Copy here** and **Message → Copy to Mailbox…** use the same account/source checks and
 durable journal, retaining the source. Standalone COPY works without UIDPLUS;
 acknowledged copies without a UID mapping complete and are discovered by ordinary
@@ -513,11 +525,13 @@ each composer). **Help** opens this guide and the issue tracker in the browser.
 Edit's items act on the focused text field, or on the message text when the
 reader has focus.
 
-With no text field focused, ⌘A checks every message in the list you clicked
-last: the main list, or **Correspondence** / **Reply Thread**. Checked related
-rows are highlighted; clicking a row in either list clears them. ⌫ (Message →
-Move to Trash) then trashes the checked messages, or the open message when none
-are checked. Select All checks at most 500 messages; repeat it for more. Trash
+With no text field focused, ⌘A selects every message in the list you clicked
+last: the main list, or **Correspondence** / **Reply Thread**. Shift-click
+selects a contiguous range of rows from the anchor row, and ⌘-click adds or
+removes individual rows. All selected rows are highlighted in both lists; a
+plain click on a row clears the multi-selection. ⌫ (Message → Move to Trash)
+then trashes the selected messages, or the open message when only one is
+selected. Select All checks at most 500 messages; repeat it for more. Trash
 is queued in batches of 100. A message that cannot move alone, such as one
 stored in two folders or one with a pending move, is skipped and counted in the
 status line while the others move. Other bulk actions (flags, junk, export)

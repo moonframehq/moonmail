@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -352,6 +352,23 @@ impl Archive {
             transaction.execute_batch("PRAGMA user_version=37;")?;
         }
         if version < 38 {
+            // A move queued by Undo names the finished move it reverses, and
+            // a transfer keeps the destination UID the server reported, so
+            // Undo moves back that exact copy.
+            let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('move_operations') WHERE name='undo_of')", [], |row| row.get(0))?;
+            if !exists {
+                transaction.execute_batch(
+                    "ALTER TABLE move_operations ADD COLUMN undo_of INTEGER REFERENCES move_operations(id);
+                     ALTER TABLE move_operations ADD COLUMN destination_epoch INTEGER;
+                     ALTER TABLE move_operations ADD COLUMN destination_uid INTEGER;",
+                )?;
+            }
+            transaction.execute_batch(
+                "CREATE INDEX IF NOT EXISTS move_undo ON move_operations(undo_of) WHERE undo_of IS NOT NULL;
+                 PRAGMA user_version=38;",
+            )?;
+        }
+        if version < 39 {
             // The read-only dry-run log.
             transaction.execute_batch(include_str!("dry_run.sql"))?;
         }

@@ -87,6 +87,7 @@ pub(crate) const AGENT_ACTIONS: &[&str] = &[
     "thread_read",
     "thread_unread",
     "trash_messages",
+    "undo_move",
     "unread",
     // Writing mail; `queue_only` puts a message in the Outbox without sending it.
     "compose",

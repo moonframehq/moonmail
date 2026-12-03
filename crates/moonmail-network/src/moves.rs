@@ -189,6 +189,17 @@ fn apply_batch<I: RemoteChanges>(
                     )
                 })?;
             },
+            Ok(MoveOutcome::MovedTo { epoch, uid }) => {
+                // The destination UID lets Undo move back this exact copy.
+                store.write_low("finish_move", move |archive| {
+                    archive.record_move_copy(op_id, epoch, uid)?;
+                    archive.finish_move(
+                        op_id,
+                        "done",
+                        "Server acknowledged UID MOVE; destination refresh follows",
+                    )
+                })?;
+            },
             Ok(MoveOutcome::Unsupported) => {
                 if cancelled() {
                     store.write_low("finish_move", move |archive| {

@@ -9,4 +9,4 @@ CREATE TABLE IF NOT EXISTS dry_run (
     UNIQUE(account, key)
 );
 CREATE INDEX IF NOT EXISTS dry_run_recent ON dry_run(last_at DESC, id DESC);
-PRAGMA user_version=38;
+PRAGMA user_version=39;

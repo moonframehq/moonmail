@@ -184,6 +184,11 @@ pub struct Mail {
     collapsed_branches: std::collections::BTreeSet<(MessageId, MessageId)>,
     expanded: HashMap<MessageId, Option<PageCursor>>,
     checked: HashSet<MessageId>,
+    /// Anchor row for Shift-click range selection in the currently focused list.
+    selection_anchor: Option<MessageId>,
+    /// Monotonic counter bumped on every selection mutation so virtual list
+    /// caches redraw even when the number of selected rows stays the same.
+    checked_version: u64,
     /// The last message click was in Correspondence / Reply Thread rather
     /// than the main list: Select All and filing act on that list.
     related_focus: bool,
@@ -269,9 +274,9 @@ pub struct Mail {
     related_dirty: bool,
     related_slot_key: String,
     related_slot_loaded: bool,
-    /// How many messages were checked when the related rows were built, so
-    /// Select All and the clear after it redraw the highlighted rows.
-    related_slot_checked: usize,
+    /// Selection version when the related rows were built, so any change in
+    /// checked membership redraws the highlighted rows.
+    related_slot_checked_version: u64,
     scroll_seq: u64,
     scroll_to_row: Option<usize>,
     counts_generation: u64,
@@ -316,6 +321,8 @@ impl Mail {
             expanded: HashMap::new(),
             collapsed_branches: Default::default(),
             checked: HashSet::new(),
+            selection_anchor: None,
+            checked_version: 0,
             related_focus: false,
             selected: None,
             loaded_selected: None,
@@ -393,7 +400,7 @@ impl Mail {
             related_dirty: true,
             related_slot_key: String::new(),
             related_slot_loaded: false,
-            related_slot_checked: 0,
+            related_slot_checked_version: 0,
             scroll_seq: 0,
             scroll_to_row: None,
             counts_generation: 0,
@@ -645,7 +652,7 @@ impl Mail {
                     unread: summary.unread,
                     starred: summary.starred,
                     attachments: summary.attachments,
-                    checked: self.checked.contains(&summary.id),
+                    checked: !self.related_focus && self.checked.contains(&summary.id),
                     thread_count: summary.thread_count,
                     depth: 0,
                     group: summary.id.0,
@@ -720,12 +727,13 @@ impl Mail {
         if !self.related_dirty
             && self.related_slot_key == key
             && self.related_slot_loaded == loaded
-            && self.related_slot_checked == self.checked.len()
+            && self.related_slot_checked_version == self.checked_version
         {
             return;
         }
         let date_ascending = self.is_related_date_ascending();
         let checked = &self.checked;
+        let related_focus = self.related_focus;
         let to_row = |summary: &moonmail_core::MailSummary| {
             crate::list_source::MailListRow::Message(crate::list_source::MailMessageRow {
                 id: summary.id.0,
@@ -736,7 +744,7 @@ impl Mail {
                 unread: summary.unread,
                 starred: summary.starred,
                 attachments: summary.attachments,
-                checked: checked.contains(&summary.id),
+                checked: related_focus && checked.contains(&summary.id),
                 thread_count: summary.thread_count,
                 depth: 0,
                 group: summary.id.0,
@@ -765,7 +773,7 @@ impl Mail {
         ));
         self.related_slot_key = key;
         self.related_slot_loaded = loaded;
-        self.related_slot_checked = self.checked.len();
+        self.related_slot_checked_version = self.checked_version;
         self.related_dirty = false;
     }
 
@@ -1544,6 +1552,7 @@ impl Mail {
             json!({"summary": summary, "html": has_html})
         }));
         snapshot["action_scope"] = json!(self.action_scope());
+        snapshot["related_focus"] = json!(self.related_focus);
         snapshot["recipient_suggestions"] = json!(self.suggestions);
         snapshot["unified_inbox"] = json!(self.query.unified_inbox);
         snapshot["google_oauth_packaged"] = json!(moonmail_network::has_packaged_google_client());
@@ -1799,9 +1808,10 @@ impl Mail {
         let now = chrono::Local::now().fixed_offset();
         for row in &mut rows {
             row["checked"] = json!(
-                row["id"]
-                    .as_u64()
-                    .is_some_and(|id| self.checked.contains(&MessageId(id)))
+                !self.related_focus
+                    && row["id"]
+                        .as_u64()
+                        .is_some_and(|id| self.checked.contains(&MessageId(id)))
             );
             if let Some(ts) = row["date"].as_i64()
                 && let Some(fmt) = crate::date_format::format_local(ts, now)
@@ -2010,9 +2020,18 @@ impl Mail {
         let had_checked = !self.checked.is_empty();
         if matches!(
             action.as_str(),
-            "folder" | "filter" | "next" | "previous" | "first" | "sort" | "threaded" | "expand"
+            "folder"
+                | "account"
+                | "inbox"
+                | "filter"
+                | "next"
+                | "previous"
+                | "first"
+                | "sort"
+                | "threaded"
+                | "expand"
         ) {
-            self.checked.clear();
+            self.clear_checked();
             self.related_focus = false;
         }
         match action.as_str() {
@@ -2164,17 +2183,22 @@ impl Mail {
                 if !self.is_visible_message(id)? {
                     bail!("Choose a visible message");
                 }
+                if self.related_focus {
+                    self.checked.clear();
+                    self.related_focus = false;
+                }
                 if !self.checked.remove(&id) {
                     if self.checked.len() >= 100 {
                         bail!("Select at most 100 messages at a time");
                     }
                     self.checked.insert(id);
+                    self.selection_anchor = Some(id);
                 }
-                self.mark_list_dirty();
+                self.mark_selection_dirty();
             },
             "clear_selection" => {
-                self.checked.clear();
-                self.mark_list_dirty();
+                self.clear_checked();
+                self.status.clear();
             },
             "archive_messages" | "trash_messages" | "move_messages" | "choose_move"
             | "choose_copy" | "copy_messages" => {
@@ -2204,7 +2228,7 @@ impl Mail {
                 let outcome =
                     self.queue_transfers_in_batches(&ids, source, target, copying, unified_inbox)?;
                 self.flush_messages(&ids)?;
-                self.checked.clear();
+                self.clear_checked();
                 self.related_dirty = true;
                 self.refresh()?;
                 self.status = format!(
@@ -2281,6 +2305,17 @@ impl Mail {
                     }
                 })?;
                 self.status = "Mail operation updated".into();
+            },
+            "undo_move" => {
+                let id = message
+                    .get("id")
+                    .and_then(Data::as_i64)
+                    .context("Choose a mail operation")?;
+                let folder =
+                    self.write_high("move_operation_undo", move |archive| archive.undo_move(id))?;
+                self.related_dirty = true;
+                self.refresh()?;
+                self.status = format!("Undone: the message goes back to {folder}");
             },
             "fonts_load" => {
                 if self.font_families.is_empty() {
@@ -2517,7 +2552,7 @@ impl Mail {
                 if !self.collapsed_branches.remove(&(group, id)) {
                     self.collapsed_branches.insert((group, id));
                 }
-                self.checked.clear();
+                self.clear_checked();
                 self.mark_list_dirty();
             },
             "thread_first" | "thread_next" => {
@@ -2703,22 +2738,29 @@ impl Mail {
                 self.status = "Settings saved".into();
             },
             "select" | "related" => {
-                // Related rows have no checkboxes: a click there, or a click
-                // back in the main list, replaces the related Select All.
                 let related = action == "related";
-                if (related || self.related_focus) && !self.checked.is_empty() {
-                    self.checked.clear();
-                    self.mark_list_dirty();
-                    // "Selected N message(s)" no longer describes anything.
-                    self.status.clear();
-                }
-                self.related_focus = related;
+                let shift = message
+                    .get("shift")
+                    .and_then(Data::as_bool)
+                    .unwrap_or(false);
+                let secondary = message
+                    .get("secondary")
+                    .and_then(Data::as_bool)
+                    .unwrap_or(false)
+                    || message.get("cmd").and_then(Data::as_bool).unwrap_or(false);
                 if let Some(id) = message
                     .get("id")
                     .and_then(Data::as_i64)
                     .filter(|id| *id > 0)
                 {
-                    self.select(MessageId(id as u64), action == "select")?;
+                    self.click_message(MessageId(id as u64), related, shift, secondary)?;
+                } else {
+                    let had_checked = !self.checked.is_empty();
+                    if had_checked {
+                        self.clear_checked();
+                        self.status.clear();
+                    }
+                    self.related_focus = related;
                 }
             },
             "move" => {
@@ -3294,7 +3336,12 @@ impl Native for Mail {
                     if self.anchor == Some(selected.summary.id) {
                         self.anchor = None;
                     }
-                    self.checked.remove(&selected.summary.id);
+                    if self.selection_anchor == Some(selected.summary.id) {
+                        self.selection_anchor = None;
+                    }
+                    if self.checked.remove(&selected.summary.id) {
+                        self.mark_selection_dirty();
+                    }
                     self.clear_reader();
                 },
                 Err(error) => self.error = format!("{error:#}"),
