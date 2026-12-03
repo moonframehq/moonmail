@@ -352,11 +352,15 @@ impl Archive {
             transaction.execute_batch("PRAGMA user_version=37;")?;
         }
         if version < 38 {
-            // A move queued by Undo names the finished move it reverses.
+            // A move queued by Undo names the finished move it reverses, and
+            // a transfer keeps the destination UID the server reported, so
+            // Undo moves back that exact copy.
             let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('move_operations') WHERE name='undo_of')", [], |row| row.get(0))?;
             if !exists {
                 transaction.execute_batch(
-                    "ALTER TABLE move_operations ADD COLUMN undo_of INTEGER REFERENCES move_operations(id);",
+                    "ALTER TABLE move_operations ADD COLUMN undo_of INTEGER REFERENCES move_operations(id);
+                     ALTER TABLE move_operations ADD COLUMN destination_epoch INTEGER;
+                     ALTER TABLE move_operations ADD COLUMN destination_uid INTEGER;",
                 )?;
             }
             transaction.execute_batch(

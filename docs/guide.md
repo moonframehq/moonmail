@@ -196,9 +196,11 @@ move finishes or is cancelled. Local demo/import moves apply immediately.
 **Undo** in **Mail operations** reverses a move or a Trash, one at a time or
 checked in bulk. A queued move is cancelled, so nothing reaches the server. A
 finished move queues the reverse move, and the message lists in its old folder
-at once. The server gives the moved copy a new UID, so Undo waits until sync
-has seen the message in its new folder; if it has not yet, run Sync and Undo
-again. Undoing the queued reverse move makes the original undoable again.
+at once. The server gives the moved copy a new UID; Undo moves back exactly
+that copy, using the UID the server reported for the move, or the one copy
+there with identical bytes when the server reported none. It waits until sync
+has seen the copy (run Sync and Undo again) and refuses when several identical
+copies leave it ambiguous. Undoing the queued reverse move makes the original undoable again.
 Copies, failed and uncertain moves have no Undo: the source is intact, or the
 outcome needs checking first. Local moves apply at once and keep no record, and
 the history holds the latest 100 transfers.

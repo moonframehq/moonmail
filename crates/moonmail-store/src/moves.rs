@@ -233,17 +233,20 @@ impl Archive {
         Ok(())
     }
 
-    /// Record copy proof before any source deletion. A crash still recovers as
-    /// unknown; this receipt is diagnostic evidence, never permission to retry.
+    /// Record the destination UID the server reported, before any source
+    /// deletion. A crash still recovers as unknown; this receipt is evidence,
+    /// never permission to retry. Undo uses it to find the exact copy.
     pub fn record_move_copy(&self, id: i64, epoch: u32, uid: u32) -> Result<()> {
         if epoch == 0 || uid == 0 {
             return Err(Error::Invalid("Invalid destination copy receipt"));
         }
         if self.connection.execute(
-            "UPDATE move_operations SET detail=?2 WHERE id=?1 AND state='running'",
+            "UPDATE move_operations SET detail=?2,destination_epoch=?3,destination_uid=?4 WHERE id=?1 AND state='running'",
             params![
                 id,
-                format!("COPY acknowledged destination UIDVALIDITY {epoch}, UID {uid}. ")
+                format!("Server reported destination UIDVALIDITY {epoch}, UID {uid}. "),
+                epoch,
+                uid
             ],
         )? != 1
         {
@@ -287,18 +290,23 @@ impl Archive {
     /// Undo a move from Mail Operations and return the folder the message
     /// goes back to. A queued move is cancelled, so nothing reaches the
     /// server. A finished move queues the reverse move, which the next Sync
-    /// uploads; the message lists in its old folder at once. A plain IMAP
-    /// server gives the moved copy a new UID, which sync records as a new
-    /// local message, so the copy in the destination is found by message,
-    /// then identical bytes, then Message-ID. Until sync has seen it there,
-    /// nothing is queued. Failed, uncertain and copy operations are refused:
-    /// their source is intact or their outcome needs a person to check.
+    /// uploads; the message lists in its old folder at once. Failed,
+    /// uncertain and copy operations are refused: their source is intact or
+    /// their outcome needs a person to check.
+    ///
+    /// The server gives the moved copy a new UID, and a plain IMAP sync
+    /// records it as a new local message, so Undo must find that copy
+    /// without moving a different message: the destination UID the server
+    /// reported; else the same message, where its identity survives a move
+    /// (Gmail, JMAP); else the one copy there with identical bytes. Several
+    /// identical copies are refused, and so is a copy sync has not seen yet.
     pub fn undo_move(&mut self, id: i64) -> Result<String> {
         let transaction = self.connection.transaction()?;
         let operation = transaction
             .query_row(
                 "SELECT o.message_id,o.source_id,o.destination_id,s.name,o.kind,o.state,
-                 EXISTS(SELECT 1 FROM move_operations u WHERE u.undo_of=o.id AND u.state NOT IN ('cancelled','failed'))
+                 EXISTS(SELECT 1 FROM move_operations u WHERE u.undo_of=o.id AND u.state NOT IN ('cancelled','failed')),
+                 o.destination_epoch,o.destination_uid
                  FROM move_operations o JOIN mailboxes s ON s.id=o.source_id WHERE o.id=?1",
                 [id],
                 |row| {
@@ -310,12 +318,15 @@ impl Archive {
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, bool>(6)?,
+                        row.get::<_, Option<u32>>(7)?,
+                        row.get::<_, Option<u32>>(8)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Error::NotFound)?;
-        let (message, source, destination, source_name, kind, state, undone) = operation;
+        let (message, source, destination, source_name, kind, state, undone, epoch, uid) =
+            operation;
         if state == "queued" {
             transaction.execute("UPDATE move_operations SET state='cancelled',detail='Undone before dispatch',finished=unixepoch() WHERE id=?1 AND state='queued'", [id])?;
             transaction.commit()?;
@@ -334,20 +345,7 @@ impl Archive {
         if undone {
             return Err(Error::Invalid("This move is already undone"));
         }
-        let copy: Option<i64> = transaction
-            .query_row(
-                "SELECT m.id FROM messages origin JOIN occurrences o ON o.mailbox_id=?2
-                 JOIN messages m ON m.id=o.message_id AND m.account=origin.account
-                 WHERE origin.id=?1 AND (m.id=origin.id OR m.blob=origin.blob
-                     OR (origin.rfc_id IS NOT NULL AND m.rfc_id=origin.rfc_id))
-                 ORDER BY m.id=origin.id DESC, m.blob=origin.blob DESC, o.uid DESC LIMIT 1",
-                params![message, destination],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let copy = MessageId(copy.ok_or(Error::Invalid(
-            "Moonmail has not seen this message in its new folder yet; Sync, then Undo",
-        ))? as u64);
+        let copy = moved_copy(&transaction, message, destination, epoch.zip(uid))?;
         let train = transaction.query_row(
             "SELECT enabled AND train FROM spamsieve_settings",
             [],
@@ -434,6 +432,50 @@ impl Archive {
     pub fn recover_interrupted_moves(&self) -> Result<()> {
         self.connection.execute("UPDATE move_operations SET state='unknown',detail=detail || 'Interrupted during move. Sync and inspect source/destination before dismissing.',finished=unixepoch() WHERE state='running'", [])?;
         Ok(())
+    }
+}
+
+/// The destination copy of a finished move; see [`Archive::undo_move`].
+fn moved_copy(
+    transaction: &rusqlite::Connection,
+    message: i64,
+    destination: i64,
+    reported: Option<(u32, u32)>,
+) -> Result<MessageId> {
+    const UNSEEN: Error =
+        Error::Invalid("Moonmail has not seen this message in its new folder yet; Sync, then Undo");
+    if let Some((epoch, uid)) = reported {
+        let copy = transaction
+            .query_row(
+                "SELECT message_id FROM occurrences WHERE mailbox_id=?1 AND epoch=?2 AND uid=?3",
+                params![destination, epoch, uid],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        return copy.map(|id| MessageId(id as u64)).ok_or(UNSEEN);
+    }
+    let same: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occurrences WHERE mailbox_id=?1 AND message_id=?2)",
+        params![destination, message],
+        |row| row.get(0),
+    )?;
+    if same {
+        return Ok(MessageId(message as u64));
+    }
+    let mut statement = transaction.prepare(
+        "SELECT m.id FROM messages origin JOIN occurrences o ON o.mailbox_id=?2
+         JOIN messages m ON m.id=o.message_id AND m.account=origin.account AND m.blob=origin.blob
+         WHERE origin.id=?1 LIMIT 2",
+    )?;
+    let copies = statement
+        .query_map(params![message, destination], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match copies[..] {
+        [copy] => Ok(MessageId(copy as u64)),
+        [] => Err(UNSEEN),
+        _ => Err(Error::Invalid(
+            "Several identical copies are in that folder; move the right one back yourself",
+        )),
     }
 }
 
