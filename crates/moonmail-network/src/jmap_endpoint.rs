@@ -59,7 +59,9 @@ impl Client {
                     password: secret.value.clone(),
                 }
             };
-        Ok(Self::discover_with(account.jmap_session(), credential)?)
+        let mut client = Self::discover_with(account.jmap_session(), credential)?;
+        client.write = account.write_access().ok();
+        Ok(client)
     }
 }
 

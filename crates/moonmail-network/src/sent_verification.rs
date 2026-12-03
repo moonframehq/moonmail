@@ -1,7 +1,8 @@
 //! Recover and observe an accepted submission using only IMAP.
 use {
     crate::{
-        Account, Auth, Error, IncomingMail, Keychain, Result, RustImap, Transport, store::SyncStore,
+        Account, Auth, Error, IncomingMail, Keychain, Result, RustImap, Transport, WriteAccess,
+        store::SyncStore,
     },
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MailboxRole},
@@ -38,12 +39,21 @@ fn repair_sent_copy_store(root: &Path, id: i64, store: &mut SyncStore<'_>) -> Re
     if account.transport != Transport::Imap {
         return Err(Error::Invalid("This account uses JMAP; Sync to check Sent"));
     }
+    // Repair may append the Sent copy.
+    let access = account.write_access()?;
     let secret = Auth::new(Keychain).credentials_for(&account)?;
     let mut incoming = RustImap::connect(&account, &secret)?;
     store.write_high("request_sent_verification", move |archive| {
         archive.request_sent_verification(id)
     })?;
-    match check_sent_copy_store(&mut incoming, &account, store, &FileBlobs::new(root), id)? {
+    match check_sent_copy_store(
+        &mut incoming,
+        &access,
+        &account,
+        store,
+        &FileBlobs::new(root),
+        id,
+    )? {
         SentCopyCheck::Verified => Ok(()),
         SentCopyCheck::Filed => Err(Error::Invalid(
             "Server acknowledged filing; the Sent copy is awaiting verification",
@@ -85,12 +95,13 @@ struct Hint {
 /// uncertain APPEND can only be observed, even after a process restart.
 pub fn verify_sent_copy(
     incoming: &mut RustImap,
+    access: &WriteAccess,
     account: &Account,
     archive: &Archive,
     blobs: &FileBlobs,
     id: i64,
 ) -> Result<()> {
-    match check_sent_copy(incoming, account, archive, blobs, id)? {
+    match check_sent_copy(incoming, access, account, archive, blobs, id)? {
         SentCopyCheck::Verified => Ok(()),
         SentCopyCheck::Filed => Err(Error::Invalid(
             "Server acknowledged filing; the Sent copy is awaiting verification",
@@ -105,6 +116,7 @@ pub fn verify_sent_copy(
 /// outcome instead of an error, so Sync can continue with other messages.
 pub fn check_sent_copy(
     incoming: &mut RustImap,
+    access: &WriteAccess,
     account: &Account,
     archive: &Archive,
     blobs: &FileBlobs,
@@ -150,7 +162,7 @@ pub fn check_sent_copy(
         return Err(Error::Invalid("Choose one Sent folder for this account"));
     }
     let message_id = format!("<{mid}>");
-    let before = incoming.session.examine(&folder)?;
+    let before = incoming.examine(&folder)?;
     if find_copy(incoming, &message_id, &before, &Hint::default())? {
         archive.observed_sent_copy(id, &folder)?;
         return Ok(SentCopyCheck::Verified);
@@ -158,6 +170,8 @@ pub fn check_sent_copy(
     if !matches!(item.sent_copy_state.as_str(), "pending" | "verify") {
         return Ok(SentCopyCheck::Absent);
     }
+    // Refuse before claiming, so a mismatched connection records nothing.
+    incoming.writable()?;
     let raw = blobs.get(&item.blob)?;
     if !archive.claim_sent_copy(id, &folder)? {
         return if archive.outbox_item(id)?.sent_copy_state == "verified" {
@@ -168,12 +182,7 @@ pub fn check_sent_copy(
             ))
         };
     }
-    let receipt = match incoming
-        .session
-        .append(&folder, &raw)
-        .flag(imap::types::Flag::Seen)
-        .finish()
-    {
+    let receipt = match incoming.append_seen(access, &folder, &raw) {
         Ok(receipt) => receipt,
         Err(error) => {
             archive.sent_copy_result(
@@ -181,7 +190,7 @@ pub fn check_sent_copy(
                 "unknown",
                 "IMAP filing outcome unknown; check Sent before any further action",
             )?;
-            return Err(error.into());
+            return Err(error);
         },
     };
     archive.sent_copy_result(id, "confirm", "Filed on server; awaiting read-back")?;
@@ -194,7 +203,7 @@ pub fn check_sent_copy(
         },
         from_uid: before.uid_validity.zip(before.uid_next),
     };
-    let after = incoming.session.examine(&folder)?;
+    let after = incoming.examine(&folder)?;
     if !find_copy(incoming, &message_id, &after, &hint)? {
         return Ok(SentCopyCheck::Filed);
     }
@@ -204,6 +213,7 @@ pub fn check_sent_copy(
 
 pub(crate) fn check_sent_copy_store(
     incoming: &mut RustImap,
+    access: &WriteAccess,
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
@@ -248,7 +258,7 @@ pub(crate) fn check_sent_copy_store(
         return Err(Error::Invalid("Choose one Sent folder for this account"));
     }
     let message_id = format!("<{mid}>");
-    let before = incoming.session.examine(&folder)?;
+    let before = incoming.examine(&folder)?;
     if find_copy(incoming, &message_id, &before, &Hint::default())? {
         let folder_owned = folder.clone();
         store.write_high("observed_sent_copy", move |archive| {
@@ -259,6 +269,8 @@ pub(crate) fn check_sent_copy_store(
     if !matches!(item.sent_copy_state.as_str(), "pending" | "verify") {
         return Ok(SentCopyCheck::Absent);
     }
+    // Refuse before claiming, so a mismatched connection records nothing.
+    incoming.writable()?;
     let raw = blobs.get(&item.blob)?;
     let folder_for_claim = folder.clone();
     if !store.write_high("claim_sent_copy", move |archive| {
@@ -272,12 +284,7 @@ pub(crate) fn check_sent_copy_store(
             ))
         };
     }
-    let receipt = match incoming
-        .session
-        .append(&folder, &raw)
-        .flag(imap::types::Flag::Seen)
-        .finish()
-    {
+    let receipt = match incoming.append_seen(access, &folder, &raw) {
         Ok(receipt) => receipt,
         Err(error) => {
             store.write_high("sent_copy_result", move |archive| {
@@ -287,7 +294,7 @@ pub(crate) fn check_sent_copy_store(
                     "IMAP filing outcome unknown; check Sent before any further action",
                 )
             })?;
-            return Err(error.into());
+            return Err(error);
         },
     };
     store.write_high("sent_copy_result", move |archive| {
@@ -302,7 +309,7 @@ pub(crate) fn check_sent_copy_store(
         },
         from_uid: before.uid_validity.zip(before.uid_next),
     };
-    let after = incoming.session.examine(&folder)?;
+    let after = incoming.examine(&folder)?;
     if !find_copy(incoming, &message_id, &after, &hint)? {
         return Ok(SentCopyCheck::Filed);
     }
@@ -321,9 +328,9 @@ fn find_copy(
     mailbox: &imap::types::Mailbox,
     hint: &Hint,
 ) -> Result<bool> {
-    let session = &mut incoming.session;
+    let session = incoming;
     let epoch = mailbox.uid_validity;
-    let searched = match session.uid_search(format!("HEADER Message-ID \"{message_id}\"")) {
+    let searched = match session.uid_search(&format!("HEADER Message-ID \"{message_id}\"")) {
         Ok(uids) => uids,
         // A server may refuse HEADER search; the scan below still applies.
         Err(imap::Error::No(_) | imap::Error::Bad(_)) => Default::default(),
@@ -342,7 +349,7 @@ fn find_copy(
             .collect::<Vec<_>>()
             .join(",");
         exact(
-            &session.uid_fetch(set, HEADER_QUERY)?,
+            &session.uid_fetch(&set, HEADER_QUERY)?,
             message_id,
             0,
             &mut found,
@@ -353,7 +360,7 @@ fn find_copy(
         && epoch == Some(appended_epoch)
     {
         exact(
-            &session.uid_fetch(uid.to_string(), HEADER_QUERY)?,
+            &session.uid_fetch(&uid.to_string(), HEADER_QUERY)?,
             message_id,
             uid,
             &mut found,
@@ -369,7 +376,7 @@ fn find_copy(
                         .is_some_and(|next| next.saturating_sub(from) <= RECENT_SCAN) =>
             {
                 exact(
-                    &session.uid_fetch(format!("{from}:*"), HEADER_QUERY)?,
+                    &session.uid_fetch(&format!("{from}:*"), HEADER_QUERY)?,
                     message_id,
                     from,
                     &mut found,
@@ -378,7 +385,7 @@ fn find_copy(
             _ => {
                 let first = mailbox.exists.saturating_sub(RECENT_SCAN - 1).max(1);
                 exact(
-                    &session.fetch(format!("{first}:*"), HEADER_QUERY)?,
+                    &session.fetch_sequence(&format!("{first}:*"), HEADER_QUERY)?,
                     message_id,
                     0,
                     &mut found,

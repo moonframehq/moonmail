@@ -1,10 +1,11 @@
 use {
-    crate::{CopyOutcome, IncomingMail, MoveOutcome, SyncError, store::SyncStore},
+    crate::{CopyOutcome, MoveOutcome, RemoteChanges, SyncError, WriteAccess, store::SyncStore},
     moonmail_store::MoveOperation,
 };
 
-pub(crate) fn apply_moves<I: IncomingMail>(
+pub(crate) fn apply_moves<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &str,
     store: &mut SyncStore<'_>,
     progress: &mut impl FnMut(String),
@@ -18,7 +19,7 @@ pub(crate) fn apply_moves<I: IncomingMail>(
     let folders = store.reader().mailboxes()?;
     while !batch.is_empty() {
         apply_batch(
-            incoming, account, store, progress, cancelled, &folders, batch,
+            incoming, access, account, store, progress, cancelled, &folders, batch,
         )?;
         crate::sync::check_cancel(cancelled)?;
         batch = store.reader().pending_moves(account)?;
@@ -26,8 +27,11 @@ pub(crate) fn apply_moves<I: IncomingMail>(
     Ok(())
 }
 
-fn apply_batch<I: IncomingMail>(
+// The write permission joins the existing batch context.
+#[allow(clippy::too_many_arguments)]
+fn apply_batch<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &str,
     store: &mut SyncStore<'_>,
     progress: &mut impl FnMut(String),
@@ -125,7 +129,7 @@ fn apply_batch<I: IncomingMail>(
         {
             crate::sync::check_cancel(cancelled)?;
             incoming
-                .flag(flag.uid, &flag.kind, flag.value)
+                .flag(access, flag.uid, &flag.kind, flag.value)
                 .map_err(SyncError::Incoming)?;
             store.write_low("acknowledge_flag", move |archive| {
                 archive.acknowledge_flag(&flag)
@@ -145,7 +149,7 @@ fn apply_batch<I: IncomingMail>(
             continue;
         }
         if operation.kind == "copy" {
-            match incoming.copy_message(operation.uid, &operation.destination) {
+            match incoming.copy_message(access, operation.uid, &operation.destination) {
                 Ok(CopyOutcome::Unsupported) => {
                     store.write_low("finish_move", move |archive| {
                         archive.finish_move(
@@ -175,7 +179,7 @@ fn apply_batch<I: IncomingMail>(
             }
             continue;
         }
-        match incoming.move_message(operation.uid, &operation.destination) {
+        match incoming.move_message(access, operation.uid, &operation.destination) {
             Ok(MoveOutcome::Moved) => {
                 store.write_low("finish_move", move |archive| {
                     archive.finish_move(
@@ -207,7 +211,7 @@ fn apply_batch<I: IncomingMail>(
                     })?;
                     return Err(SyncError::Cancelled);
                 }
-                let result = copy_move(incoming, store, &operation, cancelled);
+                let result = copy_move(incoming, access, store, &operation, cancelled);
                 match result {
                     Ok((state, detail)) => {
                         store.write_low("finish_move", move |archive| {
@@ -240,14 +244,15 @@ fn apply_batch<I: IncomingMail>(
     Ok(())
 }
 
-fn copy_move<I: IncomingMail>(
+fn copy_move<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     store: &mut SyncStore<'_>,
     operation: &MoveOperation,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(&'static str, &'static str), SyncError<I::Error>> {
     let receipt = incoming
-        .copy_for_move(operation.uid, &operation.destination)
+        .copy_for_move(access, operation.uid, &operation.destination)
         .map_err(SyncError::Incoming)?;
     let (epoch, uid) = match receipt {
         CopyOutcome::Unsupported => {
@@ -304,7 +309,7 @@ fn copy_move<I: IncomingMail>(
     if source.exists
         && matches!(
             incoming
-                .remove_copied_source(operation.uid)
+                .remove_copied_source(access, operation.uid)
                 .map_err(SyncError::Incoming)?,
             MoveOutcome::Unsupported
         )

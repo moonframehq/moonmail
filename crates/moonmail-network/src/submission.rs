@@ -1,7 +1,7 @@
 use {
     crate::{
         Account, Error, ExposeSecret, LoginSecret, Provider, Result, SecretString, TlsMode,
-        auth::account_bearer, validate_address,
+        WriteAccess, auth::account_bearer, validate_address,
     },
     moonmail_core::BlobStore,
     moonmail_store::Draft,
@@ -29,8 +29,10 @@ pub enum SubmitError {
 /// is conservatively unknown and must never trigger an automatic retry.
 pub trait Submission {
     type Error: std::error::Error + Send + Sync + 'static;
+    /// Submitting changes the server, so it needs the account's [`WriteAccess`].
     fn submit(
         &mut self,
+        access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
@@ -64,6 +66,7 @@ impl Submission for SmtpSubmission {
     }
     fn submit(
         &mut self,
+        _access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
@@ -76,6 +79,7 @@ impl SmtpSubmission {
     /// Submit once using caller-supplied TLS trust, preserving normal authentication.
     pub fn submit_with_tls(
         &self,
+        _access: &WriteAccess,
         connector: tokio_rustls::TlsConnector,
         sender: &str,
         recipients: &[String],

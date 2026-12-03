@@ -38,6 +38,7 @@ local mail_toolbar = use "mail-toolbar"
 local toolbar_editor = use "toolbar-editor"
 local security_notice = use "security-notice"
 local mail_operations = use "mail-operations"
+local dry_run = use "dry-run"
 local DEFAULT_COLUMNS = { { field = "sender", width = 220, visible = true }, { field = "subject", width = 0, visible = true }, { field = "date", width = 156, visible = true } }
 local COLUMN_LABELS = { sender = "From", subject = "Subject", date = "Date", recipients = "To", spamsieve_score = "SpamSieve Score" }
 local COLUMN_DEFAULTS = { sender = 220, date = 156, recipients = 220, spamsieve_score = 115 }
@@ -467,16 +468,29 @@ local function rail_btn(icon, tip, selected, msg)
 	}
 end
 
+-- The Dry Run screen appears while an account is read-only or its log has entries.
+local function dry_run_visible(mail)
+	if mail.read_only_build or #(mail.dry_runs or {}) > 0 then return true end
+	for _, account in mail.account_details or {} do
+		if account.read_only then return true end
+	end
+	return false
+end
+
 local function mail_activity_bar(pane, mail, total_unread)
-	local active = if pane == "calendars" or pane == "people" or pane == "operations" or pane == "settings" then pane else "mail"
+	local active = if pane == "calendars" or pane == "people" or pane == "operations" or pane == "dry-run" or pane == "settings" then pane else "mail"
+	local items = {
+		{ id = "mail", icon = "mails", tooltip = "Mail", count = total_unread, msg = "mail" },
+		{ id = "calendars", icon = "calendar", tooltip = "Calendars", msg = "calendars" },
+		{ id = "people", icon = "users", tooltip = "Contacts", msg = "people" },
+		{ id = "operations", icon = "list-checks", tooltip = "Mail operations", count = mail.unresolved_operations or 0, msg = "operations" },
+	}
+	if dry_run_visible(mail) then
+		table.insert(items, { id = "dry-run", icon = "bug", tooltip = "Dry run · what read-only accounts held back", count = #(mail.dry_runs or {}), msg = "dry-run" })
+	end
 	return activity_bar {
 		selected = active,
-		items = {
-			{ id = "mail", icon = "mails", tooltip = "Mail", count = total_unread, msg = "mail" },
-			{ id = "calendars", icon = "calendar", tooltip = "Calendars", msg = "calendars" },
-			{ id = "people", icon = "users", tooltip = "Contacts", msg = "people" },
-			{ id = "operations", icon = "list-checks", tooltip = "Mail operations", count = mail.unresolved_operations or 0, msg = "operations" },
-		},
+		items = items,
 		bottom = {
 			{ id = "settings", icon = "settings", tooltip = "Settings", msg = "settings" },
 		},
@@ -951,7 +965,7 @@ return mod {
 		elseif msg == "outbox" then
 			state.pane = "outbox"
 			return state, { { to = "provider:mail", msg = { action = "outbox_open" } } }
-		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "folders" then
+		elseif msg == "mail" or msg == "organize" or msg == "operations" or msg == "dry-run" or msg == "drafts" or msg == "links" or msg == "identities" or msg == "folders" then
 			state.pane = msg
 			return state, { { to = "provider:mail", msg = { action = "partition_close" } } }
 		elseif msg == "lists" then
@@ -1123,6 +1137,7 @@ return mod {
 			elseif msg.msg == "chooser-query" then state.chooser_query = msg.value; state.chooser_index = 1
 			elseif msg.chooser_step then state.chooser_index = math.clamp((state.chooser_index or 1) + msg.chooser_step, 1, math.max(msg.count or 0, 1))
 			elseif msg.ops_select then state.ops_selected = msg.ops_select
+			elseif msg.dry_run_select then state.dry_run_selected = msg.dry_run_select
 			elseif msg.ops_filter then state.ops_filter = msg.ops_filter
 			elseif msg.ops_sort then
 				if (state.ops_sort or "severity") == msg.ops_sort then
@@ -1262,6 +1277,7 @@ return mod {
 		end
 		if outgoing then title = "Outbox"
 		elseif state.pane == "operations" then title = "Mail Operations"
+		elseif state.pane == "dry-run" then title = "Dry Run"
 		elseif state.pane == "drafts" then title = "Drafts"
 		elseif state.pane == "people" then title = "Contacts" end
 		local layout = (mail.preferences or {}).layout or "mail"
@@ -1307,6 +1323,9 @@ return mod {
 				end
 			end
 			table.insert(sidebar, mailbox_row(layout, row_height, "Mail Operations", "list-checks", "muted-foreground", nil, mail.unresolved_operations or 0, state.pane == "operations", "operations"))
+			if dry_run_visible(mail) then
+				table.insert(sidebar, mailbox_row(layout, row_height, "Dry Run", "bug", "muted-foreground", nil, #(mail.dry_runs or {}), state.pane == "dry-run", "dry-run"))
+			end
 			table.insert(sidebar, mailbox_row(layout, row_height, "Move & Folders", "folder-open", "muted-foreground", nil, nil, state.pane == "organize", "organize"))
 			table.insert(sidebar, ui.text { if layout == "mailmate" then "Sources" else "Accounts", class = label_class })
 			local sources = {}
@@ -1398,6 +1417,8 @@ return mod {
 			reader = ui.column { class = "form", grow = true, scroll = true, table.unpack(items) }
 		elseif state.pane == "operations" then
 			reader = mail_operations { mail = mail, state = state, row_height = math.max(24, ROW), layout = layout }
+		elseif state.pane == "dry-run" then
+			reader = dry_run { mail = mail, state = state, row_height = math.max(24, ROW), layout = layout }
 		elseif outgoing then
 			local preview = mail.outbox_reader or {}
 			local item
@@ -1573,6 +1594,7 @@ return mod {
 		if not outgoing then count = scope.total or 0 end
 		local count_label = if outgoing then tostring(count) else scope_number(scope.total, scope.total_more)
 		local count_summary = if state.pane == "operations" then tostring(mail.unresolved_operations or 0) .. " unresolved"
+			elseif state.pane == "dry-run" then tostring(#(mail.dry_runs or {})) .. " held back"
 			elseif outgoing then count_label .. (if count == 1 then " message" else " messages")
 			else count_label .. (if mail.threaded then (if count == 1 then " thread" else " threads") elseif count == 1 then " message" else " messages") .. (if scope_unread > 0 then " · " .. scope_number(scope_unread, scope.unread_more) .. " unread" else "")
 		-- Panes own one inset border each. Split handles still resize, but
@@ -1770,10 +1792,11 @@ return mod {
 				alerts,
 				ui.row { grow = true, gap = "none",
 					ui.column { width = 44, shrink = false, align = "center", class = "rail-compact",
-						rail_btn("mails", "Mail", state.pane ~= "calendars" and state.pane ~= "people" and state.pane ~= "operations" and state.pane ~= "settings", "mail"),
+						rail_btn("mails", "Mail", state.pane ~= "calendars" and state.pane ~= "people" and state.pane ~= "operations" and state.pane ~= "dry-run" and state.pane ~= "settings", "mail"),
 						rail_btn("calendar", "Calendars", state.pane == "calendars", "calendars"),
 						rail_btn("users", "Contacts", state.pane == "people", "people"),
 						rail_btn("list-checks", "Mail operations", state.pane == "operations", "operations"),
+						if dry_run_visible(mail) then rail_btn("bug", "Dry run", state.pane == "dry-run", "dry-run") else nil,
 						ui.spacer {},
 						rail_btn("settings", "Settings · ⌘,", state.pane == "settings", "settings"),
 					},

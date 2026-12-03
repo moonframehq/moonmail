@@ -1,6 +1,6 @@
 use {
     crate::{
-        Submission, SubmissionFailure,
+        Submission, SubmissionFailure, WriteAccess,
         jmap::{Client, JmapError, Result, field},
         jmap_writes::pointer,
     },
@@ -70,6 +70,7 @@ impl Submission for Client {
     }
     fn submit(
         &mut self,
+        access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
@@ -83,8 +84,9 @@ impl Submission for Client {
         let folders = self.method("Mailbox/get", json!({"properties":["id","role"]}))?;
         let drafts = lookup(&folders, "role", "drafts")?;
         let sent = lookup(&folders, "role", "sent")?;
-        let blob = self.upload(raw)?;
-        let imported = self.method(
+        let blob = self.upload(access, raw)?;
+        let imported = self.change(
+            access,
             "Email/import",
             json!({
                 "emails": {
@@ -117,14 +119,12 @@ impl Submission for Client {
                 }
             }
         });
-        let response =
-            self.method("EmailSubmission/set", submission)
-                .map_err(|error| match error {
-                    JmapError::Rejected | JmapError::Unauthorized => {
-                        SubmissionError::Prepare(error)
-                    },
-                    _ => SubmissionError::Unknown(error),
-                })?;
+        let response = self
+            .change(access, "EmailSubmission/set", submission)
+            .map_err(|error| match error {
+                JmapError::Rejected | JmapError::Unauthorized => SubmissionError::Prepare(error),
+                _ => SubmissionError::Unknown(error),
+            })?;
         if response["notCreated"].get("send").is_some() {
             return Err(JmapError::Rejected.into());
         }

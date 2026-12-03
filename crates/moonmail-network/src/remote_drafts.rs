@@ -1,7 +1,7 @@
 use {
     crate::{
-        Account, AddressPattern, DraftAppend, Error, ExpungeOutcome, IncomingMail, Result,
-        SyncError, store::SyncStore, sync::check_cancel,
+        Account, AddressPattern, DraftAppend, Error, ExpungeOutcome, RemoteChanges, Result,
+        SyncError, WriteAccess, store::SyncStore, sync::check_cancel,
     },
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MimeAttachments, MimeParser},
@@ -121,8 +121,9 @@ fn decode(
     Ok(draft)
 }
 
-pub(crate) fn sync<I: IncomingMail>(
+pub(crate) fn sync<I: RemoteChanges>(
     incoming: &mut I,
+    access: Option<&WriteAccess>,
     account: &Account,
     store: &mut SyncStore<'_>,
     blobs: &FileBlobs,
@@ -188,6 +189,10 @@ pub(crate) fn sync<I: IncomingMail>(
     }
     let mut after = 0;
     for _ in 0..100 {
+        // A read-only account imports server drafts but uploads none of its own.
+        let Some(access) = access else {
+            break;
+        };
         check_cancel(cancelled)?;
         let account_owned = account_email.to_owned();
         let dirty = store.write_low("dirty_draft", move |archive| {
@@ -217,7 +222,7 @@ pub(crate) fn sync<I: IncomingMail>(
             continue;
         }
         match incoming
-            .append_draft(folder, &raw)
+            .append_draft(access, folder, &raw)
             .map_err(SyncError::Incoming)?
         {
             DraftAppend::Saved { epoch, uid } => {
@@ -241,8 +246,9 @@ pub(crate) fn sync<I: IncomingMail>(
     Ok(())
 }
 
-pub(crate) fn deletions<I: IncomingMail>(
+pub(crate) fn deletions<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &str,
     store: &mut SyncStore<'_>,
     cancelled: &impl Fn() -> bool,
@@ -259,7 +265,7 @@ pub(crate) fn deletions<I: IncomingMail>(
                 continue;
             }
             let result = incoming
-                .expunge_uid(&op.mailbox, op.epoch, op.uid)
+                .expunge_uid(access, &op.mailbox, op.epoch, op.uid)
                 .map_err(SyncError::Incoming)?;
             let state = match result {
                 ExpungeOutcome::Removed => "done",

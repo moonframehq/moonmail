@@ -7,8 +7,8 @@ use {
     moonmail_mime::StalwartParser,
     moonmail_network::{
         Account, LoginSecret, Provider, RustImap, SmtpSubmission, Submission, SubmissionFailure,
-        SubmitError, TlsMode, prepare_message_with_attachments, synchronize_cancellable,
-        transmit_queued,
+        SubmitError, TlsMode, WriteAccess, prepare_message_with_attachments,
+        synchronize_cancellable, transmit_queued,
     },
     moonmail_store::{Archive, Draft, FileBlobs},
     moonmail_test_maild::{ACCOUNTS, Config, PASSWORD, Server},
@@ -16,6 +16,12 @@ use {
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 
 struct Trusted<'a> {
     smtp: SmtpSubmission,
@@ -26,12 +32,13 @@ impl Submission for Trusted<'_> {
     type Error = SubmitError;
     fn submit(
         &mut self,
+        _access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
     ) -> std::result::Result<(), SubmitError> {
         self.smtp
-            .submit_with_tls(self.tls.clone(), sender, recipients, raw)
+            .submit_with_tls(_access, self.tls.clone(), sender, recipients, raw)
     }
     fn failure(error: &SubmitError) -> SubmissionFailure {
         SmtpSubmission::failure(error)
@@ -192,6 +199,7 @@ fn signed_message_is_delivered_and_saved_unchanged() -> Result {
     archive.prepare_sent_copy(id, true)?;
     transmit_queued(
         &archive,
+        &write()?,
         &alice.email,
         id,
         &blobs,
@@ -205,6 +213,7 @@ fn signed_message_is_delivered_and_saved_unchanged() -> Result {
     )?;
     moonmail_network::save_sent_copy(
         &mut RustImap::connect_with_tls(&alice, &secret(), &imap)?,
+        &write()?,
         &alice,
         &archive,
         &blobs,

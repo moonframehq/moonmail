@@ -358,7 +358,11 @@ impl Mail {
             workers: sync::Workers::default(),
             maildir: None,
             msgvault: None,
-            status: "Local mail, at your pace".into(),
+            status: if moonmail_network::READ_ONLY_BUILD {
+                "Read-only build: nothing changes your mail servers".into()
+            } else {
+                "Local mail, at your pace".into()
+            },
             error: String::new(),
             html_url: String::new(),
             plain_url: String::new(),
@@ -1568,6 +1572,27 @@ impl Mail {
             .into_iter()
             .map(|account| json!({"account":account.account,"importing":account.backfill != 0}))
             .collect::<Vec<_>>());
+        // What read-only accounts held back, newest first.
+        snapshot["dry_runs"] = json!(archive.dry_runs(200)?);
+        snapshot["read_only_build"] = json!(moonmail_network::READ_ONLY_BUILD);
+        // Per read-only account: changes that allowing changes sends, and
+        // Outbox messages that still wait for an explicit Send.
+        let mut held_back = serde_json::Map::new();
+        let mut held_messages = serde_json::Map::new();
+        for account in Account::load_all(&self.root)? {
+            if account.read_only {
+                held_back.insert(
+                    account.email.clone(),
+                    json!(archive.held_back(&account.email)?),
+                );
+                held_messages.insert(
+                    account.email.clone(),
+                    json!(archive.held_messages(&account.email)?),
+                );
+            }
+        }
+        snapshot["held_back"] = json!(held_back);
+        snapshot["held_messages"] = json!(held_messages);
         snapshot["outbox_reader"] = json!(self.outbox_reader);
         snapshot["outbox_previous"] = json!(!self.outbox_history.is_empty());
         snapshot["outbox_show_history"] = json!(self.outbox_show_history);
@@ -2019,6 +2044,10 @@ impl Mail {
             },
             "calendar_mail_accept" => self.accept_mail_invite(&message)?,
             "toggle_scramble" => self.scrambled = !self.scrambled,
+            "dry_run_clear" => {
+                self.write_high("clear_dry_runs", |archive| archive.clear_dry_runs())?;
+                self.status = "Dry-run log cleared".into();
+            },
             "partition_close" => {
                 self.partition_panel = false;
                 self.calendar_slot.with(|cal| cal.active = false);
@@ -2840,10 +2869,9 @@ impl Mail {
             "login" | "account_password" | "account_check" | "oauth_client_import" => {
                 self.handle_account(&action, &message)?
             },
-            "account_update" | "account_offline" | "mailbox_schedule" | "certificate_probe"
-            | "certificate_trust" | "certificate_cancel" | "certificate_forget" => {
-                self.handle_account_settings(&action, &message)?
-            },
+            "account_update" | "account_offline" | "account_read_only" | "mailbox_schedule"
+            | "certificate_probe" | "certificate_trust" | "certificate_cancel"
+            | "certificate_forget" => self.handle_account_settings(&action, &message)?,
             "disconnect" => {
                 let email = text("account");
                 let account =

@@ -100,13 +100,62 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                     idle(wire, shared, &mut session, tag)?;
                 }
             },
-            _ => match execute(&command, &mut session, shared) {
+            _ => match note_and_execute(&command, &mut session, shared) {
                 Ok(response) => wire.send(response)?,
                 Err(Error::Invalid(reason)) => wire.send(format!("{tag} NO {reason}\r\n"))?,
                 Err(error) => return Err(error),
             },
         }
     }
+}
+
+/// Run `command`, first noting it on the tripwire if it could change mail.
+fn note_and_execute(
+    command: &Command<'_>,
+    session: &mut Session,
+    shared: &Shared,
+) -> Result<Vec<u8>> {
+    use imap_codec::imap_types::fetch::{MacroOrMessageDataItemNames, MessageDataItemName};
+    // A body FETCH without PEEK marks the message read on the server.
+    let marks_read = matches!(
+        &command.body,
+        CommandBody::Fetch {
+            macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
+            ..
+        } if items.iter().any(|item| matches!(
+            item,
+            MessageDataItemName::BodyExt { peek: false, .. }
+                | MessageDataItemName::Binary { peek: false, .. }
+                | MessageDataItemName::Rfc822
+                | MessageDataItemName::Rfc822Text
+        ))
+    );
+    let name = if marks_read {
+        "FETCH (marks read)"
+    } else {
+        command.body.name()
+    };
+    if (marks_read
+        || matches!(
+            name,
+            "SELECT"
+                | "APPEND"
+                | "STORE"
+                | "COPY"
+                | "MOVE"
+                | "EXPUNGE"
+                | "CLOSE"
+                | "CREATE"
+                | "DELETE"
+                | "RENAME"
+                | "SUBSCRIBE"
+                | "UNSUBSCRIBE"
+        ))
+        && let Some(account) = &session.account
+    {
+        shared.record_change(account, name);
+    }
+    execute(command, session, shared)
 }
 
 fn idle(wire: &mut Wire, shared: &Shared, session: &mut Session, tag: &str) -> Result {

@@ -161,6 +161,23 @@ impl Mail {
                     "Account is online".into()
                 };
             },
+            "account_read_only" => {
+                account.read_only = message.get("read_only").and_then(Data::as_bool) == Some(true);
+                // Allowing changes sends everything held back; ask first.
+                if !account.read_only {
+                    let held = self.archive()?.held_back(&account.email)?;
+                    anyhow::ensure!(
+                        held == 0 || message.get("confirmed").and_then(Data::as_bool) == Some(true),
+                        "{held} held-back changes would go to the server; confirm Allow Changes to send them"
+                    );
+                }
+                self.status = if account.read_only {
+                    "Account is read-only: it syncs, but sends and changes nothing on the server"
+                        .into()
+                } else {
+                    "Account is writable: queued changes go to the server".into()
+                };
+            },
             "mailbox_schedule" => {
                 let mailbox = text("mailbox");
                 anyhow::ensure!(!mailbox.is_empty(), "Choose a mailbox");
@@ -274,6 +291,59 @@ mod tests {
                 .approve("alice@stal.test", "mail.stal.test", &sha)
                 .is_err(),
             "system-trusted certificates need no exception"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_persists_and_its_dry_run_log_reaches_the_screen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Offline, so no test step starts a network worker.
+        let mut account = other(dir.path())?;
+        account.offline = true;
+        account.save(dir.path())?;
+        let mut mail = Mail::new(dir.path().into(), false);
+        mail.initialize()?;
+        mail.handle(data(
+            json!({"action":"account_read_only","account":"alice@stal.test","read_only":true}),
+        ))?;
+        let saved = Account::load_for(dir.path(), "alice@stal.test")?.context("saved")?;
+        assert!(saved.read_only && saved.write_access().is_err());
+        // A queued folder edit is held back and logged.
+        mail.write_high("test_queue_folder", |archive| {
+            archive.queue_folder_edit(
+                "alice@stal.test",
+                moonmail_store::FolderEdit::Create("Projects".into()),
+            )?;
+            archive.record_dry_run("alice@stal.test")
+        })?;
+        let snapshot = mail.snapshot()?;
+        assert_eq!(snapshot["dry_runs"][0]["command"], "CREATE \"Projects\"");
+        assert_eq!(snapshot["dry_runs"][0]["action"], "Create folder");
+        assert_eq!(snapshot["held_back"]["alice@stal.test"], 1);
+        mail.handle(data(json!({"action":"dry_run_clear"})))?;
+        assert_eq!(mail.snapshot()?["dry_runs"], json!([]));
+        // Clearing the log does not clear the queue: allowing changes would
+        // send it, so it needs confirmation.
+        assert!(
+            mail.handle(data(
+                json!({"action":"account_read_only","account":"alice@stal.test","read_only":false}),
+            ))
+            .is_err()
+        );
+        assert!(
+            Account::load_for(dir.path(), "alice@stal.test")?
+                .context("saved")?
+                .read_only
+        );
+        mail.handle(data(
+            json!({"action":"account_read_only","account":"alice@stal.test","read_only":false,"confirmed":true}),
+        ))?;
+        let saved = Account::load_for(dir.path(), "alice@stal.test")?.context("saved")?;
+        assert!(!saved.read_only);
+        assert_eq!(
+            saved.write_access().is_ok(),
+            !moonmail_network::READ_ONLY_BUILD
         );
         Ok(())
     }

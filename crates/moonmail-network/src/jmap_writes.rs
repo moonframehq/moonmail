@@ -1,5 +1,6 @@
 use {
     crate::{
+        WriteAccess,
         jmap::{Client, JmapError, Result, field},
         store::SyncStore,
     },
@@ -32,48 +33,78 @@ fn check(reply: &Value, field: &str, id: &str) -> Result<()> {
     }
 }
 impl Client {
-    pub fn keyword(&self, id: &str, keyword: &str, enabled: bool) -> Result<()> {
+    pub fn keyword(
+        &self,
+        access: &WriteAccess,
+        id: &str,
+        keyword: &str,
+        enabled: bool,
+    ) -> Result<()> {
         self.patch(
+            access,
             "Email/set",
             id,
             json!({format!("keywords/{}",pointer(keyword)):enabled.then_some(true)}),
         )
     }
-    pub fn transfer(&self, id: &str, source: Option<&str>, destination: &str) -> Result<()> {
+    pub fn transfer(
+        &self,
+        access: &WriteAccess,
+        id: &str,
+        source: Option<&str>,
+        destination: &str,
+    ) -> Result<()> {
         let mut patch = json!({format!("mailboxIds/{}",pointer(destination)):true});
         if let Some(source) = source.filter(|s| *s != destination) {
             patch[format!("mailboxIds/{}", pointer(source))] = Value::Null;
         }
-        self.patch("Email/set", id, patch)
+        self.patch(access, "Email/set", id, patch)
     }
-    fn patch(&self, method: &str, id: &str, patch: Value) -> Result<()> {
+    fn patch(&self, access: &WriteAccess, method: &str, id: &str, patch: Value) -> Result<()> {
         check(
-            &self.method(method, json!({"update":{id:patch}}))?,
+            &self.change(access, method, json!({"update":{id:patch}}))?,
             "updated",
             id,
         )
     }
-    pub fn destroy_email(&self, id: &str) -> Result<()> {
+    pub fn destroy_email(&self, access: &WriteAccess, id: &str) -> Result<()> {
         check(
-            &self.method("Email/set", json!({"destroy":[id]}))?,
+            &self.change(access, "Email/set", json!({"destroy":[id]}))?,
             "destroyed",
             id,
         )
     }
-    pub fn create_mailbox(&self, name: &str, parent: Option<&str>) -> Result<String> {
-        let result = self.method(
+    pub fn create_mailbox(
+        &self,
+        access: &WriteAccess,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<String> {
+        let result = self.change(
+            access,
             "Mailbox/set",
             json!({"create":{"new":{"name":name,"parentId":parent}}}),
         )?;
         check(&result, "created", "new")?;
         Ok(field(&result["created"]["new"], "id")?.into())
     }
-    pub fn rename_mailbox(&self, id: &str, name: &str, parent: Option<&str>) -> Result<()> {
-        self.patch("Mailbox/set", id, json!({"name":name,"parentId":parent}))
+    pub fn rename_mailbox(
+        &self,
+        access: &WriteAccess,
+        id: &str,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        self.patch(
+            access,
+            "Mailbox/set",
+            id,
+            json!({"name":name,"parentId":parent}),
+        )
     }
-    pub fn delete_mailbox(&self, id: &str) -> Result<()> {
+    pub fn delete_mailbox(&self, access: &WriteAccess, id: &str) -> Result<()> {
         check(
-            &self.method("Mailbox/set", json!({"destroy":[id]}))?,
+            &self.change(access, "Mailbox/set", json!({"destroy":[id]}))?,
             "destroyed",
             id,
         )
@@ -83,6 +114,7 @@ impl Client {
 impl Client {
     fn flush_flags(
         &self,
+        access: &WriteAccess,
         account: &str,
         store: &mut SyncStore<'_>,
         boundary: &impl Fn() -> crate::Result<()>,
@@ -100,7 +132,7 @@ impl Client {
                 let patch = updates.entry(&flag.remote).or_insert_with(|| json!({}));
                 patch[format!("keywords/${}", flag.kind)] = json!(flag.value.then_some(true));
             }
-            let reply = self.method("Email/set", json!({"update":updates}))?;
+            let reply = self.change(access, "Email/set", json!({"update":updates}))?;
             let mut accepted = Vec::new();
             let mut failure = None;
             for flag in flags {
@@ -123,6 +155,7 @@ impl Client {
 
     pub(crate) fn flush_edits(
         &self,
+        access: &WriteAccess,
         account: &str,
         store: &mut SyncStore<'_>,
         stop: &impl Fn() -> bool,
@@ -134,7 +167,7 @@ impl Client {
                 Ok(())
             }
         };
-        self.flush_flags(account, store, &boundary)?;
+        self.flush_flags(access, account, store, &boundary)?;
         let mut after = 0;
         loop {
             let ops = store.reader().keyword_operations(account, after)?;
@@ -155,6 +188,7 @@ impl Client {
                     continue;
                 }
                 let result = self.keyword(
+                    access,
                     &store.reader().jmap_remote(account, op.uid)?,
                     &op.keyword,
                     op.value,
@@ -220,7 +254,7 @@ impl Client {
             let args = json!({"ifInState":field(&data,"state")?,"update":{&email:patch}});
             if store.write_low("claim_move", move |archive| archive.claim_move(op_id))? {
                 let outcome = self
-                    .method("Email/set", args)
+                    .change(access, "Email/set", args)
                     .and_then(|reply| check(&reply, "updated", &email));
                 let (state, detail) = operation_result(&outcome);
                 store.write_low("finish_move", move |archive| {
@@ -286,7 +320,7 @@ impl Client {
                 archive.claim_folder_edit(op_id)
             })? {
                 let outcome = self
-                    .method("Mailbox/set", args)
+                    .change(access, "Mailbox/set", args)
                     .and_then(|reply| check(&reply, key, id));
                 let (state, detail) = operation_result(&outcome);
                 store.write_low("finish_folder_edit", move |archive| {

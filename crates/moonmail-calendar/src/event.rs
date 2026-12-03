@@ -1,6 +1,7 @@
 use {
     crate::Error,
     chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc},
+    moonmail_network::WriteAccess,
     serde::{Deserialize, Serialize},
 };
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +155,17 @@ pub trait CalendarApi {
     type Error: std::error::Error + Send + Sync + 'static;
     fn calendars(&self) -> Result<Vec<Calendar>, Self::Error>;
     fn events(&self, calendar: &Calendar, window: &Window) -> Result<Vec<Event>, Self::Error>;
-    fn invite(&self, calendar: &Calendar, invite: &Invitation) -> Result<(), Self::Error>;
-    fn accept(&self, calendar: &Calendar, event: &Event) -> Result<(), Self::Error>;
+    /// Changing a calendar needs the account's permission to change its server.
+    fn invite(
+        &self,
+        access: &WriteAccess,
+        calendar: &Calendar,
+        invite: &Invitation,
+    ) -> Result<(), Self::Error>;
+    fn accept(
+        &self,
+        access: &WriteAccess,
+        calendar: &Calendar,
+        event: &Event,
+    ) -> Result<(), Self::Error>;
 }

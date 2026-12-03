@@ -60,6 +60,7 @@ impl Mail {
         // Reconnecting keeps what Internet Accounts set without signing in again.
         if let Some(previous) = Account::load_for(&self.root, &email)? {
             account.offline = previous.offline;
+            account.read_only = previous.read_only;
             account.mailbox_schedules = previous.mailbox_schedules;
             if message
                 .get("config")

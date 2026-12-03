@@ -1,8 +1,8 @@
 use {
     moonmail_core::{BlobStore, MailQuery, MailRepository, MailboxRole},
     moonmail_network::{
-        Account, CopyOutcome, IncomingMail, MoveOutcome, Presence, RemoteFolder, RemoteMessage,
-        RemoteSnapshot, synchronize,
+        Account, CopyOutcome, IncomingMail, MoveOutcome, Presence, RemoteChanges, RemoteFolder,
+        RemoteMessage, RemoteSnapshot, WriteAccess, synchronize,
     },
     moonmail_store::{Archive, FileBlobs, MoveTarget},
     std::{collections::BTreeMap, io},
@@ -55,6 +55,7 @@ impl Server {
 
 impl IncomingMail for Server {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
         Ok(self
             .folders
@@ -73,6 +74,7 @@ impl IncomingMail for Server {
             })
             .collect())
     }
+
     fn snapshot(&mut self, name: &str) -> io::Result<RemoteSnapshot> {
         if self.fail_select {
             return Err(io::Error::other("connection lost before dispatch"));
@@ -99,17 +101,38 @@ impl IncomingMail for Server {
             messages,
         })
     }
+
     fn fetch(&mut self, _: u32) -> io::Result<Option<Vec<u8>>> {
         if self.selected == "Conserves" && self.fallback == "different_bytes" {
             return Ok(Some(b"From: sender@example.org\r\nSubject: Different destination\r\n\r\nDifferent synthetic bytes".to_vec()));
         }
         Ok(Some(b"From: sender@example.org\r\nTo: me@example.org\r\nSubject: Synthetic move\r\nMessage-ID: <move@example.org>\r\n\r\nImmutable synthetic body".to_vec()))
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+
+    fn find_message_id(&mut self, folder: &str, message_id: &str) -> io::Result<Presence> {
+        self.searches += 1;
+        Ok(
+            if message_id == "move@example.org" && self.filed_elsewhere == Some(folder) {
+                Presence::Found
+            } else {
+                Presence::Missing
+            },
+        )
+    }
+}
+
+impl RemoteChanges for Server {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         self.flags += 1;
         Ok(())
     }
-    fn move_message(&mut self, uid: u32, destination: &str) -> io::Result<MoveOutcome> {
+
+    fn move_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<MoveOutcome> {
         if !self.supported {
             return Ok(MoveOutcome::Unsupported);
         }
@@ -131,7 +154,12 @@ impl IncomingMail for Server {
         Ok(MoveOutcome::Moved)
     }
 
-    fn copy_for_move(&mut self, uid: u32, destination: &str) -> io::Result<CopyOutcome> {
+    fn copy_for_move(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<CopyOutcome> {
         if self.fallback == "unsupported" {
             return Ok(CopyOutcome::Unsupported);
         }
@@ -157,22 +185,16 @@ impl IncomingMail for Server {
         })
     }
 
-    fn copy_message(&mut self, uid: u32, destination: &str) -> io::Result<CopyOutcome> {
-        self.copy_for_move(uid, destination)
+    fn copy_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<CopyOutcome> {
+        self.copy_for_move(_access, uid, destination)
     }
 
-    fn find_message_id(&mut self, folder: &str, message_id: &str) -> io::Result<Presence> {
-        self.searches += 1;
-        Ok(
-            if message_id == "move@example.org" && self.filed_elsewhere == Some(folder) {
-                Presence::Found
-            } else {
-                Presence::Missing
-            },
-        )
-    }
-
-    fn remove_copied_source(&mut self, uid: u32) -> io::Result<MoveOutcome> {
+    fn remove_copied_source(&mut self, _access: &WriteAccess, uid: u32) -> io::Result<MoveOutcome> {
         if self.fallback == "no_remove" {
             return Ok(MoveOutcome::Unsupported);
         }

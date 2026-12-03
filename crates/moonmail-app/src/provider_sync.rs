@@ -222,7 +222,14 @@ impl Workers {
     pub fn details(&self) -> Vec<String> {
         self.accounts
             .values()
-            .map(|c| format!("{} · {}", c.account.email, c.label()))
+            .map(|c| {
+                let mode = if c.account.read_only {
+                    " · Read-only"
+                } else {
+                    ""
+                };
+                format!("{} · {}{mode}", c.account.email, c.label())
+            })
             .chain(
                 self.offline
                     .iter()

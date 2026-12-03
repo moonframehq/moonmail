@@ -49,5 +49,9 @@ moonmail-crypto.workspace     = true
 moonmail-test-maild.workspace = true
 rusqlite.workspace            = true
 
+[features]
+# No account can change its server: see `WriteAccess`.
+read-only = []
+
 [lints]
 workspace = true

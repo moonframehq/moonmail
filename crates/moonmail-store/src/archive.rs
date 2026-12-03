@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -367,6 +367,10 @@ impl Archive {
                 "CREATE INDEX IF NOT EXISTS move_undo ON move_operations(undo_of) WHERE undo_of IS NOT NULL;
                  PRAGMA user_version=38;",
             )?;
+        }
+        if version < 39 {
+            // The read-only dry-run log.
+            transaction.execute_batch(include_str!("dry_run.sql"))?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;

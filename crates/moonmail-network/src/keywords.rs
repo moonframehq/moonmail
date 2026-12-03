@@ -1,7 +1,8 @@
-use crate::{IncomingMail, KeywordOutcome, SyncError, store::SyncStore};
+use crate::{KeywordOutcome, RemoteChanges, SyncError, WriteAccess, store::SyncStore};
 
-pub(crate) fn apply<I: IncomingMail>(
+pub(crate) fn apply<I: RemoteChanges>(
     incoming: &mut I,
+    access: &WriteAccess,
     account: &str,
     store: &mut SyncStore<'_>,
     progress: &mut impl FnMut(String),
@@ -28,9 +29,9 @@ pub(crate) fn apply<I: IncomingMail>(
             }
             crate::sync::check_cancel(cancelled)?;
             let outcome = if op.gmail {
-                incoming.gmail_label(&op.mailbox, op.epoch, op.uid, &op.keyword, op.value)
+                incoming.gmail_label(access, &op.mailbox, op.epoch, op.uid, &op.keyword, op.value)
             } else {
-                incoming.keyword(&op.mailbox, op.epoch, op.uid, &op.keyword, op.value)
+                incoming.keyword(access, &op.mailbox, op.epoch, op.uid, &op.keyword, op.value)
             };
             let op_id = op.id;
             match outcome.map_err(SyncError::Incoming)? {

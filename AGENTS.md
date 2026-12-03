@@ -40,6 +40,14 @@ local archive, MIME/search adapters, Fastmail workers, and comparison harness.
 - Avoid a universal storage trait. Authoritative metadata transactions differ
   from rebuildable search projections. Preserve atomic metadata/checkpoint writes;
   use a transactional change log for a separately committed search engine.
+- Every server write takes `&WriteAccess` (`RemoteChanges`, JMAP `change`/`upload`,
+  `Submission`, `CalendarApi::invite`/`accept`, one-click unsubscribe); only
+  `Account::write_access` makes one, read-only accounts get none, and the
+  `read-only` feature makes it uninhabited. The raw IMAP session and JMAP
+  `send` stay private to their adapters: a new write goes behind the token,
+  never around it. Read-only paths log held-back changes with
+  `Archive::record_dry_run`; `moonmail-test-maild`'s `Server::changes` is the
+  tripwire for tests.
 - Blocking IMAP/SQLite belongs on connection-owning workers, never the UI thread
   or an async executor thread. Generics do not change that execution requirement.
 

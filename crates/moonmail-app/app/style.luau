@@ -267,6 +267,7 @@ return style {
 		[".ops-notice-ok"] = { background = "#30a46c22", color = "#30a46c" },
 		[".ops-notice-muted"] = { background = "muted", color = "muted-foreground" },
 		[".ops-inspector-body"] = { padding = { 12, 14 }, gap = 12 },
+		[".dry-run-command"] = { font = "mono" },
 		[".ops-inspector-meta"] = { padding = { 10, 0, 0, 0 }, border = "top", border_color = "foreground/10" },
 		[".error"] = { padding = 8, background = "#8f39291a", color = "#ba5742" },
 		[".form"] = { padding = 20, gap = 12 },

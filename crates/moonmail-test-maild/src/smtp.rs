@@ -71,6 +71,9 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                 }
             },
             Request::Mail { from } if wire.encrypted && greeted && account.is_some() => {
+                if let Some(account) = &account {
+                    shared.record_change(account, "SMTP MAIL");
+                }
                 sender = None;
                 recipients.clear();
                 if account.as_deref() == Some(from.address.as_ref()) {

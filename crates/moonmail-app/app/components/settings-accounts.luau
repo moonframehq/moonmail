@@ -52,7 +52,10 @@ return component {
 			local provider = find_provider(account.provider)
 			local title = if account.label and account.label ~= "" then account.label else provider.name
 			local sender = if account.name and account.name ~= "" then account.name .. " <" .. account.email .. ">" else account.email
+			local held = (mail.held_back or {})[account.email] or 0
+			local waiting = (mail.held_messages or {})[account.email] or 0
 			local usage = if account.offline then "Offline · no sync or sending" elseif account.email == mail.account then "Default for new messages" else "Available in the From menu"
+			if (account.read_only or mail.read_only_build) and not account.offline then usage = "Read-only · syncs, never sends or changes the server · " .. usage end
 			if account.address_pattern and account.address_pattern ~= "" then usage = usage .. " · Pattern " .. account.address_pattern end
 			table.insert(accounts, ui.row { class = "mm-account-row", align = "center",
 				badge(provider.icon, if account.offline then "#8b929b" else provider.color), ui.column { grow = true, gap = "small", ui.text { title, weight = "semibold" }, ui.text { sender, tone = "muted" }, ui.text { usage, tone = "muted", size = "small" } },
@@ -89,9 +92,24 @@ return component {
 					ui.text { "Replies to matching addresses use the recipient address in From.", tone = "muted", size = "small" },
 					ui.row { justify = "end", gap = "small",
 						btn { label = if account.offline then "Take Online" else "Take Offline", msg = { action = "account_offline", account = account.email, offline = not account.offline }, to = "provider:mail", disabled = busy },
+						if account.read_only and held > 0 then
+							btn { label = "Allow Changes…", msg = { confirm_allow = account.email }, to = "settings", disabled = busy or mail.read_only_build }
+						else
+							btn { label = if account.read_only then "Allow Changes" else "Make Read-Only", msg = { action = "account_read_only", account = account.email, read_only = not account.read_only }, to = "provider:mail", disabled = busy or mail.read_only_build, tooltip = if mail.read_only_build then "This read-only build never changes a server" else nil },
 						btn { label = "Save", variant = "primary", msg = { action = "account_update", account = account.email, name = state.details_name or "", label = state.details_label or "", address_pattern = state.details_address_pattern or "" }, to = "provider:mail", disabled = busy },
 					},
 					ui.text { "Offline keeps this account’s local mail and drafts but stops its sync, IDLE and sending until you take it online.", tone = "muted", size = "small" },
+					if account.read_only and held > 0 and state.confirm_allow == account.email then
+						ui.column { gap = "small", class = "mm-account-details",
+							ui.text { tostring(held) .. (if held == 1 then " change" else " changes") .. " held back while read-only will go to the server on the next Sync: flags, tags, moves, deletions, folder edits, drafts and Sent copies. The Dry Run screen lists them.", weight = "medium" },
+							if waiting > 0 then ui.text { tostring(waiting) .. (if waiting == 1 then " message stays" else " messages stay") .. " in the Outbox; nothing is sent until you send it from there.", size = "small", tone = "muted" } else nil,
+							ui.row { justify = "end", gap = "small",
+								btn { label = "Cancel", variant = "ghost", msg = { confirm_allow = "" }, to = "settings" },
+								btn { label = "Allow and Send " .. tostring(held), variant = "danger", msg = { action = "account_read_only", account = account.email, read_only = false, confirmed = true }, to = "provider:mail", disabled = busy },
+							},
+						}
+					else nil,
+					ui.text { "Read-only keeps syncing new mail but never sends, flags, moves, deletes or uploads anything on the server. Your changes stay queued in Mail Operations and go out when you allow changes.", tone = "muted", size = "small" },
 					if #pins > 0 then ui.column { gap = "small", table.unpack(pins) } else nil,
 				})
 			end

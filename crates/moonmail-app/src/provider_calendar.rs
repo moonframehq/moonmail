@@ -11,7 +11,7 @@ use {
     },
     moonmail_network::{
         Account, Auth, CredentialStore, ExposeSecret, Keychain, Provider, SecretString,
-        calendar_key,
+        WriteAccess, calendar_key,
     },
     serde::{Deserialize, Serialize},
     std::{
@@ -152,8 +152,9 @@ fn build_view(
 enum Operation {
     Load,
     Connect(String),
-    Invite(Invitation),
-    Accept(Event),
+    /// Changes carry the account's permission to change its server.
+    Invite(WriteAccess, Invitation),
+    Accept(WriteAccess, Event),
 }
 
 struct RemoteCacheUpdate {
@@ -175,7 +176,7 @@ fn load_remote(
 ) -> Result<(View, RemoteCacheUpdate)> {
     let fetch_range = match op {
         Operation::Load | Operation::Connect(_) => remote_fetch_range(anchor, mode)?,
-        Operation::Invite(_) | Operation::Accept(_) => display_range(anchor, mode)?,
+        Operation::Invite(..) | Operation::Accept(..) => display_range(anchor, mode)?,
     };
     let (calendars, selected) = if let Some((calendars, selected)) = known {
         (calendars, Some(selected))
@@ -197,11 +198,11 @@ fn load_remote(
     };
     let mut cached = Vec::new();
     if let Some(c) = &selected {
-        let changed = matches!(op, Operation::Invite(_) | Operation::Accept(_));
+        let changed = matches!(op, Operation::Invite(..) | Operation::Accept(..));
         match op {
             Operation::Load | Operation::Connect(_) => {},
-            Operation::Invite(i) => api.invite(c, &i)?,
-            Operation::Accept(e) => api.accept(c, &e)?,
+            Operation::Invite(access, i) => api.invite(&access, c, &i)?,
+            Operation::Accept(access, e) => api.accept(&access, c, &e)?,
         }
         let fetched = api.events(c, &fetch_range).with_context(|| {
             if changed {
@@ -898,8 +899,12 @@ impl CalendarState {
                             && v.layout.mode == mode
                     })
                     .context("Refresh the calendar first")?;
+                let access = account
+                    .write_access()
+                    .context("This account is read-only; calendars are not changed")?;
                 if action == "calendar_accept" {
                     Operation::Accept(
+                        access,
                         view.events
                             .iter()
                             .find(|e| e.id == text("event") && e.etag == text("etag") && e.pending)
@@ -916,13 +921,16 @@ impl CalendarState {
                         view.invitation_id == text("invitation_id"),
                         "Reopen the invitation form"
                     );
-                    Operation::Invite(Invitation::new(
-                        uuid::Uuid::parse_str(&view.invitation_id)?,
-                        text("title"),
-                        text("guest"),
-                        parse(text("start"))?,
-                        parse(text("end"))?,
-                    )?)
+                    Operation::Invite(
+                        access,
+                        Invitation::new(
+                            uuid::Uuid::parse_str(&view.invitation_id)?,
+                            text("title"),
+                            text("guest"),
+                            parse(text("start"))?,
+                            parse(text("end"))?,
+                        )?,
+                    )
                 }
             },
             "calendar_connect" => Operation::Connect(text("endpoint").to_owned()),
@@ -1635,7 +1643,11 @@ mod tests {
             "2026-12-02T10:00:00Z".parse()?,
             "2026-12-02T11:00:00Z".parse()?,
         )?;
-        alice.invite(&work, &invitation)?;
+        alice.invite(
+            &Account::fastmail("writer@example.org")?.write_access()?,
+            &work,
+            &invitation,
+        )?;
         mail.handle(data(json!({"action":"partition_close"})))?;
         due(&mut mail)?;
         assert!(mail.calendar_slot.with(|cal| cal.remote.job.is_none()));

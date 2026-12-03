@@ -77,12 +77,21 @@ pub(crate) struct Shared {
     next: AtomicU64,
     pub idle_started: AtomicU64,
     pub idle_done: AtomicU64,
+    /// Every command that could change mail, as `account COMMAND`, in order.
+    changes: Mutex<Vec<String>>,
 }
 impl Shared {
     pub fn store(&self) -> Result<MutexGuard<'_, Store>> {
         self.store
             .lock()
             .map_err(|_| Error::Invalid("Fixture state lock poisoned"))
+    }
+    /// Note a command that could change mail. SELECT counts too: a read-only
+    /// client opens mailboxes with EXAMINE.
+    pub fn record_change(&self, account: &str, command: &str) {
+        if let Ok(mut changes) = self.changes.lock() {
+            changes.push(format!("{account} {command}"));
+        }
     }
 }
 
@@ -96,6 +105,17 @@ pub struct Server {
 }
 
 impl Server {
+    /// A tripwire: every command clients sent that could change mail, as
+    /// `account COMMAND` (SELECT, APPEND, STORE, COPY, MOVE, EXPUNGE, CLOSE,
+    /// CREATE, DELETE, RENAME, (UN)SUBSCRIBE, a body FETCH without PEEK, and
+    /// SMTP `MAIL`), in order.
+    pub fn changes(&self) -> Vec<String> {
+        self.shared
+            .changes
+            .lock()
+            .map(|changes| changes.clone())
+            .unwrap_or_default()
+    }
     /// Counts of accepted IDLE commands and clean DONE completions.
     pub fn idle_counts(&self) -> (u64, u64) {
         (
@@ -164,6 +184,7 @@ impl Server {
                 next: AtomicU64::new(1),
                 idle_started: AtomicU64::default(),
                 idle_done: AtomicU64::default(),
+                changes: Mutex::default(),
             }),
             listeners: Vec::new(),
         };

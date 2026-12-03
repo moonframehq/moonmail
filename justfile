@@ -7,6 +7,16 @@ default:
 run *args:
     scripts/run-gui.sh {{args}}
 
+# A read-only build for prototyping: it syncs, but never sends, flags, moves,
+# deletes or uploads anything, never changes calendars, and keeps its own
+# archive in ~/Library/Application Support/moonmail-read-only (seeded once with
+# your account settings, never mail). See "Read-only builds" in docs/guide.md.
+run-read-only *args:
+    MOONMAIL_FEATURES=read-only scripts/run-gui.sh {{args}}
+
+build-read-only:
+    cargo build --locked -p moonmail-app --release --features read-only
+
 # `just run` with account and Keychain debug logs in target/moonmail-debug.log.
 debug *args:
     RUST_LOG=error,moonframe=info,moonmail=debug MOONMAIL_RUN_LOG=target/moonmail-debug.log scripts/run-gui.sh {{args}}
@@ -113,6 +123,8 @@ format-check:
 ci: format-check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace
+    cargo clippy --locked -p moonmail-app --all-targets --features read-only -- -D warnings
+    cargo test --locked -p moonmail-network -p moonmail-calendar --lib --features read-only
 
 bench *args:
     cargo bench --locked -p moonmail-bench --bench backends -- {{args}}

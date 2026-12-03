@@ -6,6 +6,7 @@ mod correspondents;
 mod counts;
 mod demo;
 mod drafts;
+mod dry_run;
 mod encrypted_search;
 pub use encrypted_search::MAX_ENCRYPTED_SEARCH_MESSAGES;
 mod error;
@@ -62,6 +63,7 @@ pub use {
         Draft, DraftAttachment, DraftCursor, DraftPage, DraftSummary, MAX_ATTACHMENT_BYTES,
         MAX_DRAFT_ATTACHMENTS, RedirectSource,
     },
+    dry_run::DryRun,
     error::{Error, IngestError, Result, SearchError},
     expunge::{DeletionTarget, RemoteOperation},
     folder_operations::{FolderEdit, FolderMember, FolderOperation, FolderOperationSummary},

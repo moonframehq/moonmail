@@ -1,7 +1,7 @@
 use {
     crate::{
-        Account, Auth, Error, IncomingMail, InventoryBatch, Keychain, Result, RustImap, ScanError,
-        ScanOutcome, mailbox_schedule::Pass, store::SyncStore,
+        Account, Auth, Error, IncomingMail, InventoryBatch, Keychain, RemoteChanges, Result,
+        RustImap, ScanError, ScanOutcome, mailbox_schedule::Pass, store::SyncStore,
     },
     moonmail_mime::StalwartParser,
     moonmail_store::{Archive, FileBlobs, IncomingMessage, StoredMime, SyncFlags, SyncMessage},
@@ -40,7 +40,7 @@ pub enum SyncError<E: std::error::Error + 'static> {
     ),
 }
 
-pub fn synchronize<I: IncomingMail>(
+pub fn synchronize<I: RemoteChanges>(
     incoming: &mut I,
     account: &Account,
     archive: &mut Archive,
@@ -63,7 +63,7 @@ pub(crate) fn check_cancel<E: std::error::Error + 'static>(
 /// Cancellation is checked between blocking commands, never between a remote
 /// mutation and recording its outcome. Successful durable work remains resumable.
 /// An in-flight command (or credential acquisition) must return before stopping.
-pub fn synchronize_cancellable<I: IncomingMail>(
+pub fn synchronize_cancellable<I: RemoteChanges>(
     incoming: &mut I,
     account: &Account,
     archive: &mut Archive,
@@ -106,7 +106,7 @@ fn folder_rank(folder: &crate::RemoteFolder, focused: Option<&str>) -> u8 {
 // The schedule pass joins the existing closures; grouping them would reshape
 // every caller of this internal helper.
 #[allow(clippy::too_many_arguments)]
-fn synchronize_prioritized<I: IncomingMail>(
+fn synchronize_prioritized<I: RemoteChanges>(
     incoming: &mut I,
     account: &Account,
     store: &mut SyncStore<'_>,
@@ -123,36 +123,60 @@ fn synchronize_prioritized<I: IncomingMail>(
     check_cancel(&cancelled)?;
     let gmail = incoming.supports_gmail() || account.provider == crate::Provider::Google;
     publish_folders(store, &account.email, gmail, &folders)?;
-    if crate::folder_operations::apply(
-        incoming,
-        &account.email,
-        &folders,
-        store,
-        &mut progress,
-        &cancelled,
-    )? {
-        check_cancel(&cancelled)?;
-        folders = incoming.folders().map_err(SyncError::Incoming)?;
-        check_cancel(&cancelled)?;
-        publish_folders(store, &account.email, gmail, &folders)?;
-    }
-    crate::keywords::apply(incoming, &account.email, store, &mut progress, &cancelled)?;
-    crate::moves::apply_moves(incoming, &account.email, store, &mut progress, &cancelled)?;
-    // Flush durable writes before downloading any bodies. Probe the exact UID
-    // and its epoch on the selected mailbox before issuing STORE.
-    for operation in store.reader().pending_flags(&account.email)? {
-        check_cancel(&cancelled)?;
-        let source = incoming
-            .select_uid(&operation.mailbox, operation.uid)
-            .map_err(SyncError::Incoming)?;
-        if source.epoch == operation.epoch && source.exists {
-            incoming
-                .flag(operation.uid, &operation.kind, operation.value)
-                .map_err(SyncError::Incoming)?;
+    // Only a writable account sends what is queued: folder edits, keywords,
+    // moves, flags and draft deletions. A read-only account has no
+    // WriteAccess, so none of these can run; it keeps them queued and
+    // records what it would have sent.
+    let access = account.write_access().ok();
+    if let Some(access) = &access {
+        if crate::folder_operations::apply(
+            incoming,
+            access,
+            &account.email,
+            &folders,
+            store,
+            &mut progress,
+            &cancelled,
+        )? {
+            check_cancel(&cancelled)?;
+            folders = incoming.folders().map_err(SyncError::Incoming)?;
+            check_cancel(&cancelled)?;
+            publish_folders(store, &account.email, gmail, &folders)?;
         }
-        store.write_low("acknowledge_flag", move |archive| {
-            archive.acknowledge_flag(&operation)
-        })?;
+        crate::keywords::apply(
+            incoming,
+            access,
+            &account.email,
+            store,
+            &mut progress,
+            &cancelled,
+        )?;
+        crate::moves::apply_moves(
+            incoming,
+            access,
+            &account.email,
+            store,
+            &mut progress,
+            &cancelled,
+        )?;
+        // Flush durable writes before downloading any bodies. Probe the exact UID
+        // and its epoch on the selected mailbox before issuing STORE.
+        for operation in store.reader().pending_flags(&account.email)? {
+            check_cancel(&cancelled)?;
+            let source = incoming
+                .select_uid(&operation.mailbox, operation.uid)
+                .map_err(SyncError::Incoming)?;
+            if source.epoch == operation.epoch && source.exists {
+                incoming
+                    .flag(access, operation.uid, &operation.kind, operation.value)
+                    .map_err(SyncError::Incoming)?;
+            }
+            store.write_low("acknowledge_flag", move |archive| {
+                archive.acknowledge_flag(&operation)
+            })?;
+        }
+    } else {
+        crate::dry_run::record(store, &account.email)?;
     }
     // Yield inventory to writes only after finishing in-flight transfers.
     let cancelled = || cancelled() || writes_waiting();
@@ -169,7 +193,9 @@ fn synchronize_prioritized<I: IncomingMail>(
     let initial_focus = focused().map(|(_, name)| name);
     folders.sort_by_key(|folder| folder_rank(folder, initial_focus.as_deref()));
     let mut inbox_to_watch = None;
-    crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+    if let Some(access) = &access {
+        crate::remote_drafts::deletions(incoming, access, &account.email, store, &cancelled)?;
+    }
     let mut enabled = Vec::new();
     let mut stage1 = VecDeque::new();
     for folder in folders {
@@ -271,6 +297,7 @@ fn synchronize_prioritized<I: IncomingMail>(
                     if drafts == Some(mailbox) {
                         match crate::remote_drafts::sync(
                             incoming,
+                            access.as_ref(),
                             account,
                             store,
                             blobs,
@@ -280,12 +307,15 @@ fn synchronize_prioritized<I: IncomingMail>(
                             Err(e @ SyncError::Draft(_)) => draft_error = Some(e),
                             other => other?,
                         }
-                        crate::remote_drafts::deletions(
-                            incoming,
-                            &account.email,
-                            store,
-                            &cancelled,
-                        )?;
+                        if let Some(access) = &access {
+                            crate::remote_drafts::deletions(
+                                incoming,
+                                access,
+                                &account.email,
+                                store,
+                                &cancelled,
+                            )?;
+                        }
                     }
                 }
             },
@@ -324,7 +354,7 @@ enum OwnedInventoryBatch {
 /// Refresh one user-focused mailbox on demand, including Drafts sync and Sent
 /// reconciliation when the focused mailbox holds those roles.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sync_focused_folder<I: IncomingMail>(
+pub(crate) fn sync_focused_folder<I: RemoteChanges>(
     incoming: &mut I,
     account: &Account,
     store: &mut SyncStore<'_>,
@@ -348,8 +378,11 @@ pub(crate) fn sync_focused_folder<I: IncomingMail>(
         Err(moonmail_store::Error::Invalid(_)) => None,
         Err(e) => return Err(e.into()),
     };
-    if drafts == Some(mailbox) {
-        crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+    let access = account.write_access().ok();
+    if drafts == Some(mailbox)
+        && let Some(access) = &access
+    {
+        crate::remote_drafts::deletions(incoming, access, &account.email, store, &cancelled)?;
     }
     let (skipped, epoch) = sync_folder(
         incoming,
@@ -363,13 +396,16 @@ pub(crate) fn sync_focused_folder<I: IncomingMail>(
     if drafts == Some(mailbox) {
         crate::remote_drafts::sync(
             incoming,
+            access.as_ref(),
             account,
             store,
             blobs,
             (folder, mailbox, epoch),
             &cancelled,
         )?;
-        crate::remote_drafts::deletions(incoming, &account.email, store, &cancelled)?;
+        if let Some(access) = &access {
+            crate::remote_drafts::deletions(incoming, access, &account.email, store, &cancelled)?;
+        }
     }
     let email = account.email.clone();
     store.write_low("reconcile_sent", move |archive| {
@@ -1037,6 +1073,10 @@ pub(crate) fn sync_session(
         complete_focus,
         pass,
     )?;
+    // A read-only account appends no Sent copy.
+    let Ok(access) = account.write_access() else {
+        return Ok(inbox_to_watch);
+    };
     // A copy awaiting read-back stays pending; check each entry once per Sync.
     let mut checked = std::collections::BTreeSet::new();
     loop {
@@ -1058,6 +1098,7 @@ pub(crate) fn sync_session(
             }
             crate::sent_copy::save_native_store(
                 incoming,
+                &access,
                 account,
                 store,
                 &FileBlobs::new(root),
@@ -1086,7 +1127,7 @@ impl From<SyncError<Error>> for Error {
 mod tests {
     use {
         super::*,
-        crate::{RemoteFolder, RemoteMessage, RemoteSnapshot},
+        crate::{RemoteFolder, RemoteMessage, RemoteSnapshot, WriteAccess},
         moonmail_core::{MailQuery, MailRepository, MailboxRole},
         moonmail_store::{InventoryKind, SyncCheckpoint},
         std::cell::RefCell,
@@ -1172,8 +1213,16 @@ mod tests {
                 .into_bytes(),
             ))
         }
+    }
 
-        fn flag(&mut self, _: u32, _: &str, _: bool) -> std::result::Result<(), Self::Error> {
+    impl RemoteChanges for MultiFolder {
+        fn flag(
+            &mut self,
+            _access: &WriteAccess,
+            _: u32,
+            _: &str,
+            _: bool,
+        ) -> std::result::Result<(), Self::Error> {
             Ok(())
         }
     }

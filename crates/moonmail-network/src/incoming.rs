@@ -1,7 +1,7 @@
 use {
     crate::{
         Account, Error, ExposeSecret, LoginSecret, Provider, Result, SecretString, TlsMode,
-        auth::account_bearer,
+        WriteAccess, auth::account_bearer,
     },
     moonmail_core::{FolderChange, MailboxRole},
     std::{
@@ -19,7 +19,7 @@ pub struct RemoteFolder {
 pub use moonmail_store::SyncMessage as RemoteMessage;
 use {
     moonmail_store::{InventoryKind, SyncCheckpoint, SyncFlags},
-    std::collections::HashMap,
+    std::collections::{HashMap, HashSet},
 };
 
 pub enum InventoryBatch<'a> {
@@ -115,55 +115,24 @@ pub enum CopyOutcome {
 /// successful SELECT and complete UID/flag enumeration. Fetch must not mark read.
 pub trait IncomingMail {
     type Error: std::error::Error + Send + Sync + 'static;
+
     fn supports_gmail(&self) -> bool {
         false
     }
-    /// Append one editable MIME message with Draft and Seen flags. A transport
-    /// error can follow a committed append; reconcile the journaled Message-ID.
-    fn append_draft(
-        &mut self,
-        _mailbox: &str,
-        _raw: &[u8],
-    ) -> std::result::Result<DraftAppend, Self::Error> {
-        Ok(DraftAppend::Unsupported)
-    }
-    /// Re-select and verify the epoch before touching flags. Missing in the
-    /// expected epoch counts as removed. Unsupported sends no mutation.
-    fn expunge_uid(
-        &mut self,
-        _mailbox: &str,
-        _epoch: u32,
-        _uid: u32,
-    ) -> std::result::Result<ExpungeOutcome, Self::Error> {
-        Ok(ExpungeOutcome::Unsupported)
-    }
-    /// Append exact accepted MIME to Sent. False means unsupported and no
-    /// command was dispatched; an error may follow a committed append.
-    fn append_sent(
-        &mut self,
-        _mailbox: &str,
-        _raw: &[u8],
-    ) -> std::result::Result<bool, Self::Error> {
-        Ok(false)
-    }
+
     /// The complete LIST namespace, including unselectable folders. Return an
     /// error, never a partial list, if enumeration or its final response fails.
     /// This is not a subscription-filtered list: absence retires remote state.
     fn folders(&mut self) -> std::result::Result<Vec<RemoteFolder>, Self::Error>;
+
     /// Read-only epoch precondition for a selectable folder. Native adapters
     /// should use EXAMINE rather than enumerating its messages.
     fn folder_epoch(&mut self, folder: &str) -> std::result::Result<u32, Self::Error> {
         Ok(self.snapshot(folder)?.epoch)
     }
-    /// Exactly one CREATE/RENAME/DELETE command. Any error may follow a committed
-    /// namespace mutation. Never retry automatically or expunge on closing.
-    fn edit_folder(
-        &mut self,
-        _change: &FolderChange,
-    ) -> std::result::Result<FolderOutcome, Self::Error> {
-        Ok(FolderOutcome::Unsupported)
-    }
+
     fn snapshot(&mut self, folder: &str) -> std::result::Result<RemoteSnapshot, Self::Error>;
+
     /// Enumerate metadata in batches of at most 1000, within one SELECT epoch
     /// and a fixed inclusive UID upper bound. Call the sink even when empty.
     /// Only Ok means the whole scan completed. Errors/cancellation must never
@@ -186,6 +155,7 @@ pub trait IncomingMail {
         }
         Ok(())
     }
+
     /// Emit one selected epoch and upper UID throughout a scan. Metadata and
     /// flag batches contain at most 1000 UIDs. Only the completed outcome
     /// authorizes publishing changes or using a new modification sequence.
@@ -213,30 +183,9 @@ pub trait IncomingMail {
     ) -> std::result::Result<HashMap<u32, Vec<u8>>, Self::Error> {
         Ok(HashMap::new())
     }
+
     fn fetch(&mut self, uid: u32) -> std::result::Result<Option<Vec<u8>>, Self::Error>;
-    fn flag(&mut self, uid: u32, kind: &str, value: bool) -> std::result::Result<(), Self::Error>;
-    /// Select and validate UIDVALIDITY/UID and permanent keyword support before
-    /// idempotent +/-FLAGS.SILENT. Errors remain retryable; never replace FLAGS.
-    fn keyword(
-        &mut self,
-        _folder: &str,
-        _epoch: u32,
-        _uid: u32,
-        _keyword: &str,
-        _value: bool,
-    ) -> std::result::Result<KeywordOutcome, Self::Error> {
-        Ok(KeywordOutcome::Unsupported)
-    }
-    fn gmail_label(
-        &mut self,
-        _folder: &str,
-        _epoch: u32,
-        _uid: u32,
-        _label: &str,
-        _value: bool,
-    ) -> std::result::Result<KeywordOutcome, Self::Error> {
-        Ok(KeywordOutcome::Unsupported)
-    }
+
     /// Look `message_id` (without angle brackets) up in `folder`, changing
     /// nothing on the server. Used when a queued transfer's source is already
     /// gone, to tell "another app filed it there" from "it is gone". May change
@@ -248,6 +197,7 @@ pub trait IncomingMail {
     ) -> std::result::Result<Presence, Self::Error> {
         Ok(Presence::Unknown)
     }
+
     /// Select the source and validate one UID without mutating it. The selected
     /// mailbox remains current for flags/MOVE. Native adapters should bound this
     /// probe to one UID instead of enumerating the whole folder for every move.
@@ -261,39 +211,6 @@ pub trait IncomingMail {
             epoch: snapshot.epoch,
             exists: snapshot.messages.iter().any(|message| message.uid == uid),
         })
-    }
-    /// Move one UID from the selected mailbox. MovedTo carries the destination
-    /// UID when the server reports one. Unsupported means no command was
-    /// sent. Any error may follow a successful remote mutation and is uncertain.
-    /// This method never performs a copy/delete fallback itself.
-    fn move_message(
-        &mut self,
-        _uid: u32,
-        _destination: &str,
-    ) -> std::result::Result<MoveOutcome, Self::Error> {
-        Ok(MoveOutcome::Unsupported)
-    }
-
-    /// Copy one selected UID only when targeted source removal is supported.
-    /// Copied identifies the destination UID/UIDVALIDITY from the acknowledged
-    /// COPY response. Errors may follow a committed copy. Never remove source.
-    fn copy_for_move(
-        &mut self,
-        _uid: u32,
-        _destination: &str,
-    ) -> std::result::Result<CopyOutcome, Self::Error> {
-        Ok(CopyOutcome::Unsupported)
-    }
-
-    /// Copy without source removal. Unverified means COPY was acknowledged but
-    /// provided no usable UID mapping; that is a completed standalone copy.
-    /// Any error may follow a committed copy and must not trigger automatic retry.
-    fn copy_message(
-        &mut self,
-        _uid: u32,
-        _destination: &str,
-    ) -> std::result::Result<CopyOutcome, Self::Error> {
-        Ok(CopyOutcome::Unsupported)
     }
 
     /// SHA-256 of exact selected-message bytes, or None for missing/oversized
@@ -310,23 +227,152 @@ pub trait IncomingMail {
                     .collect()
             }))
     }
+}
+
+/// The server-changing half of an adapter. Every method takes a
+/// [`WriteAccess`], which only a writable account can produce.
+pub trait RemoteChanges: IncomingMail {
+    /// Append one editable MIME message with Draft and Seen flags. A transport
+    /// error can follow a committed append; reconcile the journaled Message-ID.
+    fn append_draft(
+        &mut self,
+        _access: &WriteAccess,
+        _mailbox: &str,
+        _raw: &[u8],
+    ) -> std::result::Result<DraftAppend, Self::Error> {
+        Ok(DraftAppend::Unsupported)
+    }
+
+    /// Re-select and verify the epoch before touching flags. Missing in the
+    /// expected epoch counts as removed. Unsupported sends no mutation.
+    fn expunge_uid(
+        &mut self,
+        _access: &WriteAccess,
+        _mailbox: &str,
+        _epoch: u32,
+        _uid: u32,
+    ) -> std::result::Result<ExpungeOutcome, Self::Error> {
+        Ok(ExpungeOutcome::Unsupported)
+    }
+
+    /// Append exact accepted MIME to Sent. False means unsupported and no
+    /// command was dispatched; an error may follow a committed append.
+    fn append_sent(
+        &mut self,
+        _access: &WriteAccess,
+        _mailbox: &str,
+        _raw: &[u8],
+    ) -> std::result::Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Exactly one CREATE/RENAME/DELETE command. Any error may follow a committed
+    /// namespace mutation. Never retry automatically or expunge on closing.
+    fn edit_folder(
+        &mut self,
+        _access: &WriteAccess,
+        _change: &FolderChange,
+    ) -> std::result::Result<FolderOutcome, Self::Error> {
+        Ok(FolderOutcome::Unsupported)
+    }
+
+    fn flag(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        kind: &str,
+        value: bool,
+    ) -> std::result::Result<(), Self::Error>;
+
+    /// Select and validate UIDVALIDITY/UID and permanent keyword support before
+    /// idempotent +/-FLAGS.SILENT. Errors remain retryable; never replace FLAGS.
+    fn keyword(
+        &mut self,
+        _access: &WriteAccess,
+        _folder: &str,
+        _epoch: u32,
+        _uid: u32,
+        _keyword: &str,
+        _value: bool,
+    ) -> std::result::Result<KeywordOutcome, Self::Error> {
+        Ok(KeywordOutcome::Unsupported)
+    }
+
+    fn gmail_label(
+        &mut self,
+        _access: &WriteAccess,
+        _folder: &str,
+        _epoch: u32,
+        _uid: u32,
+        _label: &str,
+        _value: bool,
+    ) -> std::result::Result<KeywordOutcome, Self::Error> {
+        Ok(KeywordOutcome::Unsupported)
+    }
+
+    /// Move one UID from the selected mailbox. MovedTo carries the destination
+    /// UID when the server reports one. Unsupported means no command was
+    /// sent. Any error may follow a successful remote mutation and is uncertain.
+    /// This method never performs a copy/delete fallback itself.
+    fn move_message(
+        &mut self,
+        _access: &WriteAccess,
+        _uid: u32,
+        _destination: &str,
+    ) -> std::result::Result<MoveOutcome, Self::Error> {
+        Ok(MoveOutcome::Unsupported)
+    }
+
+    /// Copy one selected UID only when targeted source removal is supported.
+    /// Copied identifies the destination UID/UIDVALIDITY from the acknowledged
+    /// COPY response. Errors may follow a committed copy. Never remove source.
+    fn copy_for_move(
+        &mut self,
+        _access: &WriteAccess,
+        _uid: u32,
+        _destination: &str,
+    ) -> std::result::Result<CopyOutcome, Self::Error> {
+        Ok(CopyOutcome::Unsupported)
+    }
+
+    /// Copy without source removal. Unverified means COPY was acknowledged but
+    /// provided no usable UID mapping; that is a completed standalone copy.
+    /// Any error may follow a committed copy and must not trigger automatic retry.
+    fn copy_message(
+        &mut self,
+        _access: &WriteAccess,
+        _uid: u32,
+        _destination: &str,
+    ) -> std::result::Result<CopyOutcome, Self::Error> {
+        Ok(CopyOutcome::Unsupported)
+    }
 
     /// Mark only this UID deleted, then UID EXPUNGE only this UID. Never issue
     /// ordinary EXPUNGE or CLOSE. Caller has verified the destination bytes and
     /// reselected/revalidated the source epoch. Errors are uncertain.
-    fn remove_copied_source(&mut self, _uid: u32) -> std::result::Result<MoveOutcome, Self::Error> {
+    fn remove_copied_source(
+        &mut self,
+        _access: &WriteAccess,
+        _uid: u32,
+    ) -> std::result::Result<MoveOutcome, Self::Error> {
         Ok(MoveOutcome::Unsupported)
     }
 }
 
+/// The connection is private to this module: other code reads through the
+/// methods below and changes the server only through [`RemoteChanges`], whose
+/// methods need a [`WriteAccess`]. Nothing else can send a raw IMAP command.
 pub struct RustImap {
-    pub(crate) session: imap::Session<crate::idle::IdleStream>,
-    pub(crate) wire: crate::idle::IdleStream,
+    session: imap::Session<crate::idle::IdleStream>,
+    wire: crate::idle::IdleStream,
     gmail_folders: bool,
     special_use: bool,
     gmail: bool,
     condstore: bool,
     qresync: bool,
+    /// Refuse every command that changes the server and open mailboxes with
+    /// EXAMINE, for a read-only account.
+    read_only: bool,
 }
 
 struct Bearer {
@@ -502,95 +548,87 @@ impl RustImap {
             special_use,
             condstore,
             qresync,
+            read_only: !account.can_write(),
         })
+    }
+
+    /// APPEND `raw` to `folder` marked Seen, keeping the server's receipt.
+    pub(crate) fn append_seen(
+        &mut self,
+        _access: &WriteAccess,
+        folder: &str,
+        raw: &[u8],
+    ) -> Result<imap::types::Appended> {
+        self.writable()?;
+        Ok(self
+            .session
+            .append(folder, raw)
+            .flag(imap::types::Flag::Seen)
+            .finish()?)
+    }
+
+    pub(crate) fn has_capability(&mut self, name: &str) -> Result<bool> {
+        Ok(self.session.capabilities()?.has_str(name))
+    }
+
+    /// Open `folder` read-only.
+    pub(crate) fn examine(&mut self, folder: &str) -> Result<imap::types::Mailbox> {
+        Ok(self.session.examine(folder)?)
+    }
+
+    pub(crate) fn uid_search(&mut self, query: &str) -> imap::error::Result<HashSet<u32>> {
+        self.session.uid_search(query)
+    }
+
+    pub(crate) fn uid_fetch(&mut self, set: &str, query: &str) -> Result<imap::types::Fetches> {
+        Ok(self.session.uid_fetch(set, query)?)
+    }
+
+    pub(crate) fn fetch_sequence(
+        &mut self,
+        set: &str,
+        query: &str,
+    ) -> Result<imap::types::Fetches> {
+        Ok(self.session.fetch(set, query)?)
+    }
+
+    /// Server responses that arrived outside a command, such as new mail.
+    pub(crate) fn unsolicited(&mut self) -> Vec<imap::types::UnsolicitedResponse> {
+        self.session.take_all_unsolicited().collect()
+    }
+
+    /// IDLE until a change arrives, `until` passes, or `stop` returns true.
+    pub(crate) fn idle(
+        &mut self,
+        until: std::time::Instant,
+        stop: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.wire.idle(until, stop)
+    }
+
+    pub(crate) fn writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl IncomingMail for RustImap {
     type Error = Error;
+
     fn supports_gmail(&self) -> bool {
         self.gmail
     }
-    fn append_draft(&mut self, mailbox: &str, raw: &[u8]) -> Result<DraftAppend> {
-        let receipt = self
-            .session
-            .append(mailbox, raw)
-            .flag(imap::types::Flag::Draft)
-            .flag(imap::types::Flag::Seen)
-            .finish()?;
-        Ok(match (receipt.uid_validity, receipt.uids.as_deref()) {
-            (Some(epoch), Some([imap_proto::UidSetMember::Uid(uid)])) if epoch > 0 && *uid > 0 => {
-                DraftAppend::Saved { epoch, uid: *uid }
-            },
-            _ => DraftAppend::Unverified,
-        })
-    }
-    fn expunge_uid(&mut self, mailbox: &str, epoch: u32, uid: u32) -> Result<ExpungeOutcome> {
-        if uid == 0 || epoch == 0 {
-            return Ok(ExpungeOutcome::Stale);
-        }
-        let selected = self.select_uid(mailbox, uid)?;
-        if selected.epoch != epoch {
-            return Ok(ExpungeOutcome::Stale);
-        }
-        if !selected.exists {
-            return Ok(ExpungeOutcome::Removed);
-        }
-        Ok(match crate::imap_copy::remove(&mut self.session, uid)? {
-            MoveOutcome::Moved | MoveOutcome::MovedTo { .. } => {
-                if self
-                    .session
-                    .uid_fetch(uid.to_string(), "(UID)")?
-                    .iter()
-                    .any(|f| f.uid == Some(uid))
-                {
-                    return Err(Error::Invalid("Server retained UID after targeted expunge"));
-                }
-                ExpungeOutcome::Removed
-            },
-            MoveOutcome::Unsupported => ExpungeOutcome::Unsupported,
-        })
-    }
-    fn append_sent(&mut self, mailbox: &str, raw: &[u8]) -> Result<bool> {
-        self.session
-            .append(mailbox, raw)
-            .flag(imap::types::Flag::Seen)
-            .finish()?;
-        Ok(true)
-    }
-    fn gmail_label(
-        &mut self,
-        folder: &str,
-        epoch: u32,
-        uid: u32,
-        label: &str,
-        value: bool,
-    ) -> Result<KeywordOutcome> {
-        if !self.gmail {
-            return Ok(KeywordOutcome::Unsupported);
-        }
-        crate::imap_gmail::store(&mut self.session, folder, epoch, uid, label, value)
-    }
-    fn keyword(
-        &mut self,
-        folder: &str,
-        epoch: u32,
-        uid: u32,
-        keyword: &str,
-        value: bool,
-    ) -> Result<KeywordOutcome> {
-        crate::imap_keywords::store(&mut self.session, folder, epoch, uid, keyword, value)
-    }
+
     fn folder_epoch(&mut self, folder: &str) -> Result<u32> {
         self.session
             .examine(folder)?
             .uid_validity
             .ok_or(Error::Invalid("Server omitted folder UIDVALIDITY"))
     }
-    fn edit_folder(&mut self, change: &FolderChange) -> Result<FolderOutcome> {
-        crate::imap_folders::edit(&mut self.session, change)?;
-        Ok(FolderOutcome::Applied)
-    }
+
     fn folders(&mut self) -> Result<Vec<RemoteFolder>> {
         if self.special_use {
             let response = self
@@ -616,6 +654,7 @@ impl IncomingMail for RustImap {
         crate::folders::provider_roles(self.gmail_folders, &mut folders);
         Ok(folders)
     }
+
     fn snapshot(&mut self, folder: &str) -> Result<RemoteSnapshot> {
         let mut epoch = 0;
         let mut messages = Vec::new();
@@ -636,8 +675,9 @@ impl IncomingMail for RustImap {
         folder: &str,
         sink: impl FnMut(u32, u32, &[RemoteMessage]) -> std::result::Result<(), S>,
     ) -> std::result::Result<(), ScanError<Self::Error, S>> {
-        crate::imap_inventory::scan(&mut self.session, folder, self.gmail, sink)
+        crate::imap_inventory::scan(&mut self.session, folder, self.gmail, self.read_only, sink)
     }
+
     fn scan_changes<S>(
         &mut self,
         folder: &str,
@@ -650,10 +690,12 @@ impl IncomingMail for RustImap {
             self.condstore,
             self.qresync,
             self.gmail,
+            self.read_only,
             previous,
             sink,
         )
     }
+
     fn fetch_batch(&mut self, uids: &[u32]) -> Result<HashMap<u32, Vec<u8>>> {
         let fetched = match self
             .session
@@ -668,6 +710,7 @@ impl IncomingMail for RustImap {
             .filter_map(|f| Some((f.uid?, f.body()?.to_vec())))
             .collect())
     }
+
     fn fetch(&mut self, uid: u32) -> Result<Option<Vec<u8>>> {
         Ok(self
             .session
@@ -676,40 +719,9 @@ impl IncomingMail for RustImap {
             .find(|fetch| fetch.uid == Some(uid))
             .and_then(|fetch| fetch.body().map(<[u8]>::to_vec)))
     }
-    fn flag(&mut self, uid: u32, kind: &str, value: bool) -> Result<()> {
-        let flag = match kind {
-            "seen" => "\\Seen",
-            "flagged" => "\\Flagged",
-            _ => return Err(Error::Invalid("Unknown flag")),
-        };
-        self.session.uid_store(
-            uid.to_string(),
-            format!("{}FLAGS.SILENT ({flag})", if value { "+" } else { "-" }),
-        )?;
-        Ok(())
-    }
-
-    fn move_message(&mut self, uid: u32, destination: &str) -> Result<MoveOutcome> {
-        if !self.session.capabilities()?.has_str("MOVE") {
-            return Ok(MoveOutcome::Unsupported);
-        }
-        crate::imap_copy::move_one(&mut self.session, uid, destination)
-    }
-
-    fn copy_for_move(&mut self, uid: u32, destination: &str) -> Result<CopyOutcome> {
-        crate::imap_copy::copy(&mut self.session, uid, destination, true)
-    }
-
-    fn copy_message(&mut self, uid: u32, destination: &str) -> Result<CopyOutcome> {
-        crate::imap_copy::copy(&mut self.session, uid, destination, false)
-    }
 
     fn message_digest(&mut self, uid: u32) -> Result<Option<String>> {
         crate::imap_copy::digest(&mut self.session, uid)
-    }
-
-    fn remove_copied_source(&mut self, uid: u32) -> Result<MoveOutcome> {
-        crate::imap_copy::remove(&mut self.session, uid)
     }
 
     fn find_message_id(&mut self, folder: &str, message_id: &str) -> Result<Presence> {
@@ -732,7 +744,11 @@ impl IncomingMail for RustImap {
     }
 
     fn select_uid(&mut self, folder: &str, uid: u32) -> Result<RemoteUid> {
-        let selected = self.session.select(folder)?;
+        let selected = if self.read_only {
+            self.session.examine(folder)?
+        } else {
+            self.session.select(folder)?
+        };
         let epoch = selected
             .uid_validity
             .ok_or(Error::Invalid("Server omitted UIDVALIDITY"))?;
@@ -742,6 +758,163 @@ impl IncomingMail for RustImap {
             .iter()
             .any(|fetch| fetch.uid == Some(uid));
         Ok(RemoteUid { epoch, exists })
+    }
+}
+
+impl RemoteChanges for RustImap {
+    fn append_draft(
+        &mut self,
+        _access: &WriteAccess,
+        mailbox: &str,
+        raw: &[u8],
+    ) -> Result<DraftAppend> {
+        self.writable()?;
+        let receipt = self
+            .session
+            .append(mailbox, raw)
+            .flag(imap::types::Flag::Draft)
+            .flag(imap::types::Flag::Seen)
+            .finish()?;
+        Ok(match (receipt.uid_validity, receipt.uids.as_deref()) {
+            (Some(epoch), Some([imap_proto::UidSetMember::Uid(uid)])) if epoch > 0 && *uid > 0 => {
+                DraftAppend::Saved { epoch, uid: *uid }
+            },
+            _ => DraftAppend::Unverified,
+        })
+    }
+
+    fn expunge_uid(
+        &mut self,
+        _access: &WriteAccess,
+        mailbox: &str,
+        epoch: u32,
+        uid: u32,
+    ) -> Result<ExpungeOutcome> {
+        self.writable()?;
+        if uid == 0 || epoch == 0 {
+            return Ok(ExpungeOutcome::Stale);
+        }
+        let selected = self.select_uid(mailbox, uid)?;
+        if selected.epoch != epoch {
+            return Ok(ExpungeOutcome::Stale);
+        }
+        if !selected.exists {
+            return Ok(ExpungeOutcome::Removed);
+        }
+        Ok(match crate::imap_copy::remove(&mut self.session, uid)? {
+            MoveOutcome::Moved | MoveOutcome::MovedTo { .. } => {
+                if self
+                    .session
+                    .uid_fetch(uid.to_string(), "(UID)")?
+                    .iter()
+                    .any(|f| f.uid == Some(uid))
+                {
+                    return Err(Error::Invalid("Server retained UID after targeted expunge"));
+                }
+                ExpungeOutcome::Removed
+            },
+            MoveOutcome::Unsupported => ExpungeOutcome::Unsupported,
+        })
+    }
+
+    fn append_sent(&mut self, _access: &WriteAccess, mailbox: &str, raw: &[u8]) -> Result<bool> {
+        self.writable()?;
+        self.session
+            .append(mailbox, raw)
+            .flag(imap::types::Flag::Seen)
+            .finish()?;
+        Ok(true)
+    }
+
+    fn gmail_label(
+        &mut self,
+        _access: &WriteAccess,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        label: &str,
+        value: bool,
+    ) -> Result<KeywordOutcome> {
+        self.writable()?;
+        if !self.gmail {
+            return Ok(KeywordOutcome::Unsupported);
+        }
+        crate::imap_gmail::store(&mut self.session, folder, epoch, uid, label, value)
+    }
+
+    fn keyword(
+        &mut self,
+        _access: &WriteAccess,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        keyword: &str,
+        value: bool,
+    ) -> Result<KeywordOutcome> {
+        self.writable()?;
+        crate::imap_keywords::store(&mut self.session, folder, epoch, uid, keyword, value)
+    }
+
+    fn edit_folder(
+        &mut self,
+        _access: &WriteAccess,
+        change: &FolderChange,
+    ) -> Result<FolderOutcome> {
+        self.writable()?;
+        crate::imap_folders::edit(&mut self.session, change)?;
+        Ok(FolderOutcome::Applied)
+    }
+
+    fn flag(&mut self, _access: &WriteAccess, uid: u32, kind: &str, value: bool) -> Result<()> {
+        self.writable()?;
+        let flag = match kind {
+            "seen" => "\\Seen",
+            "flagged" => "\\Flagged",
+            _ => return Err(Error::Invalid("Unknown flag")),
+        };
+        self.session.uid_store(
+            uid.to_string(),
+            format!("{}FLAGS.SILENT ({flag})", if value { "+" } else { "-" }),
+        )?;
+        Ok(())
+    }
+
+    fn move_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> Result<MoveOutcome> {
+        self.writable()?;
+        if !self.session.capabilities()?.has_str("MOVE") {
+            return Ok(MoveOutcome::Unsupported);
+        }
+        crate::imap_copy::move_one(&mut self.session, uid, destination)
+    }
+
+    fn copy_for_move(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> Result<CopyOutcome> {
+        self.writable()?;
+        crate::imap_copy::copy(&mut self.session, uid, destination, true)
+    }
+
+    fn copy_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> Result<CopyOutcome> {
+        self.writable()?;
+        crate::imap_copy::copy(&mut self.session, uid, destination, false)
+    }
+
+    fn remove_copied_source(&mut self, _access: &WriteAccess, uid: u32) -> Result<MoveOutcome> {
+        self.writable()?;
+        crate::imap_copy::remove(&mut self.session, uid)
     }
 }
 
