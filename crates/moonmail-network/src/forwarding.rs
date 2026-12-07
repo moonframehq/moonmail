@@ -51,3 +51,41 @@ pub fn compose_forward(
         ..Default::default()
     })
 }
+
+/// Forward as Attachment: a new conversation with empty recipients and body,
+/// whose attachment the caller adds: the original message's verified bytes,
+/// named by [`attached_message_name`].
+pub fn compose_forward_as_attachment(detail: &MailDetail, account: &str) -> Result<Draft> {
+    if !account.is_empty() {
+        validate_address(account)?;
+    }
+    let original_subject = line(&detail.summary.subject);
+    let subject = if original_subject.to_ascii_lowercase().starts_with("fwd:") {
+        original_subject
+    } else {
+        format!("Fwd: {original_subject}")
+    };
+    Ok(Draft {
+        account: account.into(),
+        subject,
+        ..Default::default()
+    })
+}
+
+/// The file name a forwarded message goes by: its subject, without path
+/// separators or controls, at most 100 characters, then `.eml`.
+pub fn attached_message_name(subject: &str) -> String {
+    let name: String = line(subject)
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':') {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .take(100)
+        .collect();
+    let name = name.trim().trim_matches('.');
+    format!("{}.eml", if name.is_empty() { "message" } else { name })
+}

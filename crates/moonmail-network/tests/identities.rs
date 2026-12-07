@@ -1,10 +1,11 @@
 use {
     mailparse::MailHeaderMap,
     moonmail_core::{BlobStore, MailRepository, MimeParser},
-    moonmail_mime::StalwartParser,
+    moonmail_mime::{StalwartParser, delivered_to_addresses},
     moonmail_network::{
-        Account, ReplyMode, choose_identity, compose_reply_with_identities, insert_signature,
-        prepare_message,
+        Account, ReplyMode, choose_identity, choose_identity_for_account,
+        compose_reply_for_account, compose_reply_with_identities, insert_signature,
+        is_pattern_identity, prepare_message,
     },
     moonmail_store::{Archive, Draft, FileBlobs, Identity, IncomingMessage},
 };
@@ -144,5 +145,142 @@ fn replies_choose_explicit_addressed_identity_and_exclude_only_owned_aliases() -
     )?;
     assert!(reply.recipients.starts_with("peer@example.org"));
     assert!(!reply.recipients.contains("work@EXAMPLE.org"));
+    Ok(())
+}
+
+#[test]
+fn address_pattern_selects_matching_from_and_excludes_pattern_addresses_on_reply() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let blobs = FileBlobs::new(dir.path());
+    let inbox = archive.mailbox("fabien@pen.so", "INBOX")?;
+    let mut account = Account::fastmail("fabien@pen.so")?;
+    account.name = "Fabien Penso".into();
+    account.address_pattern = r"*@pen\.so".into();
+    account.validate()?;
+
+    let explicit = Identity {
+        id: "work".into(),
+        account: "fabien@pen.so".into(),
+        name: "Fabien Work".into(),
+        address: "work@pen.so".into(),
+        reply_to: "team@pen.so".into(),
+        signature: "Work sig".into(),
+        is_default: false,
+    };
+    let identities = vec![explicit.clone()];
+
+    // Incoming message addressed to a catch-all alias on @pen.so.
+    let raw = b"From: alice@example.org\r\nTo: github@PEN.SO, peer@example.org\r\nCc: ops@pen.so, copy@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: PR review\r\n\r\nLooks good";
+    let id = archive.ingest(
+        &StalwartParser::default(),
+        &blobs,
+        IncomingMessage {
+            account: "fabien@pen.so",
+            mailbox: inbox,
+            origin: "m1",
+            epoch: 0,
+            uid: None,
+            seen: true,
+            starred: false,
+            received_at: 0,
+            raw,
+        },
+    )?;
+    let headers = archive.reply_headers(id, &StalwartParser::default(), &blobs)?;
+    let chosen = choose_identity_for_account(&account, &identities, Some(&headers), &[])
+        .ok_or("missing pattern identity")?;
+    assert!(is_pattern_identity(&chosen));
+    assert_eq!(chosen.address, "github@pen.so");
+    assert_eq!(chosen.name, "Fabien Penso");
+
+    // Reply-All excludes all pattern-matched addresses on this account.
+    let mut reply = compose_reply_for_account(
+        &archive.detail(id)?,
+        headers.clone(),
+        &account,
+        ReplyMode::All,
+        &identities,
+    )?;
+    reply.identity = Some(chosen);
+    assert_eq!(reply.recipients, "alice@example.org, peer@example.org");
+    assert_eq!(reply.cc, "copy@example.org");
+    let (prepared, _) = prepare_message(&account, &reply)?;
+    let parsed = StalwartParser::default().parse(&prepared)?;
+    assert_eq!(parsed.from[0].address, "github@pen.so");
+    assert_eq!(parsed.from[0].name.as_deref(), Some("Fabien Penso"));
+
+    // Primary address in To resolves to None (account primary) instead of skipping to Cc.
+    let mut primary_headers = headers.clone();
+    primary_headers.addresses.to = vec![moonmail_core::MailboxAddress {
+        name: None,
+        address: "fabien@pen.so".into(),
+    }];
+    assert!(
+        choose_identity_for_account(&account, &identities, Some(&primary_headers), &[]).is_none()
+    );
+
+    // Explicit configured identity wins over the address pattern.
+    let mut explicit_headers = headers.clone();
+    explicit_headers.addresses.to = vec![moonmail_core::MailboxAddress {
+        name: None,
+        address: "work@pen.so".into(),
+    }];
+    let chosen_explicit =
+        choose_identity_for_account(&account, &identities, Some(&explicit_headers), &[])
+            .ok_or("missing explicit identity")?;
+    assert_eq!(chosen_explicit.id, explicit.id);
+    assert_eq!(chosen_explicit.name, "Fabien Work");
+
+    // Bcc / mailing-list mail uses delivery headers (X-Delivered-To before Delivered-To).
+    let list_raw = b"From: alice@example.org\r\nTo: dev@lists.example.org\r\nDelivered-To: fabien@pen.so\r\nX-Delivered-To: rust-list@pen.so\r\nMessage-ID: <list@example.org>\r\nSubject: RFC\r\n\r\nThoughts?";
+    let list_id = archive.ingest(
+        &StalwartParser::default(),
+        &blobs,
+        IncomingMessage {
+            account: "fabien@pen.so",
+            mailbox: inbox,
+            origin: "list",
+            epoch: 0,
+            uid: None,
+            seen: true,
+            starred: false,
+            received_at: 0,
+            raw: list_raw,
+        },
+    )?;
+    let list_headers = archive.reply_headers(list_id, &StalwartParser::default(), &blobs)?;
+    let delivered = delivered_to_addresses(list_raw);
+    let chosen_list =
+        choose_identity_for_account(&account, &identities, Some(&list_headers), &delivered)
+            .ok_or("missing delivered-to pattern identity")?;
+    assert_eq!(chosen_list.address, "rust-list@pen.so");
+
+    // Replying to one's own sent message from a pattern address targets original To and keeps From.
+    let mut own = headers;
+    own.addresses.from = vec![moonmail_core::MailboxAddress {
+        name: None,
+        address: "github@pen.so".into(),
+    }];
+    own.addresses.to = vec![moonmail_core::MailboxAddress {
+        name: None,
+        address: "alice@example.org".into(),
+    }];
+    own.addresses.cc = vec![moonmail_core::MailboxAddress {
+        name: None,
+        address: "ops@pen.so".into(),
+    }];
+    let own_chosen = choose_identity_for_account(&account, &identities, Some(&own), &[])
+        .ok_or("missing own pattern identity")?;
+    assert_eq!(own_chosen.address, "github@pen.so");
+    let own_reply = compose_reply_for_account(
+        &archive.detail(id)?,
+        own,
+        &account,
+        ReplyMode::All,
+        &identities,
+    )?;
+    assert_eq!(own_reply.recipients, "alice@example.org");
+    assert!(own_reply.cc.is_empty());
     Ok(())
 }

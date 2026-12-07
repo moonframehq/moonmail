@@ -58,6 +58,24 @@ Supplying this variable requires valid readiness/CA files and a reachable daemon
 a failure does not fall back to an in-process fixture. Use a fresh daemon for each
 test campaign to avoid filling its small quotas.
 
+## Signed and encrypted messages
+
+Run `just test-crypto` with GnuPG installed. On macOS this also exercises
+Apple CMS with OpenSSL as an independent sender and recipient. The exchange
+tests generate new Alice and Bob identities each run. GnuPG uses separate
+temporary homes and exchanges public keys. S/MIME uses a temporary sender
+Keychain, temporary OpenSSL files, and a test CA passed directly to verification.
+The assertions compare the complete MIME body, including a binary attachment,
+after signing alone, encryption alone, and signing followed by encryption.
+
+Run `just test-smime-vm` inside a dedicated disposable macOS VM to also
+exercise Apple's native **receive** path. The runner temporarily selects an
+empty test Keychain for the guest account. It checks decryption with the
+recipient key missing, imports the one-time recipient identity there, and
+repeats the exchange. On exit it restores the guest's original search list
+and removes the temporary Keychain. The macOS job in the local-mail workflow
+runs both suites.
+
 ## Docker
 
 ```sh
@@ -115,20 +133,46 @@ This is not a general-purpose mail server or a full IMAP conformance oracle:
 
 - Fixed two-account namespace; SMTP can only send as the authenticated account
   and deliver to these accounts. LOGIN and AUTH PLAIN require TLS. No relay.
-- IMAP supports CAPABILITY, STARTTLS, LOGIN, LIST with empty reference and `*` or
-  `%`, SELECT/EXAMINE, NOOP/CHECK/LOGOUT, APPEND with synchronizing literals,
-  UID SEARCH ALL, UID FETCH/STORE, single-message UID COPY/MOVE, and UID EXPUNGE.
-- CONDSTORE selections report HIGHESTMODSEQ. UID FETCH with CHANGEDSINCE
-  returns messages modified after the supplied sequence.
-- Multi-UID FETCH supports UID, FLAGS, RFC822.SIZE, INTERNALDATE, and full BODY[]/BODY.PEEK[].
-  At most 16 requested items and one body item. Sequence-number operations,
-  sections, partial bodies, macros, and unsupported items are rejected.
+- IMAP advertises `IMAP4rev1 UIDPLUS MOVE CONDSTORE IDLE ID NAMESPACE UNSELECT`
+  after TLS (`STARTTLS LOGINDISABLED ID` before it) and supports:
+  - CAPABILITY, STARTTLS, LOGIN, LOGOUT, NOOP, CHECK, and ID (RFC 2971, in any
+    state; it answers with the fixture's name and ignores the client's).
+  - LIST and LSUB with an empty reference and `*`, `%`, an exact folder name, or
+    an empty pattern (which returns the `/` delimiter). Every folder is always
+    subscribed; SUBSCRIBE and UNSUBSCRIBE succeed without changing anything.
+  - NAMESPACE (one personal namespace, `""` with `/`).
+  - STATUS with MESSAGES, RECENT (always 0), UIDNEXT, UIDVALIDITY, UNSEEN, DELETED
+    and HIGHESTMODSEQ.
+  - SELECT, EXAMINE, UNSELECT, and CLOSE (which removes `\Deleted` messages from
+    a writable selection).
+  - IDLE on the selected folder: EXISTS, EXPUNGE, and FLAGS updates from other
+    sessions are reported until DONE.
+  - APPEND with synchronizing literals, answered with APPENDUID.
+  - SEARCH and UID SEARCH with ALL, sequence and UID sets, flag keys (SEEN,
+    UNSEEN, FLAGGED, DELETED, ANSWERED, DRAFT and their negations, KEYWORD),
+    LARGER/SMALLER, HEADER (a case-insensitive substring of the field), and AND,
+    OR and NOT of those.
+  - FETCH and UID FETCH, by sequence number or UID, with up to 16 items or the
+    ALL/FAST/FULL macros: UID, FLAGS, RFC822.SIZE, INTERNALDATE, ENVELOPE,
+    BODYSTRUCTURE, BODY, RFC822, RFC822.HEADER, RFC822.TEXT, and BODY[section]
+    or BODY.PEEK[section] with an optional `<start.length>` partial. Sections
+    are the whole message, HEADER, HEADER.FIELDS (.NOT), TEXT, numbered parts
+    and their MIME headers; HEADER and TEXT of a part address a message/rfc822
+    part. UID FETCH also takes CHANGEDSINCE.
+  - STORE and UID STORE, single-message UID COPY/MOVE, and UID EXPUNGE.
+- ENVELOPE and BODYSTRUCTURE come from a small MIME view: unfolded header
+  fields, boundary splitting up to 8 levels and 64 parts per multipart. Encoded
+  words are not decoded, groups are flattened, and BODYSTRUCTURE omits
+  disposition and language.
 - Fixed synthetic INTERNALDATE (`01-Jan-2026`); explicit APPEND dates are rejected.
-  No CREATE/RENAME/DELETE, IDLE, OAuth, QRESYNC, ordinary EXPUNGE,
-  subscriptions, or unsolicited cross-session change notifications.
-  Re-select/re-scan to observe other sessions' changes.
-- Valid unsupported commands return NO; malformed/oversized commands and
-  unsupported literal modes close the connection. It does not advertise LITERAL+.
+  No CREATE/RENAME/DELETE, OAuth, QRESYNC, ENABLE, BINARY, ordinary EXPUNGE, or
+  unsolicited cross-session notifications outside IDLE. Re-select or re-scan to
+  observe other sessions' changes.
+- Valid commands it does not implement return a tagged NO. A command it cannot
+  parse returns a tagged BAD (an untagged BAD without a readable tag) and the
+  session continues; after 32 of them it closes with BYE. Oversized lines and
+  literals and non-synchronizing literals still close the connection, since the
+  stream cannot be resynchronized. It does not advertise LITERAL+.
 - Limits: 1 MiB per message, 32 MiB stored message payloads, 256 messages per
   mailbox, 32 concurrent sessions, 10-second socket inactivity timeouts, bounded
   command lines/literals and flag collections. Payload quota is not a total
@@ -136,6 +180,20 @@ This is not a general-purpose mail server or a full IMAP conformance oracle:
 - No persistence, external delivery, spam filtering, or provider-specific Gmail
   label behavior. Restart generates a new CA and randomized UIDVALIDITY; UIDs
   increase monotonically within each mailbox during a run.
+- `--no-header-search` (or `Config::header_search_misses`) makes HEADER search
+  keys match nothing, as Stalwart 0.15.5 does for `HEADER Message-ID`. The
+  `sent_copy_is_verified_when_header_search_finds_nothing` test uses it.
+
+### Manual testing with a desktop client
+
+The daemon answers the commands MailMate and Apple Mail send while connecting
+(CAPABILITY, ID, LSUB, STATUS, NAMESPACE) and the sequence-number FETCH with
+ENVELOPE and BODYSTRUCTURE they use to list a folder. Connect with implicit TLS
+on port 1993 (or STARTTLS on 1143) and SMTP on 1465, as `alice@moonmail.test`
+with the password above, after trusting `target/test-maild/ca.pem` for
+`localhost` in the client's keychain. This is a convenience for manual checks
+only; protocol behavior is verified by the automated tests, and clients may use
+commands the fixture refuses.
 
 Keep [live Gmail testing](gmail-testing.md) as a separate optional interoperability
 check; this fixture cannot establish Gmail or other provider compatibility.

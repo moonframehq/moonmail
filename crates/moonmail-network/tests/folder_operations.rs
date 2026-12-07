@@ -1,8 +1,8 @@
 use {
     moonmail_core::{FolderChange, MailQuery, MailRepository, MailboxRole},
     moonmail_network::{
-        Account, FolderOutcome, IncomingMail, RemoteFolder, RemoteMessage, RemoteSnapshot,
-        SyncError, synchronize, synchronize_cancellable,
+        Account, FolderOutcome, IncomingMail, RemoteChanges, RemoteFolder, RemoteMessage,
+        RemoteSnapshot, SyncError, WriteAccess, synchronize, synchronize_cancellable,
     },
     moonmail_store::{Archive, FileBlobs, FolderEdit},
     std::{cell::Cell, collections::BTreeMap, io, rc::Rc},
@@ -37,6 +37,7 @@ impl Server {
 }
 impl IncomingMail for Server {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
         if self.fail_list || (self.fail_after_edit && self.edits > 0) {
             return Err(io::Error::other("synthetic LIST failure"));
@@ -56,6 +57,7 @@ impl IncomingMail for Server {
             })
             .collect())
     }
+
     fn snapshot(&mut self, name: &str) -> io::Result<RemoteSnapshot> {
         let (epoch, uids) = self
             .folders
@@ -77,13 +79,22 @@ impl IncomingMail for Server {
                 .collect(),
         })
     }
+
     fn fetch(&mut self, uid: u32) -> io::Result<Option<Vec<u8>>> {
         Ok(Some(format!("From: peer@example.org\r\nSubject: Folder fixture\r\nMessage-ID: <{uid}@example.org>\r\n\r\nRetained original").into_bytes()))
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+}
+
+impl RemoteChanges for Server {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         Ok(())
     }
-    fn edit_folder(&mut self, change: &FolderChange) -> io::Result<FolderOutcome> {
+
+    fn edit_folder(
+        &mut self,
+        _access: &WriteAccess,
+        change: &FolderChange,
+    ) -> io::Result<FolderOutcome> {
         if !self.supported {
             return Ok(FolderOutcome::Unsupported);
         }

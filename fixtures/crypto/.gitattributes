@@ -1,0 +1,2 @@
+# Signed test vectors: keep bytes, including CRLF, exactly as generated.
+* -text

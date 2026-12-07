@@ -30,22 +30,45 @@ fn folder_failures_and_stale_move_targets_remain_visible() -> Result {
             },
         }
         let count = match case {
-            "nested" | "sourceMoved" => 3,
-            _ => 2,
+            "nested" => 4,
+            "destinationGone" => 2,
+            _ => 3,
         };
         let (url, w) = server(count, move |n, base, r| {
             if n == 0 {
                 return session(base);
             }
-            if case == "destinationGone" || case == "folderChanged" || n == 2 {
+            if case == "destinationGone" {
                 return delta(&r, "s", "s", vec![], vec![]);
             }
             if case == "sourceMoved" {
+                return if n == 1 {
+                    method(
+                        &r,
+                        "Email/get",
+                        json!({"state":"s","list":[{"id":"m","mailboxIds":{"elsewhere":true}}]}),
+                    )
+                } else {
+                    delta(&r, "s", "s", vec![], vec![])
+                };
+            }
+            if n == 1 {
+                let saved_name = if case == "folderChanged" {
+                    "Changed"
+                } else {
+                    "Saved"
+                };
                 return method(
                     &r,
-                    "Email/get",
-                    json!({"state":"s","list":[{"id":"m","mailboxIds":{"elsewhere":true}}]}),
+                    "Mailbox/get",
+                    json!({"state":"f","list":[
+                        {"id":"in","name":"Inbox","role":"inbox"},
+                        {"id":"saved","name":saved_name,"role":"archive"}
+                    ]}),
                 );
+            }
+            if case == "folderChanged" || n == 3 {
+                return delta(&r, "s", "s", vec![], vec![]);
             }
             assert_eq!(
                 r.json()["methodCalls"][0][1]["create"]["new"]["parentId"],
@@ -61,7 +84,7 @@ fn folder_failures_and_stale_move_targets_remain_visible() -> Result {
                 _ => method(&r, "Mailbox/set", json!({"created":{"new":{"id":"child"}}})),
             }
         });
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         let outcome = client.sync(
             ACCOUNT,
             &mut db,
@@ -97,7 +120,7 @@ fn folder_failures_and_stale_move_targets_remain_visible() -> Result {
 
 #[test]
 fn keyword_failures_keep_the_local_intent_and_do_not_block_later_sync() -> Result {
-    for case in ["missingMembership", "denied", "offline"] {
+    for case in ["missingMembership", "denied", "notFound", "offline"] {
         let root = tempfile::tempdir()?;
         let (mut db, id, _, _) = journal_fixture(root.path())?;
         db.set_keywords(&[id], "label", true)?;
@@ -108,7 +131,7 @@ fn keyword_failures_keep_the_local_intent_and_do_not_block_later_sync() -> Resul
         let (url, w) = server(
             if case == "offline" {
                 2
-            } else if case == "denied" {
+            } else if matches!(case, "denied" | "notFound") {
                 4
             } else {
                 3
@@ -121,16 +144,17 @@ fn keyword_failures_keep_the_local_intent_and_do_not_block_later_sync() -> Resul
                     if case == "offline" {
                         return Reply(503, vec![]);
                     }
-                    return method(
-                        &r,
-                        "Email/set",
-                        json!({"notUpdated":{"m":{"type":"forbidden"}}}),
-                    );
+                    let kind = if case == "notFound" {
+                        "notFound"
+                    } else {
+                        "forbidden"
+                    };
+                    return method(&r, "Email/set", json!({"notUpdated":{"m":{"type":kind}}}));
                 }
                 delta(&r, "s", "s", vec![], vec![])
             },
         );
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         let blobs = FileBlobs::new(root.path());
         assert_eq!(
             client
@@ -195,11 +219,11 @@ fn server_side_errors_keep_the_correct_journal_state() -> Result {
                 _ => Reply(503, vec![]),
             },
         );
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         match case {
-            "createError" => assert!(client.create_mailbox("nested", None).is_err()),
+            "createError" => assert!(client.create_mailbox(&write()?, "nested", None).is_err()),
             "otherMethod" => assert!(matches!(
-                client.destroy_email("m"),
+                client.destroy_email(&write()?, "m"),
                 Err(JmapError::Rejected)
             )),
             _ => assert!(
@@ -244,7 +268,7 @@ fn imap_journals_are_skipped_and_cancellation_keeps_new_jmap_intents_queued() ->
             delta(&r, "s", "s", vec![], vec![])
         }
     });
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     let blobs = FileBlobs::new(root.path());
     client.sync(ACCOUNT, &mut db, &blobs, |_| {}, || false)?;
     assert_eq!(db.pending_moves(ACCOUNT)?.len(), 1);
@@ -273,17 +297,25 @@ fn competing_workers_cannot_repeat_claimed_moves_or_folder_edits() -> Result {
             db.pending_folder_edit(ACCOUNT)?.unwrap().id
         };
         let competing = Archive::open(root.path())?;
-        let (url, server) = server(if is_move { 3 } else { 2 }, move |n, base, r| match n {
+        let (url, server) = server(3, move |n, base, r| match n {
             0 => session(base),
             1 if is_move => method(
                 &r,
                 "Email/get",
                 json!({"state":"s","list":[{"id":"m","mailboxIds":{"in":true}}]}),
             ),
+            1 => method(
+                &r,
+                "Mailbox/get",
+                json!({"state":"f","list":[
+                    {"id":"in","name":"Inbox","role":"inbox"},
+                    {"id":"saved","name":"Saved","role":"archive"}
+                ]}),
+            ),
             _ => delta(&r, "s", "s", vec![], vec![]),
         });
         let boundaries = std::cell::Cell::new(0);
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         client.sync(
             ACCOUNT,
             &mut db,

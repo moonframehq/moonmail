@@ -3,6 +3,7 @@ use {
     rusqlite::params,
 };
 
+#[derive(Clone)]
 pub struct JmapDeletion {
     pub id: i64,
     pub email: String,

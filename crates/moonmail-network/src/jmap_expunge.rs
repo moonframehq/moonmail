@@ -1,10 +1,10 @@
 use {
     crate::{
-        Error, Result,
+        Error, Result, WriteAccess,
         jmap::{Client, JmapError, field},
         jmap_writes::pointer,
+        store::SyncStore,
     },
-    moonmail_store::Archive,
     serde_json::json,
     std::collections::{BTreeSet, HashMap, HashSet},
 };
@@ -12,15 +12,18 @@ use {
 impl Client {
     pub(crate) fn flush_deletions(
         &self,
+        access: &WriteAccess,
         account: &str,
-        archive: &mut Archive,
+        store: &mut SyncStore<'_>,
         stop: &impl Fn() -> bool,
     ) -> Result<()> {
         loop {
             if stop() {
                 return Err(Error::Cancelled);
             }
-            let page = archive.jmap_deletions(account, self.set_batch.min(self.batch as u16))?;
+            let page = store
+                .reader()
+                .jmap_deletions(account, self.set_batch.min(self.batch as u16))?;
             let Some(first) = page.first() else {
                 return Ok(());
             };
@@ -59,7 +62,7 @@ impl Client {
                 return Err(JmapError::Protocol.into());
             }
             let role = moonmail_core::MailboxRole::parse(&first.role).ok_or(JmapError::Protocol)?;
-            let mapped = match archive.role_mailbox(account, role) {
+            let mapped = match store.reader().role_mailbox(account, role) {
                 Ok(id) => Some(id),
                 Err(moonmail_store::Error::Invalid(_)) => None,
                 Err(e) => return Err(e.into()),
@@ -70,7 +73,12 @@ impl Client {
             if stop() {
                 return Err(Error::Cancelled);
             }
-            let claims = archive.claim_jmap_deletions(&page)?;
+            let claims = {
+                let page_owned = page.clone();
+                store.write_low("claim_jmap_deletions", move |archive| {
+                    archive.claim_jmap_deletions(&page_owned)
+                })?
+            };
             let mut destroy = BTreeSet::new();
             let mut update = serde_json::Map::new();
             let mut claimed = Vec::new();
@@ -82,8 +90,11 @@ impl Client {
                 let missing = target.is_none();
                 let present = target.is_some_and(|members| members.contains_key(&op.folder));
                 if !valid || !present {
-                    archive
-                        .finish_expunge(op.id, if valid && missing { "done" } else { "stale" })?;
+                    let op_id = op.id;
+                    let outcome = if valid && missing { "done" } else { "stale" };
+                    store.write_low("finish_expunge", move |archive| {
+                        archive.finish_expunge(op_id, outcome)
+                    })?;
                 } else if target.is_some_and(|folders| folders.len() == 1) {
                     destroy.insert(&op.email);
                     claimed.push((op, "destroyed", "notDestroyed"));
@@ -99,7 +110,8 @@ impl Client {
                 continue;
             }
             // Claim before the network write. A lost response stays unknown until the user retries.
-            let result = self.method(
+            let result = self.change(
+                access,
                 "Email/set",
                 json!({"ifInState":state,"destroy":destroy,"update":update}),
             );
@@ -107,7 +119,10 @@ impl Client {
                 Ok(reply) => reply,
                 Err(JmapError::StateMismatch) => {
                     for (op, _, _) in claimed {
-                        archive.finish_expunge(op.id, "stale")?;
+                        let op_id = op.id;
+                        store.write_low("finish_expunge", move |archive| {
+                            archive.finish_expunge(op_id, "stale")
+                        })?;
                     }
                     continue;
                 },
@@ -122,10 +137,15 @@ impl Client {
                 } else {
                     reply[success].get(&op.email).is_some()
                 };
+                let op_id = op.id;
                 if acknowledged || reason == Some("notFound") {
-                    archive.finish_expunge(op.id, "done")?;
+                    store.write_low("finish_expunge", move |archive| {
+                        archive.finish_expunge(op_id, "done")
+                    })?;
                 } else if reason.is_some() {
-                    archive.finish_expunge(op.id, "unsupported")?;
+                    store.write_low("finish_expunge", move |archive| {
+                        archive.finish_expunge(op_id, "unsupported")
+                    })?;
                 } else {
                     return Err(JmapError::Protocol.into());
                 }

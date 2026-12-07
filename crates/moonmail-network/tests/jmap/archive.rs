@@ -37,6 +37,7 @@ fn stored_memberships_inventory_and_invalidation_survive_reopen() -> Result {
             raw: MIME,
         },
     )?;
+    db.observe_jmap_batch(&[])?;
     db.observe_jmap(id, uid, &[folder], true, true, &["Label".into()])?;
     db.begin_jmap_inventory()?;
     db.stage_jmap_id("m")?;

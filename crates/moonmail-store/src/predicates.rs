@@ -11,13 +11,17 @@ pub(crate) struct CompiledPredicate {
 }
 
 pub(crate) fn compile(predicate: &MailPredicate) -> Result<CompiledPredicate> {
+    compile_for(predicate, false)
+}
+
+pub(crate) fn compile_for(predicate: &MailPredicate, rule: bool) -> Result<CompiledPredicate> {
     let mut compiled = CompiledPredicate {
         sql: String::new(),
         arguments: Vec::new(),
         terms: Vec::new(),
     };
     let mut nodes = 0;
-    compiled.sql = expression(predicate, &mut compiled, 0, &mut nodes)?;
+    compiled.sql = expression(predicate, &mut compiled, 0, &mut nodes, rule)?;
     Ok(compiled)
 }
 
@@ -26,6 +30,7 @@ fn expression(
     out: &mut CompiledPredicate,
     depth: usize,
     nodes: &mut usize,
+    rule: bool,
 ) -> Result<String> {
     *nodes += 1;
     if depth > 16 || *nodes > 64 {
@@ -43,6 +48,19 @@ fn expression(
     Ok(match predicate {
         MailPredicate::Text(term) => {
             text(&term.value)?;
+            if rule {
+                if term.field != moonmail_core::TextField::Subject {
+                    return Err(Error::Invalid(
+                        "Entry rules support subject and metadata conditions",
+                    ));
+                }
+                out.arguments
+                    .push(format!("\"{}\"", term.value.trim().replace('"', "\"\"")).into());
+                out.terms.push(term.clone());
+                return Ok(
+                    "m.id IN (SELECT rowid FROM rule_subject WHERE rule_subject MATCH ?)".into(),
+                );
+            }
             out.arguments.push((out.terms.len() as i64).into());
             out.terms.push(term.clone());
             "m.id IN (SELECT id FROM search_terms WHERE term=?)".into()
@@ -85,6 +103,11 @@ fn expression(
             out.arguments.push(value.clone().into());
             "EXISTS(SELECT 1 FROM occurrence_keywords k JOIN keyword_labels l ON l.account=m.account AND l.keyword=k.keyword WHERE k.message_id=m.id AND l.label=?)".into()
         },
+        MailPredicate::List(value) => {
+            text(value)?;
+            out.arguments.push(crate::lists::canonical_id(value).into());
+            "EXISTS(SELECT 1 FROM message_lists l WHERE l.message_id=m.id AND l.list_id=?)".into()
+        },
         MailPredicate::Starred => {
             "EXISTS(SELECT 1 FROM occurrences o WHERE o.message_id=m.id AND o.flagged=1)".into()
         },
@@ -96,14 +119,16 @@ fn expression(
             out.arguments.push((*value).into());
             "m.date<?".into()
         },
-        MailPredicate::Not(child) => format!("NOT ({})", expression(child, out, depth + 1, nodes)?),
+        MailPredicate::Not(child) => {
+            format!("NOT ({})", expression(child, out, depth + 1, nodes, rule)?)
+        },
         MailPredicate::All(children) | MailPredicate::Any(children) => {
             if children.is_empty() || children.len() > 64 {
                 return Err(Error::Invalid("Empty or oversized Boolean search group"));
             }
             let parts = children
                 .iter()
-                .map(|child| expression(child, out, depth + 1, nodes))
+                .map(|child| expression(child, out, depth + 1, nodes, rule))
                 .collect::<Result<Vec<_>>>()?;
             format!(
                 "({})",
@@ -126,32 +151,48 @@ impl Archive {
         index: &I,
         predicate: &MailPredicate,
     ) -> std::result::Result<(), SearchError<I::Error>> {
+        self.prepare_predicate_with_session(index, None, predicate)
+    }
+
+    pub fn prepare_predicate_with_session<I: SearchIndex>(
+        &mut self,
+        index: &I,
+        session: Option<&I>,
+        predicate: &MailPredicate,
+    ) -> std::result::Result<(), SearchError<I::Error>> {
         let compiled = compile(predicate)?;
-        let transaction = self.connection.transaction().map_err(Error::from)?;
+        // Only the connection's TEMP database is written: never acquire a main write lock.
+        let transaction =
+            crate::archive::read_transaction(&self.connection).map_err(Error::from)?;
         transaction.execute_batch("CREATE TEMP TABLE IF NOT EXISTS search_terms(term INTEGER,id INTEGER,PRIMARY KEY(term,id)); DELETE FROM search_terms;").map_err(Error::from)?;
         let mut failure = None;
         {
             let mut insert = transaction
-                .prepare("INSERT INTO search_terms VALUES (?1,?2)")
+                .prepare("INSERT OR IGNORE INTO search_terms VALUES (?1,?2)")
                 .map_err(Error::from)?;
-            index
-                .visit_terms(&compiled.terms, |term, id| {
-                    let result = i64::try_from(id.0)
-                        .map_err(|_| Error::Invalid("Invalid search ID"))
-                        .and_then(|id| {
-                            insert
-                                .execute(params![term as i64, id])
-                                .map_err(Error::from)
-                        });
-                    match result {
-                        Ok(_) => true,
-                        Err(error) => {
-                            failure = Some(error);
-                            false
-                        },
-                    }
-                })
-                .map_err(SearchError::Index)?;
+            for index in std::iter::once(index).chain(session) {
+                index
+                    .visit_terms(&compiled.terms, |term, id| {
+                        let result = i64::try_from(id.0)
+                            .map_err(|_| Error::Invalid("Invalid search ID"))
+                            .and_then(|id| {
+                                insert
+                                    .execute(params![term as i64, id])
+                                    .map_err(Error::from)
+                            });
+                        match result {
+                            Ok(_) => true,
+                            Err(error) => {
+                                failure = Some(error);
+                                false
+                            },
+                        }
+                    })
+                    .map_err(SearchError::Index)?;
+                if failure.is_some() {
+                    break;
+                }
+            }
         }
         if let Some(error) = failure {
             return Err(error.into());

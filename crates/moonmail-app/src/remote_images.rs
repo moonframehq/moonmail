@@ -23,7 +23,7 @@ use {
 pub const MAX_IMAGES: usize = 16;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -50,7 +50,7 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-struct PublicDns;
+pub(crate) struct PublicDns;
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {

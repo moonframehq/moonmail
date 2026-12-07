@@ -1,7 +1,7 @@
 use {
     crate::{
         Account, Error, ExposeSecret, LoginSecret, Provider, Result, SecretString, TlsMode,
-        auth::account_bearer, validate_address,
+        WriteAccess, auth::account_bearer, validate_address,
     },
     moonmail_core::BlobStore,
     moonmail_store::Draft,
@@ -15,6 +15,8 @@ pub enum SubmitError {
     Account(#[source] Box<Error>),
     #[error("SMTP connection/authentication failed before submission")]
     Connect(#[source] mail_send::Error),
+    #[error("Mail server rejected this message (SMTP {0}); return it to Drafts to edit it")]
+    Rejected(u16),
     #[error("SMTP delivery outcome is uncertain; check Sent before composing a replacement")]
     Unknown(#[source] mail_send::Error),
     #[error("SMTP TLS configuration failed: {0}")]
@@ -27,15 +29,17 @@ pub enum SubmitError {
 /// is conservatively unknown and must never trigger an automatic retry.
 pub trait Submission {
     type Error: std::error::Error + Send + Sync + 'static;
+    /// Submitting changes the server, so it needs the account's [`WriteAccess`].
     fn submit(
         &mut self,
+        access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
     ) -> std::result::Result<(), Self::Error>;
 
     /// The conservative default forbids retries. Override only when the adapter
-    /// can prove no recipient submission began (including no partial delivery).
+    /// can prove the server accepted no delivery, including partial delivery.
     fn failure(_error: &Self::Error) -> SubmissionFailure {
         SubmissionFailure::Unknown
     }
@@ -62,6 +66,7 @@ impl Submission for SmtpSubmission {
     }
     fn submit(
         &mut self,
+        _access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
@@ -74,6 +79,7 @@ impl SmtpSubmission {
     /// Submit once using caller-supplied TLS trust, preserving normal authentication.
     pub fn submit_with_tls(
         &self,
+        _access: &WriteAccess,
         connector: tokio_rustls::TlsConnector,
         sender: &str,
         recipients: &[String],
@@ -104,7 +110,17 @@ impl SmtpSubmission {
                         raw,
                     ))
                     .await
-                    .map_err(SubmitError::Unknown)?;
+                    .map_err(|error| match error {
+                        // send() issues one DATA only after all RCPTs succeed.
+                        // An explicit negative reply rejects that transaction;
+                        // losing the final reply leaves its outcome uncertain.
+                        mail_send::Error::UnexpectedReply(reply)
+                            if (400..600).contains(&reply.code()) =>
+                        {
+                            SubmitError::Rejected(reply.code())
+                        },
+                        other => SubmitError::Unknown(other),
+                    })?;
                 Ok(())
             })
     }
@@ -151,11 +167,22 @@ impl SmtpSubmission {
             Some(connector) => connector,
             None => {
                 // HTTP and SMTP enable different rustls providers in the same binary.
-                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_platform_verifier()?
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()?;
+                // A pinned host must present exactly the pinned certificate.
+                let config = match self.account.certificate_pin(&self.account.smtp_host) {
+                    Some(pin) => builder
+                        .dangerous()
+                        .with_custom_certificate_verifier(Arc::new(
+                            crate::certificate_trust::PinnedVerifier::new(
+                                &self.account.smtp_host,
+                                pin,
+                                provider,
+                            ),
+                        )),
+                    None => builder.with_platform_verifier()?,
+                }
                 .with_no_client_auth();
                 Arc::new(config).into()
             },
@@ -375,25 +402,46 @@ fn build_message(
     if draft.subject.chars().any(char::is_control) {
         return Err(Error::Invalid("Subject cannot contain control characters"));
     }
+    if draft.redirect.is_some() {
+        return Err(Error::Invalid(
+            "A redirect resends its original message; prepare it as a redirect",
+        ));
+    }
     let mut builder = mail_builder::MessageBuilder::new()
         .subject(draft.subject.as_str())
-        .message_id(format!("{}@moonmail.local", uuid::Uuid::new_v4()))
+        .message_id(crate::message_id::message_id(
+            draft
+                .identity
+                .as_ref()
+                .map_or(account.email.as_str(), |identity| identity.address.as_str()),
+        ))
         .text_body(draft.body.as_str());
+    if draft.markdown {
+        builder = builder.html_body(crate::markdown::html_alternative(&draft.body)?);
+    }
     if let Some(identity) = &draft.identity {
         crate::validate_identity(identity)?;
+        // An unnamed identity for the account's own address takes the account's name.
+        let name = if identity.name.is_empty()
+            && crate::recipients::address_key(&identity.address)
+                == crate::recipients::address_key(&account.email)
+        {
+            account.name.as_str()
+        } else {
+            identity.name.as_str()
+        };
         builder = builder.from(mail_builder::headers::address::Address::new_address(
-            if identity.name.is_empty() {
-                None
-            } else {
-                Some(identity.name.as_str())
-            },
+            (!name.is_empty()).then_some(name),
             identity.address.as_str(),
         ));
         if !identity.reply_to.is_empty() {
             builder = builder.reply_to(identity.reply_to.as_str());
         }
     } else {
-        builder = builder.from(account.email.as_str());
+        builder = builder.from(mail_builder::headers::address::Address::new_address(
+            (!account.name.is_empty()).then_some(account.name.as_str()),
+            account.email.as_str(),
+        ));
     }
     builder = if to.is_empty() {
         builder.to(mail_builder::headers::address::Address::new_group(
@@ -407,11 +455,23 @@ fn build_message(
         builder = builder.cc(header_addresses(&cc));
     }
     for (attachment, bytes) in draft.attachments.iter().zip(attachments) {
-        builder = builder.attachment(
-            "application/octet-stream",
-            attachment.name.as_str(),
-            bytes.as_slice(),
-        );
+        builder = if attachment.calendar_reply {
+            builder.attachment(
+                mail_builder::headers::content_type::ContentType::new("text/calendar")
+                    .attribute("method", "REPLY")
+                    .attribute("charset", "utf-8"),
+                attachment.name.as_str(),
+                bytes.as_slice(),
+            )
+        } else if crate::attached_message::is_message(&attachment.name) {
+            crate::attached_message::attach(builder, &attachment.name, bytes)
+        } else {
+            builder.attachment(
+                "application/octet-stream",
+                attachment.name.as_str(),
+                bytes.as_slice(),
+            )
+        };
     }
     // Bcc exists solely in the durable envelope; never attach it to the builder.
     let references = reply_references(draft)?;

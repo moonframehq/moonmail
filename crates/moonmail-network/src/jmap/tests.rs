@@ -52,3 +52,90 @@ fn streaming_limit_is_enforced_without_a_content_length()
     server.join().map_err(|_| "fixture panicked")??;
     Ok(())
 }
+
+#[test]
+fn read_only_allows_only_reading_methods() {
+    for method in [
+        "Email/get",
+        "Email/query",
+        "Email/changes",
+        "Mailbox/get",
+        "Email/queryChanges",
+        "Identity/get",
+    ] {
+        assert!(reads_only(method), "{method}");
+    }
+    for method in [
+        "Email/set",
+        "Mailbox/set",
+        "Email/import",
+        "Email/copy",
+        "EmailSubmission/set",
+        "Blob/upload",
+        "get",
+        "",
+    ] {
+        assert!(!reads_only(method), "{method}");
+    }
+}
+
+#[test]
+fn read_only_client_guards_reject_write_methods_without_network_io()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+    let socket = TcpListener::bind("127.0.0.1:0")?;
+    let address = socket.local_addr()?;
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = socket.accept()?;
+        for line in BufReader::new(&stream).lines() {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        let body = json!({
+            "apiUrl": "/api",
+            "downloadUrl": "/download/{accountId}/{blobId}",
+            "uploadUrl": "/upload/{accountId}",
+            "eventSourceUrl": "/events",
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "accounts": {"a": {"accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}},
+            "capabilities": {
+                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 2},
+                "urn:ietf:params:jmap:mail": {}
+            }
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let client = Client::discover(&format!("http://{address}/session"), "fixture".into())?;
+    server.join().map_err(|_| "fixture panicked")??;
+    assert!(matches!(
+        client.calls(&[json!(["Email/set", {}, "a"])], false),
+        Err(JmapError::ReadOnly)
+    ));
+    assert!(matches!(
+        client.method("Email/set", json!({})),
+        Err(JmapError::ReadOnly)
+    ));
+    #[cfg(not(feature = "read-only"))]
+    {
+        let access = crate::Account::fastmail("writer@example.org")?.write_access()?;
+        assert!(matches!(
+            client.upload(&access, b"raw"),
+            Err(JmapError::ReadOnly)
+        ));
+        assert!(matches!(
+            client.change(&access, "Email/set", json!({})),
+            Err(JmapError::ReadOnly)
+        ));
+    }
+    Ok(())
+}

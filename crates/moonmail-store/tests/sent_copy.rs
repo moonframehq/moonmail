@@ -35,3 +35,50 @@ fn version_nineteen_migration_preserves_outbox_without_inventing_append_intent()
     assert!(archive.prepare_sent_copy(id, false).is_err());
     Ok(())
 }
+
+#[test]
+fn verified_sent_copy_leaves_the_default_outbox_but_stays_in_history() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut queue = |name: &str| -> Result<i64> {
+        let draft = Draft {
+            id: name.into(),
+            account: "me@example.org".into(),
+            ..Default::default()
+        };
+        let blob = blobs.put(name.as_bytes())?;
+        Ok(archive.queue_with_message_id(
+            &draft,
+            &draft.account,
+            &blob,
+            &["peer@example.org".into()],
+            Some(&format!("{name}@example.org")),
+        )?)
+    };
+    let (verified, filed, queued) = (queue("verified")?, queue("filed")?, queue("queued")?);
+    for id in [verified, filed] {
+        archive.prepare_sent_copy(id, true)?;
+        assert!(archive.claim_send(id)?);
+        archive.send_result(id, "sent", "Accepted")?;
+        assert!(archive.claim_sent_copy(id, "Sent")?);
+        archive.sent_copy_result(id, "confirm", "Filed on server; awaiting read-back")?;
+    }
+    archive.observed_sent_copy(verified, "Sent")?;
+    let ids = |history| -> Result<Vec<i64>> {
+        Ok(archive
+            .outbox_view(None, 50, history)?
+            .rows
+            .into_iter()
+            .map(|item| item.id)
+            .collect())
+    };
+    // An unverified filing still needs attention; a verified one is history.
+    assert_eq!(ids(false)?, vec![queued, filed]);
+    assert_eq!(ids(true)?, vec![queued, filed, verified]);
+    assert_eq!(archive.outbox_pending_count()?, 2);
+    assert_eq!(archive.outbox_count()?, 3);
+    archive.cancel_outbox(queued)?;
+    assert_eq!(ids(false)?, vec![filed]);
+    Ok(())
+}

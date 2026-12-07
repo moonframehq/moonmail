@@ -61,7 +61,10 @@ pub(super) fn sanitize_images(
         .rm_tags(&["form", "input", "video", "audio", "source"])
         .rm_tag_attributes("a", &["href", "hreflang"])
         .link_rel(None)
-        .add_tag_attributes("table", &["bgcolor", "width", "cellspacing", "cellpadding"])
+        .add_tag_attributes(
+            "table",
+            &["bgcolor", "width", "cellspacing", "cellpadding", "border"],
+        )
         .add_tag_attributes("td", &["bgcolor", "width", "valign"])
         .add_tag_attributes("th", &["bgcolor", "width", "valign"])
         .add_tag_attributes("tr", &["bgcolor"])
@@ -75,7 +78,10 @@ pub(super) fn sanitize_images(
             if attribute == "bgcolor" {
                 return style::color(value).map(std::borrow::Cow::Owned);
             }
-            if matches!(attribute, "width" | "cellpadding" | "cellspacing") {
+            if matches!(
+                attribute,
+                "width" | "cellpadding" | "cellspacing" | "border"
+            ) {
                 let (digits, suffix) = value
                     .trim()
                     .strip_suffix('%')
@@ -84,6 +90,8 @@ pub(super) fn sanitize_images(
                     100
                 } else if attribute == "width" {
                     1200
+                } else if attribute == "border" {
+                    8
                 } else {
                     64
                 };
@@ -200,6 +208,20 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn legacy_table_borders_survive_bounded_and_links_keep_their_text() {
+        let page = super::html(
+            r#"<table border="1"><tr><td><a href="https://example.org/x">Docs</a></td></tr></table><table border="900"></table><table border="x"></table>"#,
+        );
+        assert!(page.contains(r#"<table border="1">"#));
+        assert!(page.contains(r#"<table border="8">"#));
+        assert!(page.contains("<table>"));
+        assert!(page.contains("<a>Docs</a>") && !page.contains("href="));
+        // The stylesheet draws borders for border tables and link styling for anchors.
+        assert!(page.contains(r#"table[border]:not([border="0"])"#));
+        assert!(page.contains("a {"));
     }
 
     #[test]

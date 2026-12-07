@@ -235,8 +235,8 @@ fn imports_newest_first_and_picks_up_arrivals_and_resumes() -> Result<()> {
     let mut archive = Archive::open(vault.store.path())?;
     let db = open(&vault.path())?;
     let account = archive.msgvault_accounts()?.remove(0);
-    let mut mirror = Mirror::new(&mut archive, &db, &account)?;
-    mirror.archive.begin_msgvault(ADA, 450)?;
+    archive.begin_msgvault(ADA, 450)?;
+    let mut mirror = Mirror::new(Target::Direct(&mut archive), &db, &account)?;
     assert_eq!(mirror.batch(451, false)?, Some((251, 200)));
     drop(mirror);
     let states = archive.msgvault_states(ADA)?;
@@ -288,7 +288,7 @@ fn a_removal_during_import_is_not_undone_by_the_import() -> Result<()> {
     let db = open(&vault.path())?;
     let account = archive.msgvault_accounts()?.remove(0);
     Archive::open(vault.store.path())?.remove_msgvault(ADA)?;
-    let mut mirror = Mirror::new(&mut archive, &db, &account)?;
+    let mut mirror = Mirror::new(Target::Direct(&mut archive), &db, &account)?;
     assert_eq!(mirror.ingest(&mut |_| {})?, 0);
     drop(mirror);
     assert!(archive.mailboxes()?.iter().all(|b| b.account != ADA));
@@ -449,11 +449,36 @@ fn views_across_accounts_show_a_mirrored_message_once() -> Result<()> {
             ("Synced twice".into(), "ada@example.test".into()),
         ]
     );
+    let merged = MailQuery {
+        unified_inbox: true,
+        ..MailQuery::default()
+    };
+    assert_eq!(subjects(merged.clone())?, subjects(MailQuery::default())?);
+    assert_eq!(archive.unified_inbox_unread()?, 2);
     let mirror = MailQuery {
         account: Some(ADA.into()),
         ..MailQuery::default()
     };
     assert_eq!(subjects(mirror)?.len(), 2);
+    let primary = archive
+        .page(&merged, 50)?
+        .rows
+        .into_iter()
+        .find(|row| row.subject == "Synced twice")
+        .context("primary message")?
+        .id;
+    let filed = archive.mailbox("ada@example.test", "Archive")?;
+    archive.queue_moves(
+        &[primary],
+        Some(inbox),
+        moonmail_store::MoveTarget::Folder(filed),
+    )?;
+    let rows = archive.page(&merged, 50)?.rows;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(archive.message_account(row.id)?, ADA);
+    }
+    assert_eq!(archive.unified_inbox_unread()?, 2);
     Ok(())
 }
 

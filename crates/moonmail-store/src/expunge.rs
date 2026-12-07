@@ -111,17 +111,12 @@ impl Archive {
                 tx.execute(
                     "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
                      VALUES(?1,?2,?3,?4)",
-                    params![account,name,epoch,uid],
+                    params![account, name, epoch, uid],
                 )?
-            }
+            },
             DeletionTarget::Through(upper) => {
-                tx.execute(
-                    "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
-                     SELECT ?1,?2,?3,uid FROM deletion_inventory WHERE mailbox_id=?4 AND epoch=?3 AND uid<=?5
-                     UNION SELECT ?1,?2,?3,uid FROM occurrences WHERE mailbox_id=?4 AND epoch=?3 AND uid<=?5",
-                    params![account,name,epoch,mailbox,upper]
-                )?
-            }
+                Self::queue_folder_uids(&tx, account, mailbox, name, epoch, upper)?
+            },
         };
         tx.commit()?;
         Ok(count)
@@ -170,12 +165,27 @@ impl Archive {
             return Err(Error::Invalid("Invalid deletion state"));
         }
         let tx = self.connection.transaction()?;
-        tx.execute("UPDATE expunge_operations SET state=?2 WHERE id=?1 AND state IN ('unknown','stale','unsupported')",params![id,state])?;
-        if state == "done" {
+        let changed = if state == "dismissed" {
+            tx.execute(
+                "UPDATE expunge_operations SET state=?2 WHERE id=?1 AND state IN ('unknown','stale','unsupported')",
+                params![id, state],
+            )?
+        } else if state == "queued" {
+            tx.execute(
+                "UPDATE expunge_operations SET state='queued' WHERE id=?1 AND state IN ('unknown','unsupported')",
+                [id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE expunge_operations SET state=?2 WHERE id=?1 AND state='unknown'",
+                params![id, state],
+            )?
+        };
+        if changed == 1 && state == "done" {
             tx.execute("DELETE FROM deletion_inventory WHERE (mailbox_id,epoch,uid)=(SELECT m.id,e.epoch,e.uid FROM expunge_operations e JOIN mailboxes m ON m.account=e.account AND m.name=e.mailbox WHERE e.id=?1 AND e.state='done' AND e.epoch>0)",[id])?;
             tx.execute("DELETE FROM occurrences WHERE (mailbox_id,epoch,uid)=(SELECT m.id,e.epoch,e.uid FROM expunge_operations e JOIN mailboxes m ON m.account=e.account AND m.name=e.mailbox WHERE e.id=?1 AND e.state='done' AND e.epoch>0)",[id])?;
         }
-        if matches!(state, "done" | "dismissed") {
+        if changed == 1 && matches!(state, "done" | "dismissed") {
             tx.execute("UPDATE drafts SET pending_remote_delete=0 WHERE id=(SELECT draft_id FROM expunge_operations WHERE id=?1) AND NOT EXISTS(SELECT 1 FROM expunge_operations WHERE draft_id=drafts.id AND state NOT IN ('done','dismissed'))",[id])?;
         }
         tx.commit()?;

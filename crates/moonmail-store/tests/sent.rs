@@ -110,3 +110,53 @@ fn duplicate_roles_are_not_guessed_and_explicit_override_selects_only_one_folder
     assert_eq!(archive.outbox_item(id)?.state, "sent");
     Ok(())
 }
+
+#[test]
+fn queue_saved_draft_commits_only_the_approved_snapshot() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let editor = Archive::open(dir.path())?;
+    let draft = Draft {
+        id: "approval".into(),
+        account: "me@example.org".into(),
+        body: "Original".into(),
+        ..Default::default()
+    };
+    let approved = archive.add_request("test", "send", &draft.id, "send")?;
+    let other = archive.add_request("test", "send", &draft.id, "send again")?;
+    let queue = |archive: &mut Archive, request| {
+        archive.queue_saved_draft(&draft, &draft.account, "frozen", &[], None, Some(request))
+    };
+    editor.save_draft(&draft)?;
+    let edited = Draft {
+        body: "Newer body".into(),
+        ..draft.clone()
+    };
+    editor.save_draft(&edited)?;
+    assert!(queue(&mut archive, approved).is_err());
+    assert_eq!(archive.draft(&draft.id)?, Some(edited));
+    editor.discard_draft(&draft.id)?;
+    assert!(queue(&mut archive, approved).is_err());
+    assert_eq!(archive.outbox_count()?, 0);
+    assert_eq!(archive.pending_requests()?.len(), 2);
+    editor.save_draft(&draft)?;
+    assert!(queue(&mut archive, -1).is_err());
+    queue(&mut archive, approved)?;
+    assert_eq!(archive.outbox_count()?, 1);
+    assert!(archive.draft(&draft.id)?.is_none());
+    assert_eq!(
+        archive
+            .agent_request(approved)?
+            .ok_or("missing approval")?
+            .state,
+        "done"
+    );
+    assert_eq!(
+        archive
+            .agent_request(other)?
+            .ok_or("missing request")?
+            .state,
+        "expired"
+    );
+    Ok(())
+}

@@ -31,7 +31,7 @@ fn expanded_threads_page_all_members_skip_controls_and_reject_stale_pages() -> R
         }
     }
     drop(archive);
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_related_page_size(50);
     mail.initialize()?;
     mail.query.mailbox = Some(inbox);
     mail.query.threaded = true;
@@ -141,7 +141,7 @@ fn related_navigation_keeps_anchor_and_resets_cursors_on_query_changes() -> Resu
         )?;
     }
     drop(archive);
-    let mut mail = Mail::new(dir.path().to_owned(), true);
+    let mut mail = Mail::new(dir.path().to_owned(), true).with_related_page_size(50);
     mail.initialize()?;
     let anchor = mail.anchor.context("missing anchor")?;
     let first = mail
@@ -182,5 +182,186 @@ fn related_navigation_keeps_anchor_and_resets_cursors_on_query_changes() -> Resu
     mail.handle(data(json!({"action":"select","id":second.rows[0].id})))?;
     assert_eq!(mail.anchor, Some(second.rows[0].id));
     assert!(mail.related_before.is_none());
+    Ok(())
+}
+
+#[test]
+fn reply_branches_collapse_independently_and_restore_their_descendants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("me@example.com", "Inbox")?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut ids = Vec::new();
+    for (n, parent) in [None, Some(0), Some(0), Some(1)].into_iter().enumerate() {
+        let reference = parent.map_or_else(String::new, |p| {
+            format!("In-Reply-To: <m{p}@example.test>\r\n")
+        });
+        let raw = format!(
+            "From: peer@example.test\r\nTo: me@example.com\r\nMessage-ID: <m{n}@example.test>\r\n{reference}Subject: Review {n}\r\n\r\nHello"
+        );
+        ids.push(archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &blobs,
+            moonmail_store::IncomingMessage {
+                account: "me@example.com",
+                mailbox: inbox,
+                origin: &n.to_string(),
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: n as i64,
+                raw: raw.as_bytes(),
+            },
+        )?);
+    }
+    drop(archive);
+    let mut mail = Mail::new(dir.path().into(), false);
+    mail.initialize()?;
+    mail.query.threaded = true;
+    mail.refresh()?;
+    let group = mail.page.rows[0].id;
+    mail.handle(data(json!({"action":"expand","id":group})))?;
+    let rows = mail.listing()?;
+    assert_eq!(
+        rows.iter().map(|r| r["id"].as_u64()).collect::<Vec<_>>(),
+        [
+            Some(ids[0].0),
+            Some(ids[1].0),
+            Some(ids[3].0),
+            Some(ids[2].0)
+        ]
+    );
+    assert_eq!(rows[2]["depth"], 2);
+    let toggle = json!({"action":"thread_branch","id":ids[1],"group":group});
+    mail.handle(data(toggle.clone()))?;
+    assert_eq!(mail.listing()?.len(), 3);
+    mail.handle(data(toggle))?;
+    assert_eq!(mail.listing()?, rows);
+    Ok(())
+}
+
+#[test]
+fn select_all_in_correspondence_trashes_every_related_message_across_folders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let sent = archive.mailbox("you@example.com", "Sent")?;
+    let elsewhere = archive.mailbox("you@example.com", "Elsewhere")?;
+    let trash = archive.mailbox("you@example.com", "Trash")?;
+    archive.mailbox_server_role(trash, Some(MailboxRole::Trash))?;
+    let mut ingest = |n: usize, from: &str, to: &str, mailbox: i64| {
+        let raw = format!(
+            "From: {from}\r\nTo: {to}\r\nSubject: Synthetic {n}\r\nMessage-ID: <{n}@example.org>\r\n\r\nBody"
+        );
+        archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &FileBlobs::new(dir.path()),
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox,
+                origin: &format!("{mailbox}-{n}"),
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: n as i64,
+                raw: raw.as_bytes(),
+            },
+        )
+    };
+    // More than one store batch, split across Inbox and Sent.
+    let mut related = Vec::new();
+    for n in 0..130 {
+        related.push(ingest(n, "peer@example.org", "you@example.com", inbox)?);
+    }
+    for n in 130..135 {
+        related.push(ingest(n, "you@example.com", "peer@example.org", sent)?);
+    }
+    let unrelated = ingest(200, "other@example.org", "you@example.com", inbox)?;
+    // The same message in two folders has no single source: it is skipped
+    // rather than blocking the rest.
+    let doubled = ingest(300, "peer@example.org", "you@example.com", inbox)?;
+    archive.queue_copies(
+        &[doubled],
+        Some(inbox),
+        moonmail_store::MoveTarget::Folder(elsewhere),
+    )?;
+    drop(archive);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.query.mailbox = Some(inbox);
+    mail.refresh()?;
+    mail.handle(data(json!({"action":"select","id":related[0].0})))?;
+    mail.handle(data(json!({"action":"related","id":related[132].0})))?;
+    mail.handle(data(json!({"action":"select_all"})))?;
+    assert_eq!(mail.checked.len(), related.len() + 1);
+    assert!(mail.checked.contains(&doubled));
+    assert!(!mail.checked.contains(&unrelated));
+
+    mail.handle(data(json!({"action":"trash_messages"})))?;
+    assert!(mail.checked.is_empty());
+    assert!(mail.status.contains("1 skipped"), "{}", mail.status);
+    let in_folder = |mail: &Mail, mailbox: i64| -> Result<HashSet<MessageId>> {
+        let mut query = mail.query.clone();
+        query.mailbox = Some(mailbox);
+        Ok(mail
+            .archive()?
+            .page(&query, 1000)?
+            .rows
+            .iter()
+            .map(|r| r.id)
+            .collect())
+    };
+    assert_eq!(in_folder(&mail, trash)?, related.iter().copied().collect());
+    assert_eq!(
+        in_folder(&mail, inbox)?,
+        HashSet::from([unrelated, doubled])
+    );
+    assert!(in_folder(&mail, sent)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_main_list_click_drops_a_correspondence_select_all() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let raw = format!(
+            "From: peer@example.org\r\nTo: you@example.com\r\nSubject: Synthetic {n}\r\nMessage-ID: <{n}@example.org>\r\n\r\nBody"
+        );
+        ids.push(archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &FileBlobs::new(dir.path()),
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: &n.to_string(),
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: n,
+                raw: raw.as_bytes(),
+            },
+        )?);
+    }
+    drop(archive);
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    mail.query.mailbox = Some(inbox);
+    mail.refresh()?;
+    mail.handle(data(json!({"action":"select","id":ids[0].0})))?;
+    mail.handle(data(json!({"action":"related","id":ids[1].0})))?;
+    mail.handle(data(json!({"action":"select_all"})))?;
+    assert_eq!(mail.checked.len(), 3);
+    // Delete would otherwise file messages no longer highlighted anywhere.
+    mail.handle(data(json!({"action":"select","id":ids[2].0})))?;
+    assert!(mail.checked.is_empty());
+    assert!(mail.status.is_empty(), "{}", mail.status);
+    assert_eq!(mail.move_selection(), [ids[2]]);
     Ok(())
 }

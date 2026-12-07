@@ -3,9 +3,9 @@ use {
     moonmail_core::{BlobStore, MailRepository, MailboxRole, MimeAttachments, MimeParser},
     moonmail_mime::{MailparseParser, StalwartParser},
     moonmail_network::{
-        Account, IncomingMail, LoginSecret, Provider, ReplyMode, RustImap, SmtpSubmission,
-        Submission, SubmissionFailure, SubmitError, TlsMode, compose_reply,
-        prepare_message_with_attachments, synchronize_cancellable, transmit_queued,
+        Account, IncomingMail, LoginSecret, Provider, RemoteChanges, ReplyMode, RustImap,
+        SmtpSubmission, Submission, SubmissionFailure, SubmitError, TlsMode, WriteAccess,
+        compose_reply, prepare_message_with_attachments, synchronize_cancellable,
     },
     moonmail_store::{Archive, Draft, DraftAttachment, FileBlobs},
     moonmail_test_maild::{ACCOUNTS, Config, Endpoints, PASSWORD, Server},
@@ -16,6 +16,12 @@ use {
 mod stalwart_mail;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 
 struct Fixture {
     _server: Option<Server>,
@@ -45,6 +51,18 @@ impl Fixture {
                 (Some(server), endpoints, ca)
             };
         Self::trusted(server, endpoints, ca, None)
+    }
+
+    /// A local daemon whose `SEARCH HEADER` finds nothing, like Stalwart 0.15.5.
+    fn header_search_misses(server_sent: bool) -> Result<Self> {
+        let server = Server::start(Config {
+            server_sent,
+            header_search_misses: true,
+            ..Default::default()
+        })?;
+        let endpoints = server.endpoints.clone();
+        let ca = server.ca_der.clone();
+        Self::trusted(Some(server), endpoints, ca, None)
     }
 
     fn stalwart(bearer: bool) -> Result<Self> {
@@ -172,12 +190,13 @@ impl Submission for TrustedSubmission<'_> {
     type Error = SubmitError;
     fn submit(
         &mut self,
+        _access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
     ) -> std::result::Result<(), SubmitError> {
         self.smtp
-            .submit_with_tls(self.fixture.smtp.clone(), sender, recipients, raw)
+            .submit_with_tls(_access, self.fixture.smtp.clone(), sender, recipients, raw)
     }
     fn failure(error: &SubmitError) -> SubmissionFailure {
         SmtpSubmission::failure(error)
@@ -202,29 +221,26 @@ impl Peer {
             &recipients,
             parsed.message_id.as_deref(),
         )?;
-        archive.prepare_sent_copy(id, !server_sent)?;
-        transmit_queued(
+        let mut account = self.account.clone();
+        account.sent_copy = if server_sent {
+            moonmail_network::SentCopy::Server
+        } else {
+            moonmail_network::SentCopy::Append
+        };
+        moonmail_network::send_smtp_with(
             &archive,
-            &self.account.email,
+            &account,
             id,
             &blobs,
             &mut TrustedSubmission {
                 smtp: SmtpSubmission {
-                    account: self.account.clone(),
+                    account: account.clone(),
                     secret: self.secret.clone(),
                 },
                 fixture,
             },
+            || RustImap::connect_with_tls(&account, &self.secret, &fixture.imap),
         )?;
-        if !server_sent {
-            moonmail_network::save_sent_copy(
-                &mut fixture.incoming(self)?,
-                &self.account,
-                &archive,
-                &blobs,
-                id,
-            )?;
-        }
         Ok((id, raw))
     }
 
@@ -323,6 +339,7 @@ fn round_trip(fixture: &Fixture, mode: TlsMode, server_sent: bool) -> Result {
         subject: format!("Local round trip {}", uuid::Uuid::new_v4()),
         body: "Unicode café 🌙\n.dot-stuffed line\n".into(),
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "fixture".into(),
             name: "fixture.bin".into(),
             blob: FileBlobs::attachments(a.root.path()).put(bytes)?,
@@ -380,7 +397,7 @@ fn round_trip(fixture: &Fixture, mode: TlsMode, server_sent: bool) -> Result {
         assert_eq!(item.sent_status, "visible");
         assert_eq!(
             item.sent_copy_state,
-            if server_sent { "server" } else { "saved" }
+            if server_sent { "server" } else { "verified" }
         );
     }
     if fixture.stalwart_credentials.is_some() {
@@ -410,6 +427,337 @@ fn local_round_trip() -> Result {
     let fixture = Fixture::new(true, false)?;
     for mode in [TlsMode::Implicit, TlsMode::Starttls] {
         round_trip(&fixture, mode, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fastmail_verifies_sent_with_and_without_server_filing() -> Result {
+    for server_files in [false, true] {
+        let fixture = Fixture::new(false, server_files)?;
+        let mut sender = fixture.peer(0, TlsMode::Implicit)?;
+        sender.account.provider = Provider::Fastmail;
+        let recipient = fixture.peer(1, TlsMode::Implicit)?;
+        // Sending must also work before the first mailbox sync.
+        let draft = Draft {
+            id: "verify".into(),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Sent verification".into(),
+            body: "One submission".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
+        assert_eq!(
+            archive.outbox_item(id)?.sent_copy_detail,
+            if server_files {
+                "Existing copy verified in IMAP Sent"
+            } else {
+                "Filed and verified in IMAP Sent"
+            }
+        );
+        assert!(archive.retry_outbox(id).is_err());
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &write()?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        fixture.sync(&recipient)?;
+        fixture.sync(&sender)?;
+        recipient.observe(&raw, MailboxRole::Inbox)?;
+        sender.observe(&raw, MailboxRole::Sent)?;
+        assert_eq!(archive.outbox_item(id)?.sent_status, "visible");
+    }
+    Ok(())
+}
+
+#[test]
+fn sent_copy_is_verified_when_header_search_finds_nothing() -> Result {
+    // (provider, the server files its own copy)
+    for (provider, server_files) in [
+        (Provider::Other, false),
+        (Provider::Fastmail, false),
+        (Provider::Fastmail, true),
+    ] {
+        let fixture = Fixture::header_search_misses(server_files)?;
+        let mut sender = fixture.peer(0, TlsMode::Implicit)?;
+        sender.account.provider = provider;
+        let recipient = fixture.peer(1, TlsMode::Implicit)?;
+        let draft = Draft {
+            id: format!("search-{provider:?}-{server_files}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Header search misses".into(),
+            body: "Found without SEARCH".into(),
+            ..Default::default()
+        };
+        let mut session = fixture.session(&sender)?;
+        session.select("Sent")?;
+        // The daemon really hides the header from SEARCH.
+        let (id, raw) = sender.send(&fixture, &draft, false)?;
+        let mid = StalwartParser::default()
+            .parse(&raw)?
+            .message_id
+            .ok_or("missing Message-ID")?;
+        session.select("Sent")?;
+        assert!(
+            session
+                .uid_search(format!("HEADER Message-ID \"<{mid}>\""))?
+                .is_empty()
+        );
+        let archive = Archive::open(sender.root.path())?;
+        let item = archive.outbox_item(id)?;
+        assert_eq!(item.sent_copy_state, "verified");
+        assert_eq!(
+            item.sent_copy_detail,
+            if server_files {
+                "Existing copy verified in IMAP Sent"
+            } else {
+                "Filed and verified in IMAP Sent"
+            }
+        );
+        // A copy filed by the server is found, never appended a second time.
+        assert_eq!(session.examine("Sent")?.exists, 1);
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn check_sent_copy_finds_an_earlier_filing_without_header_search() -> Result {
+    let fixture = Fixture::header_search_misses(false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    for state in ["saved", "confirm", "unknown"] {
+        let draft = Draft {
+            id: format!("earlier-{state}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Filed earlier".into(),
+            body: "Already in Sent".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        // Reproduce an earlier filing whose read-back never happened: the
+        // APPENDUID is gone after a restart, so only the header scan remains.
+        archive.request_sent_verification(id)?;
+        assert!(archive.claim_sent_copy(id, "Sent")?);
+        fixture
+            .incoming(&sender)?
+            .append_sent(&write()?, "Sent", &raw)?;
+        archive.sent_copy_result(id, state, "Filed by an earlier version")?;
+        let before = fixture.session(&sender)?.examine("Sent")?.exists;
+        assert_eq!(archive.outbox_pending_count()?, 1);
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &write()?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        let item = archive.outbox_item(id)?;
+        assert_eq!(item.sent_copy_state, "verified");
+        assert_eq!(item.sent_copy_detail, "Filed and verified in IMAP Sent");
+        assert_eq!(fixture.session(&sender)?.examine("Sent")?.exists, before);
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_client_commands_are_answered() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let mut session = fixture.session(&sender)?;
+    let raw = b"From: \"Alice A\" <alice@moonmail.test>\r\nTo: bob@moonmail.test\r\nSubject: Desktop\r\nMessage-ID: <desktop@moonmail.test>\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nPlain\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Rich</p>\r\n--b--\r\n";
+    session.append("INBOX", raw).finish()?;
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let id = text(session.run_command_and_read_response("ID (\"name\" \"client\")")?);
+    assert!(
+        id.contains("* ID (\"name\" \"moonmail-test-maild\""),
+        "{id}"
+    );
+    let lsub = text(session.run_command_and_read_response("LSUB \"\" \"*\"")?);
+    assert!(lsub.contains("* LSUB (\\Sent) \"/\" \"Sent\""), "{lsub}");
+    let delimiter = text(session.run_command_and_read_response("LIST \"\" \"\"")?);
+    assert!(
+        delimiter.contains("* LIST (\\Noselect) \"/\" \"\""),
+        "{delimiter}"
+    );
+    let status = text(
+        session
+            .run_command_and_read_response("STATUS INBOX (MESSAGES UIDNEXT UNSEEN UIDVALIDITY)")?,
+    );
+    assert!(
+        status.contains("MESSAGES 1 UIDNEXT 2 UNSEEN 1 UIDVALIDITY "),
+        "{status}"
+    );
+    session.examine("INBOX")?;
+    // Sequence-number FETCH with ENVELOPE, BODYSTRUCTURE and part sections.
+    let fetched = session.fetch(
+        "1",
+        "(ENVELOPE BODYSTRUCTURE BODY.PEEK[2] BODY.PEEK[HEADER.FIELDS (SUBJECT)])",
+    )?;
+    let message = fetched.iter().next().ok_or("missing message")?;
+    let envelope = message.envelope().ok_or("missing ENVELOPE")?;
+    assert_eq!(envelope.subject.as_deref(), Some(b"Desktop".as_slice()));
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(b"<desktop@moonmail.test>".as_slice())
+    );
+    let from = envelope
+        .from
+        .as_deref()
+        .and_then(<[_]>::first)
+        .ok_or("missing From")?;
+    assert_eq!(from.name.as_deref(), Some(b"Alice A".as_slice()));
+    assert_eq!(from.host.as_deref(), Some(b"moonmail.test".as_slice()));
+    assert!(matches!(
+        message.bodystructure(),
+        Some(imap_proto::BodyStructure::Multipart { .. })
+    ));
+    assert_eq!(
+        message.header(),
+        Some(b"Subject: Desktop\r\n\r\n".as_slice())
+    );
+    let part = imap_proto::SectionPath::Part(vec![2], None);
+    assert_eq!(message.section(&part), Some(b"<p>Rich</p>".as_slice()));
+    assert_eq!(
+        session.search("UNSEEN")?.into_iter().collect::<Vec<_>>(),
+        [1]
+    );
+    // EXAMINE is read-only: a non-PEEK fetch does not set \Seen.
+    session.fetch("1", "BODY[TEXT]")?;
+    assert_eq!(session.search("UNSEEN")?.len(), 1);
+    session.select("INBOX")?;
+    session.store("1", "+FLAGS (\\Flagged)")?;
+    assert_eq!(session.search("FLAGGED")?.len(), 1);
+    session.run_command_and_read_response("UNSELECT")?;
+    Ok(())
+}
+
+#[test]
+fn rejected_recipient_allows_draft_recovery_before_any_delivery() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    let draft = Draft {
+        id: "rejected".into(),
+        account: sender.account.email.clone(),
+        recipients: format!("{}, absent@example.invalid", recipient.account.email),
+        subject: "Correct the address".into(),
+        body: "Editable original".into(),
+        ..Default::default()
+    };
+    assert!(sender.send(&fixture, &draft, true).is_err());
+    let mut archive = Archive::open(sender.root.path())?;
+    let item = archive.outbox()?.pop().ok_or("missing rejected entry")?;
+    assert_eq!(item.state, "failed");
+    assert!(item.detail.contains("550"));
+    let recovered = archive.restore_outbox_draft(item.id, "corrected")?;
+    assert_eq!(recovered.body, draft.body);
+    let mut session = fixture.session(&recipient)?;
+    assert_eq!(session.examine("INBOX")?.exists, 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_accepted_copy_can_be_repaired_once_after_reopening() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    let draft = Draft {
+        id: "legacy".into(),
+        account: sender.account.email.clone(),
+        recipients: recipient.account.email.clone(),
+        subject: "Older accepted message".into(),
+        body: "Frozen before the repair".into(),
+        ..Default::default()
+    };
+    let (id, raw) = sender.send(&fixture, &draft, true)?;
+    let archive = Archive::open(sender.root.path())?;
+    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "server");
+    let mut session = fixture.session(&sender)?;
+    assert_eq!(session.examine("Sent")?.exists, 0);
+    assert_eq!(archive.outbox_pending_count()?, 1);
+    archive.request_sent_verification(id)?;
+    drop(archive);
+    for _ in 0..2 {
+        let archive = Archive::open(sender.root.path())?;
+        moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &write()?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        )?;
+        assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
+        assert!(archive.retry_outbox(id).is_err());
+        assert_eq!(archive.outbox_pending_count()?, 0);
+    }
+    assert_eq!(session.examine("Sent")?.exists, 1);
+    fixture.sync(&recipient)?;
+    recipient.observe(&raw, MailboxRole::Inbox)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_filing_only_observes_remote_state() -> Result {
+    let fixture = Fixture::new(false, false)?;
+    let sender = fixture.peer(0, TlsMode::Implicit)?;
+    let recipient = fixture.peer(1, TlsMode::Implicit)?;
+    for server_committed in [false, true] {
+        let draft = Draft {
+            id: format!("interrupted-{server_committed}"),
+            account: sender.account.email.clone(),
+            recipients: recipient.account.email.clone(),
+            subject: "Interrupted filing".into(),
+            body: "Keep the original".into(),
+            ..Default::default()
+        };
+        let (id, raw) = sender.send(&fixture, &draft, true)?;
+        let archive = Archive::open(sender.root.path())?;
+        archive.request_sent_verification(id)?;
+        assert!(archive.claim_sent_copy(id, "Sent")?);
+        if server_committed {
+            fixture
+                .incoming(&sender)?
+                .append_sent(&write()?, "Sent", &raw)?;
+        }
+        drop(archive);
+        let archive = Archive::open(sender.root.path())?;
+        archive.recover_interrupted_sent_copies()?;
+        archive.request_sent_verification(id)?;
+        let check = moonmail_network::verify_sent_copy(
+            &mut fixture.incoming(&sender)?,
+            &write()?,
+            &sender.account,
+            &archive,
+            &FileBlobs::new(sender.root.path()),
+            id,
+        );
+        assert_eq!(check.is_ok(), server_committed);
+        assert_eq!(
+            archive.outbox_item(id)?.sent_copy_state,
+            if server_committed {
+                "verified"
+            } else {
+                "unknown"
+            }
+        );
+        assert!(archive.retry_outbox(id).is_err());
+        assert_eq!(
+            fixture.session(&sender)?.examine("Sent")?.exists,
+            u32::from(server_committed)
+        );
     }
     Ok(())
 }
@@ -451,6 +799,7 @@ fn trust_authentication_isolation_and_uid_operations() -> Result {
     );
     assert!(
         smtp.submit_with_tls(
+            &write()?,
             fixture.smtp.clone(),
             ACCOUNTS[0],
             &["outside@example.org".into()],
@@ -460,26 +809,26 @@ fn trust_authentication_isolation_and_uid_operations() -> Result {
     );
     let mut alice = fixture.incoming(&a)?;
     let mut bob = fixture.incoming(&b)?;
-    assert!(alice.append_sent("Sent", b"Subject: literal\r\n\r\nsynthetic")?);
+    assert!(alice.append_sent(&write()?, "Sent", b"Subject: literal\r\n\r\nsynthetic")?);
     let snapshot = alice.snapshot("Sent")?;
     assert_eq!(snapshot.messages.len(), 1);
     let uid = snapshot.messages[0].uid;
     let epoch = snapshot.epoch;
     assert!(bob.snapshot("Sent")?.messages.is_empty());
-    alice.flag(uid, "flagged", true)?;
+    alice.flag(&write()?, uid, "flagged", true)?;
     drop(alice);
     let mut alice = fixture.incoming(&a)?;
     let snapshot = alice.snapshot("Sent")?;
     assert_eq!(snapshot.epoch, epoch);
     assert_eq!(snapshot.messages[0].uid, uid);
     assert!(snapshot.messages[0].starred);
-    alice.move_message(uid, "Archive")?;
+    alice.move_message(&write()?, uid, "Archive")?;
     assert!(alice.snapshot("Sent")?.messages.is_empty());
     let moved = alice.snapshot("Archive")?;
     assert_eq!(moved.messages.len(), 1);
-    alice.remove_copied_source(moved.messages[0].uid)?;
+    alice.remove_copied_source(&write()?, moved.messages[0].uid)?;
     assert!(alice.snapshot("Archive")?.messages.is_empty());
-    assert!(alice.append_sent("Archive", b"Subject: next\r\n\r\nnext")?);
+    assert!(alice.append_sent(&write()?, "Archive", b"Subject: next\r\n\r\nnext")?);
     assert!(alice.snapshot("Archive")?.messages[0].uid > moved.messages[0].uid);
     Ok(())
 }
@@ -527,7 +876,8 @@ fn plaintext_auth_is_rejected_and_examine_cannot_mutate_flags() -> Result {
     session.examine("INBOX")?;
     assert!(session.uid_store("1", "+FLAGS (\\Seen)").is_err());
     session.select("INBOX")?;
-    assert!(session.uid_fetch("1", "(BODY[] ENVELOPE)").is_err());
+    // An unsupported item refuses the whole FETCH before BODY[] sets \Seen.
+    assert!(session.uid_fetch("1", "(BODY[] BINARY[1])").is_err());
     let messages = session.uid_fetch("1", "(UID FLAGS)")?;
     assert_eq!(messages.len(), 1);
     assert!(
@@ -539,7 +889,7 @@ fn plaintext_auth_is_rejected_and_examine_cannot_mutate_flags() -> Result {
             .contains(&imap::types::Flag::Seen)
     );
     assert!(
-        session.uid_fetch("999", "ENVELOPE").is_err(),
+        session.uid_fetch("999", "BINARY[1]").is_err(),
         "unsupported FETCH must not silently pass on empty results"
     );
     session.logout()?;
@@ -599,6 +949,7 @@ fn remote_draft_round_trip_replace_pull_send_and_discard() -> Result {
     draft.subject = "revised".into();
     draft.bcc = ACCOUNTS[1].into();
     draft.attachments.push(DraftAttachment {
+        calendar_reply: false,
         id: "slot".into(),
         name: "sample.bin".into(),
         blob: FileBlobs::attachments(a.root.path()).put(b"test")?,
@@ -626,6 +977,7 @@ fn remote_draft_round_trip_replace_pull_send_and_discard() -> Result {
     assert_eq!(store.draft_count()?, 0);
 
     imap.append_draft(
+        &write()?,
         "Drafts",
         b"From: sender@example.org\r\nSubject: foreign\r\n\r\nexternal",
     )?;
@@ -644,11 +996,11 @@ fn incremental_drafts_keep_untouched_messages() -> Result {
     let fixture = Fixture::new(false, false)?;
     let peer = fixture.peer(0, TlsMode::Implicit)?;
     let mut session = fixture.incoming(&peer)?;
-    session.append_draft("Drafts", b"Subject: earlier\r\n\r\none")?;
+    session.append_draft(&write()?, "Drafts", b"Subject: earlier\r\n\r\none")?;
     fixture.sync(&peer)?;
     let archive = Archive::open(peer.root.path())?;
     let first = archive.latest_draft()?.ok_or("missing original draft")?;
-    session.append_draft("Drafts", b"Subject: later\r\n\r\ntwo")?;
+    session.append_draft(&write()?, "Drafts", b"Subject: later\r\n\r\ntwo")?;
     fixture.sync(&peer)?;
     assert_eq!(archive.draft_count()?, 2);
     assert_eq!(
@@ -673,8 +1025,8 @@ fn permanent_delete_is_bound_to_folder_epoch_and_confirmed_uids() -> Result {
         } else {
             "Junk"
         };
-        imap.append_sent(folder, b"Subject: first\r\n\r\nfirst")?;
-        imap.append_sent(folder, b"Subject: second\r\n\r\nsecond")?;
+        imap.append_sent(&write()?, folder, b"Subject: first\r\n\r\nfirst")?;
+        imap.append_sent(&write()?, folder, b"Subject: second\r\n\r\nsecond")?;
         fixture.sync(&a)?;
         let mut store = Archive::open(a.root.path())?;
         let mailbox = store.role_mailbox(&a.account.email, role)?;
@@ -685,7 +1037,7 @@ fn permanent_delete_is_bound_to_folder_epoch_and_confirmed_uids() -> Result {
         observer.select(folder)?;
         observer.uid_store(upper.to_string(), "+FLAGS.SILENT (\\Deleted)")?;
         assert_eq!(
-            imap.expunge_uid(folder, snapshot.epoch.wrapping_add(1), first)?,
+            imap.expunge_uid(&write()?, folder, snapshot.epoch.wrapping_add(1), first)?,
             moonmail_network::ExpungeOutcome::Stale
         );
         assert_eq!(imap.snapshot(folder)?.messages.len(), 2);
@@ -729,7 +1081,7 @@ fn permanent_delete_is_bound_to_folder_epoch_and_confirmed_uids() -> Result {
             role,
             DeletionTarget::Through(upper),
         )?;
-        imap.append_sent(folder, b"Subject: later\r\n\r\nkeep")?;
+        imap.append_sent(&write()?, folder, b"Subject: later\r\n\r\nkeep")?;
         fixture.sync(&a)?;
         let remaining = imap.snapshot(folder)?;
         assert_eq!(remaining.messages.len(), 1);
@@ -757,6 +1109,7 @@ fn scan_recovers_append_without_acknowledgement_by_message_id() -> Result {
     assert!(archive.claim_draft_upload(&draft, revision, "Drafts", message_id)?);
     let mut incoming = fixture.incoming(&peer)?;
     incoming.append_draft(
+        &write()?,
         "Drafts",
         format!("Message-ID: <{message_id}>\r\nSubject: unfinished\r\n\r\n").as_bytes(),
     )?;
@@ -780,7 +1133,11 @@ fn condstore_delta_recovers_after_cancellation_and_reconciles_expunge() -> Resul
     let peer = fixture.peer(0, TlsMode::Implicit)?;
     let mut remote = fixture.incoming(&peer)?;
     for uid in 1..=3 {
-        remote.append_sent("INBOX", format!("Subject: {uid}\r\n\r\nFixture").as_bytes())?;
+        remote.append_sent(
+            &write()?,
+            "INBOX",
+            format!("Subject: {uid}\r\n\r\nFixture").as_bytes(),
+        )?;
     }
     let mut archive = Archive::open(peer.root.path())?;
     let mailbox = archive.mailbox(&peer.account.email, "INBOX")?;
@@ -810,9 +1167,9 @@ fn condstore_delta_recovers_after_cancellation_and_reconciles_expunge() -> Resul
     fixture.sync(&peer)?;
     assert_eq!(archive.sync_checkpoint(mailbox)?, Some(before));
     remote.select_uid("INBOX", 2)?;
-    remote.flag(2, "flagged", true)?;
-    remote.remove_copied_source(1)?;
-    remote.append_sent("INBOX", b"Subject: 4\r\n\r\nFixture")?;
+    remote.flag(&write()?, 2, "flagged", true)?;
+    remote.remove_copied_source(&write()?, 1)?;
+    remote.append_sent(&write()?, "INBOX", b"Subject: 4\r\n\r\nFixture")?;
     fixture.sync(&peer)?;
     let after = archive
         .sync_checkpoint(mailbox)?
@@ -889,7 +1246,7 @@ fn live_workers_push_flush_and_pause_independently() -> Result {
     })?;
     let raw = b"Subject: push\r\nMessage-ID: <push@moonmail.test>\r\nFrom: sender@moonmail.test\r\nTo: bob@moonmail.test\r\n\r\nfixture body\r\n";
     let mut probe = fixture.incoming(&healthy)?;
-    probe.append_sent("INBOX", raw)?;
+    probe.append_sent(&write()?, "INBOX", raw)?;
     until(|| server.idle_counts() == (2, 1))?;
     let id = healthy.observe(raw, MailboxRole::Inbox)?;
     archive.set_flag(id, "flagged", true)?;
@@ -902,7 +1259,7 @@ fn live_workers_push_flush_and_pause_independently() -> Result {
         .first()
         .ok_or("missing remote message")?
         .uid;
-    probe.flag(uid, "flagged", false)?;
+    probe.flag(&write()?, uid, "flagged", false)?;
     until(|| server.idle_counts() == (4, 3))?;
     assert!(!archive.detail(id)?.summary.starred);
     archive.queue_moves(
@@ -925,5 +1282,455 @@ fn live_workers_push_flush_and_pause_independently() -> Result {
     until(|| server.idle_counts() == (6, 5))?;
     drop(live);
     until(|| server.idle_counts() == (6, 6))?;
+    Ok(())
+}
+
+#[test]
+fn focusing_a_folder_syncs_it_in_manual_mode_without_syncing_other_folders() -> Result {
+    use {
+        moonmail_core::MailQuery,
+        moonmail_network::{LiveAccount, LiveStatus},
+        std::time::{Duration, Instant},
+    };
+    let fixture = Fixture::new(false, true)?;
+    let peer = fixture.peer(0, TlsMode::Implicit)?;
+    let mut probe = fixture.incoming(&peer)?;
+    let archive_raw = b"Subject: Archived folder item\r\nMessage-ID: <cm@moonmail.test>\r\nFrom: sender@moonmail.test\r\nTo: alice@moonmail.test\r\n\r\nFolder body\r\n";
+    let inbox_raw = b"Subject: Unsynced inbox\r\nMessage-ID: <in@moonmail.test>\r\nFrom: sender@moonmail.test\r\nTo: alice@moonmail.test\r\n\r\nInbox body\r\n";
+    probe.append_sent(&write()?, "Archive", archive_raw)?;
+    probe.append_sent(&write()?, "INBOX", inbox_raw)?;
+
+    let archive = Archive::open(peer.root.path())?;
+    let inbox_id = archive.mailbox(&peer.account.email, "INBOX")?;
+    let archive_id = archive.mailbox(&peer.account.email, "Archive")?;
+
+    let imap = fixture.imap.clone();
+    let secret = peer.secret.clone();
+    let live = LiveAccount::start_with(
+        peer.root.path().to_owned(),
+        peer.account.clone(),
+        0,
+        move |a| RustImap::connect_with_tls(a, &secret, &imap),
+    )?;
+    fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready()? {
+            assert!(Instant::now() < end, "timed out waiting for focused sync");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+    until(|| Ok(live.events().any(|s| matches!(s, LiveStatus::Manual))))?;
+    live.focus("Archive");
+    until(|| {
+        let rows = archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(archive_id),
+                    ..Default::default()
+                },
+                10,
+            )?
+            .rows;
+        Ok(rows.len() == 1)
+    })?;
+    // Manual-mode folder focus syncs only the selected folder, not the whole account.
+    assert!(
+        archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(inbox_id),
+                    ..Default::default()
+                },
+                10,
+            )?
+            .rows
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn focusing_drafts_in_manual_mode_imports_remote_drafts_for_editing() -> Result {
+    use {
+        moonmail_network::{LiveAccount, LiveStatus},
+        std::time::{Duration, Instant},
+    };
+    let fixture = Fixture::new(false, true)?;
+    let peer = fixture.peer(0, TlsMode::Implicit)?;
+    let mut probe = fixture.incoming(&peer)?;
+    let draft_raw = b"From: alice@moonmail.test\r\nTo: bob@moonmail.test\r\nSubject: Focused draft\r\nMessage-ID: <focused-draft@moonmail.test>\r\n\r\nDraft body from server\r\n";
+    probe.append_draft(&write()?, "Drafts", draft_raw)?;
+
+    let archive = Archive::open(peer.root.path())?;
+    let drafts_id = archive.mailbox(&peer.account.email, "Drafts")?;
+    archive.mailbox_server_role(drafts_id, Some(MailboxRole::Drafts))?;
+
+    let imap = fixture.imap.clone();
+    let secret = peer.secret.clone();
+    let live = LiveAccount::start_with(
+        peer.root.path().to_owned(),
+        peer.account.clone(),
+        0,
+        move |a| RustImap::connect_with_tls(a, &secret, &imap),
+    )?;
+    fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready()? {
+            assert!(Instant::now() < end, "timed out waiting for focused drafts");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+    until(|| Ok(live.events().any(|s| matches!(s, LiveStatus::Manual))))?;
+    live.focus("Drafts");
+    until(|| {
+        Ok(archive
+            .drafts(None, 10)?
+            .rows
+            .iter()
+            .any(|draft| draft.subject == "Focused draft"))
+    })?;
+    Ok(())
+}
+
+/// Another client files or deletes a message after Moonmail queued its own
+/// move. Moonmail sends nothing, checks the destination by Message-ID, and
+/// records done (already there) or failed (gone), never "remains in INBOX".
+#[test]
+fn a_move_another_client_made_first_is_recorded_without_sending() -> Result {
+    use {moonmail_core::MailQuery, moonmail_network::Presence, moonmail_store::MoveTarget};
+    let fixture = Fixture::new(false, false)?;
+    let a = fixture.peer(0, TlsMode::Implicit)?;
+    let mut setup = fixture.incoming(&a)?;
+    for n in 1..=2 {
+        let raw = format!(
+            "From: peer@example.org\r\nTo: {}\r\nSubject: Other client {n}\r\nMessage-ID: <other-{n}@example.org>\r\n\r\nSynthetic body {n}",
+            ACCOUNTS[0]
+        );
+        assert!(setup.append_sent(&write()?, "INBOX", raw.as_bytes())?);
+    }
+    assert_eq!(
+        setup.find_message_id("INBOX", "other-1@example.org")?,
+        Presence::Found
+    );
+    assert_eq!(
+        setup.find_message_id("Archive", "other-1@example.org")?,
+        Presence::Missing
+    );
+    drop(setup);
+    fixture.sync(&a)?;
+
+    let mut archive = Archive::open(a.root.path())?;
+    let inbox = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Inbox)?;
+    let filed = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Archive)?;
+    let folder = |mailbox| MailQuery {
+        mailbox: Some(mailbox),
+        ..Default::default()
+    };
+    let mut rows = archive.page(&folder(inbox), 10)?.rows;
+    rows.sort_by_key(|row| row.subject.clone());
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    assert_eq!(ids.len(), 2);
+    archive.queue_moves(&ids, Some(inbox), MoveTarget::Role(MailboxRole::Archive))?;
+    drop(archive);
+
+    // The other client: files the first in Archive, deletes the second.
+    let mut other = fixture.incoming(&a)?;
+    let uids: Vec<_> = other
+        .snapshot("INBOX")?
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .collect();
+    other.move_message(&write()?, uids[0], "Archive")?;
+    other.move_message(&write()?, uids[1], "Trash")?;
+    drop(other);
+    fixture.sync(&a)?;
+
+    let archive = Archive::open(a.root.path())?;
+    let mut operations = archive.move_operations()?;
+    operations.sort_by_key(|operation| operation.subject.clone());
+    let outcome: Vec<_> = operations
+        .iter()
+        .map(|operation| {
+            (
+                operation.state.as_str(),
+                operation.detail.split(" (").next().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcome,
+        [
+            ("done", "Already in Archive on the server"),
+            ("failed", "No longer in INBOX on the server")
+        ]
+    );
+    assert!(archive.page(&folder(inbox), 10)?.rows.is_empty());
+    assert_eq!(archive.page(&folder(filed), 10)?.rows.len(), 1);
+    // Exactly the other client's two messages exist on the server: nothing was moved twice.
+    let mut check = fixture.incoming(&a)?;
+    assert!(check.snapshot("INBOX")?.messages.is_empty());
+    assert_eq!(check.snapshot("Archive")?.messages.len(), 1);
+    assert_eq!(check.snapshot("Trash")?.messages.len(), 1);
+    Ok(())
+}
+
+/// A read-only account downloads new mail but sends nothing and changes
+/// nothing on the server. Its own changes stay queued and go out once the
+/// account is writable again.
+#[test]
+fn read_only_account_syncs_but_never_changes_the_server() -> Result {
+    use {
+        moonmail_core::{FolderChange, MailQuery},
+        moonmail_network::Error,
+        moonmail_store::MoveTarget,
+    };
+    let fixture = Fixture::new(false, false)?;
+    let mut a = fixture.peer(0, TlsMode::Implicit)?;
+    let raw = format!(
+        "From: peer@example.org\r\nTo: {}\r\nSubject: Read-only\r\nMessage-ID: <read-only@example.org>\r\n\r\nSynthetic body",
+        ACCOUNTS[0]
+    );
+    assert!(
+        fixture
+            .incoming(&a)?
+            .append_sent(&write()?, "INBOX", raw.as_bytes())?
+    );
+    a.account.read_only = true;
+    let server = fixture._server.as_ref().ok_or("expected native fixture")?;
+    let setup = server.changes().len();
+    let read_only = |result: moonmail_network::Result<_>| matches!(result, Err(Error::ReadOnly));
+    // No write permission exists for the account, so no write can be called
+    // on its behalf.
+    assert!(read_only(a.account.write_access().map(drop)));
+
+    // Even handed another account's permission, the read-only connection
+    // refuses every mutation before sending a command.
+    let mut incoming = fixture.incoming(&a)?;
+    let uid = incoming.snapshot("INBOX")?.messages[0].uid;
+    assert!(read_only(
+        incoming
+            .append_sent(&write()?, "INBOX", b"Subject: x\r\n\r\nx")
+            .map(drop)
+    ));
+    assert!(read_only(incoming.flag(&write()?, uid, "seen", true)));
+    assert!(read_only(
+        incoming.move_message(&write()?, uid, "Archive").map(drop)
+    ));
+    assert!(read_only(
+        incoming.copy_message(&write()?, uid, "Archive").map(drop)
+    ));
+    assert!(read_only(
+        incoming.remove_copied_source(&write()?, uid).map(drop)
+    ));
+    assert!(read_only(
+        incoming
+            .edit_folder(
+                &write()?,
+                &FolderChange::Create {
+                    name: "Made read-only".into()
+                }
+            )
+            .map(drop)
+    ));
+    drop(incoming);
+
+    // Sync still downloads; queued edits stay local and queued.
+    fixture.sync(&a)?;
+    let mut archive = Archive::open(a.root.path())?;
+    let inbox = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Inbox)?;
+    let rows = archive
+        .page(
+            &MailQuery {
+                mailbox: Some(inbox),
+                ..Default::default()
+            },
+            10,
+        )?
+        .rows;
+    assert_eq!(rows.len(), 1);
+    archive.set_flag(rows[0].id, "flagged", true)?;
+    archive.queue_moves(
+        &[rows[0].id],
+        Some(inbox),
+        MoveTarget::Role(MailboxRole::Archive),
+    )?;
+    drop(archive);
+    fixture.sync(&a)?;
+    let archive = Archive::open(a.root.path())?;
+    assert_eq!(archive.move_operations()?[0].state, "queued");
+    assert_eq!(archive.pending_flags(ACCOUNTS[0])?.len(), 1);
+    // The dry-run log says what would have gone to the server.
+    let logged = archive.dry_runs(10)?;
+    let commands: Vec<_> = logged
+        .iter()
+        .map(|entry| (entry.kind.as_str(), entry.command.as_str()))
+        .collect();
+    assert!(commands.contains(&(
+        "move",
+        format!("UID MOVE {uid} \"Archive\" from INBOX").as_str()
+    )));
+    assert!(commands.contains(&(
+        "flag",
+        format!("UID STORE {uid} +FLAGS.SILENT (\\Flagged) in INBOX").as_str()
+    )));
+    assert!(logged.iter().all(|entry| entry.target == "Read-only"));
+    drop(archive);
+    let mut session = fixture.session(&a)?;
+    session.examine("INBOX")?;
+    let fetched = session.uid_fetch(uid.to_string(), "(UID FLAGS)")?;
+    let message = fetched.iter().next().ok_or("message left INBOX")?;
+    assert!(!message.flags().contains(&imap::types::Flag::Flagged));
+    assert_eq!(session.examine("Archive")?.exists, 0);
+    session.logout()?;
+
+    // Sending refuses before any connection and leaves the message queued.
+    let draft = Draft {
+        id: "read-only".into(),
+        account: a.account.email.clone(),
+        recipients: ACCOUNTS[1].into(),
+        subject: "Never sent".into(),
+        body: "Synthetic".into(),
+        ..Default::default()
+    };
+    let error = a
+        .send(&fixture, &draft, false)
+        .err()
+        .ok_or("read-only sent")?;
+    assert!(matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::ReadOnly)
+    ));
+    let archive = Archive::open(a.root.path())?;
+    assert!(archive.outbox()?.iter().all(|item| item.state == "queued"));
+    assert!(
+        archive
+            .dry_runs(10)?
+            .iter()
+            .any(|entry| entry.kind == "send"
+                && entry.target == "Never sent"
+                && entry.action == format!("Send to {}", ACCOUNTS[1]))
+    );
+    drop(archive);
+
+    // Nothing that could change mail reached the server while read-only.
+    assert_eq!(server.changes()[setup..], [] as [String; 0]);
+
+    // Writable again: the queued flag and move go out.
+    a.account.read_only = false;
+    fixture.sync(&a)?;
+    let archive = Archive::open(a.root.path())?;
+    assert_eq!(archive.move_operations()?[0].state, "done");
+    assert!(archive.pending_flags(ACCOUNTS[0])?.is_empty());
+    let mut session = fixture.session(&a)?;
+    assert_eq!(session.examine("Archive")?.exists, 1);
+    let fetched = session.fetch("1", "(FLAGS)")?;
+    let message = fetched
+        .iter()
+        .next()
+        .ok_or("message missing from Archive")?;
+    assert!(message.flags().contains(&imap::types::Flag::Flagged));
+    session.logout()?;
+    // The tripwire also sees a body FETCH without PEEK, which marks mail read.
+    let mut session = fixture.session(&a)?;
+    session.examine("INBOX")?;
+    session.fetch("1", "BODY[]")?;
+    session.logout()?;
+    assert!(
+        server
+            .changes()
+            .last()
+            .is_some_and(|change| change.ends_with("FETCH (marks read)"))
+    );
+    Ok(())
+}
+
+/// The background worker the app runs, for a read-only account: it syncs and
+/// idles, but the server's tripwire records no command that changes mail,
+/// even after local edits and an explicit flush.
+#[test]
+fn read_only_worker_never_sends_a_change_command() -> Result {
+    use {
+        moonmail_core::MailQuery,
+        moonmail_network::LiveAccount,
+        moonmail_store::MoveTarget,
+        std::time::{Duration, Instant},
+    };
+    fn until(mut observed: impl FnMut() -> Result<bool>) -> Result {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !observed()? {
+            if Instant::now() >= end {
+                return Err("read-only worker missed fixture deadline".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+    let fixture = Fixture::new(false, false)?;
+    let server = fixture._server.as_ref().ok_or("expected native fixture")?;
+    let mut a = fixture.peer(0, TlsMode::Implicit)?;
+    let raw = format!(
+        "From: peer@example.org\r\nTo: {}\r\nSubject: Tripwire\r\nMessage-ID: <tripwire@example.org>\r\n\r\nSynthetic body",
+        ACCOUNTS[0]
+    );
+    assert!(
+        fixture
+            .incoming(&a)?
+            .append_sent(&write()?, "INBOX", raw.as_bytes())?
+    );
+    // The tripwire sees the setup's own APPEND, so silence below means something.
+    let setup = server.changes().len();
+    assert_eq!(server.changes(), [format!("{} APPEND", ACCOUNTS[0])]);
+    a.account.read_only = true;
+
+    let tls = fixture.imap.clone();
+    let live = LiveAccount::start_with(
+        a.root.path().into(),
+        a.account.clone(),
+        15,
+        move |account| RustImap::connect_with_tls(account, &secret(), &tls),
+    )?;
+    until(|| Ok(server.idle_counts().0 >= 1))?;
+    let mut archive = Archive::open(a.root.path())?;
+    let inbox = archive.role_mailbox(ACCOUNTS[0], MailboxRole::Inbox)?;
+    let id = archive
+        .page(
+            &MailQuery {
+                mailbox: Some(inbox),
+                ..Default::default()
+            },
+            10,
+        )?
+        .rows
+        .first()
+        .ok_or("worker did not sync INBOX")?
+        .id;
+    archive.set_flag(id, "flagged", true)?;
+    archive.set_keywords(&[id], "Prototype", true)?;
+    archive.queue_moves(&[id], Some(inbox), MoveTarget::Role(MailboxRole::Archive))?;
+    let idles = server.idle_counts().0;
+    live.flush();
+    // The flushed pass ends in IDLE again instead of spinning on the queue.
+    until(|| Ok(server.idle_counts().0 > idles))?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        server.idle_counts().0 <= idles + 2,
+        "queued changes kept a read-only worker busy"
+    );
+    let kinds: Vec<_> = archive
+        .dry_runs(10)?
+        .into_iter()
+        .map(|entry| entry.kind)
+        .collect();
+    for kind in ["flag", "keyword", "move"] {
+        assert!(
+            kinds.iter().any(|k| k == kind),
+            "{kind} not logged: {kinds:?}"
+        );
+    }
+    drop(live);
+    assert_eq!(server.changes()[setup..], [] as [String; 0]);
     Ok(())
 }

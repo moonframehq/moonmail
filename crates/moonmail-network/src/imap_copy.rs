@@ -59,6 +59,56 @@ pub(crate) fn copy<T: Read + Write>(
     Ok(receipt(&response[final_start..], uid))
 }
 
+/// The destination of a one-message UID MOVE from its COPYUID response code
+/// (RFC 6851), which a server sends untagged before the EXPUNGE or on the
+/// tagged OK. None unless exactly one mapping names `source` alone.
+fn move_receipt(response: &[u8], source: u32) -> Option<(u32, u32)> {
+    let mut rest = response;
+    let mut found = None;
+    while !rest.is_empty() {
+        let (next, parsed) = imap_proto::parser::parse_response(rest).ok()?;
+        let code = match parsed {
+            Response::Data {
+                status: Status::Ok,
+                code: Some(ResponseCode::CopyUid(epoch, from, to)),
+                ..
+            }
+            | Response::Done {
+                status: Status::Ok,
+                code: Some(ResponseCode::CopyUid(epoch, from, to)),
+                ..
+            } => Some((epoch, from, to)),
+            _ => None,
+        };
+        if let Some((epoch, from, to)) = code {
+            if epoch == 0 || single(&from) != Some(source) {
+                return None;
+            }
+            if found.replace((epoch, single(&to)?)).is_some() {
+                return None;
+            }
+        }
+        rest = next;
+    }
+    found
+}
+
+/// UID MOVE one message, keeping the destination UID the server reports.
+/// The caller has checked the MOVE capability.
+pub(crate) fn move_one<T: Read + Write>(
+    session: &mut imap::Session<T>,
+    uid: u32,
+    destination: &str,
+) -> Result<MoveOutcome> {
+    let destination = mailbox(destination)?;
+    // run returns every response, so the COPYUID code that uid_mv discards.
+    let (response, _) = session.run(format!("UID MOVE {uid} {destination}"))?;
+    Ok(match move_receipt(&response, uid) {
+        Some((epoch, uid)) => MoveOutcome::MovedTo { epoch, uid },
+        None => MoveOutcome::Moved,
+    })
+}
+
 pub(crate) fn digest<T: Read + Write>(
     session: &mut imap::Session<T>,
     uid: u32,
@@ -260,6 +310,46 @@ mod tests {
         ] {
             assert!(matches!(receipt(response, 12), CopyOutcome::Unverified));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn move_receipts_keep_one_exact_destination_uid() -> Result<()> {
+        // RFC 6851: untagged before the EXPUNGE, or on the tagged OK.
+        assert_eq!(
+            move_receipt(
+                b"* OK [COPYUID 7 12 34] Moved\r\n* 3 EXPUNGE\r\na1 OK Done\r\n",
+                12
+            ),
+            Some((7, 34))
+        );
+        assert_eq!(
+            move_receipt(b"* 3 EXPUNGE\r\na1 OK [COPYUID 7 12 34] Done\r\n", 12),
+            Some((7, 34))
+        );
+        for response in [
+            &b"* 3 EXPUNGE\r\na1 OK Done\r\n"[..],
+            &b"* OK [COPYUID 7 13 34] Moved\r\na1 OK Done\r\n"[..],
+            &b"* OK [COPYUID 7 12 34,35] Moved\r\na1 OK Done\r\n"[..],
+            &b"* OK [COPYUID 0 12 34] Moved\r\na1 OK Done\r\n"[..],
+            &b"* OK [COPYUID 7 12 34] A\r\n* OK [COPYUID 7 12 35] B\r\na1 OK Done\r\n"[..],
+            &b"* OK [COPYUID 7 12 34] Moved\r\ntrailing"[..],
+        ] {
+            assert_eq!(move_receipt(response, 12), None);
+        }
+        let (mut s, remaining) = session(vec![
+            (
+                "UID MOVE 12 \"Trash\"",
+                "* OK [COPYUID 7 12 34] Moved\r\n* 1 EXPUNGE\r\n$TAG OK moved\r\n".into(),
+            ),
+            ("UID MOVE 13 \"Trash\"", "$TAG OK moved\r\n".into()),
+        ])?;
+        assert!(matches!(
+            move_one(&mut s, 12, "Trash")?,
+            MoveOutcome::MovedTo { epoch: 7, uid: 34 }
+        ));
+        assert!(matches!(move_one(&mut s, 13, "Trash")?, MoveOutcome::Moved));
+        assert_eq!(remaining.get(), 0);
         Ok(())
     }
 

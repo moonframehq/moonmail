@@ -53,18 +53,24 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             let path = args
                 .get(1)
                 .context("Usage: moonmail connect ACCOUNT.json")?;
-            let account: Account = serde_json::from_slice(&std::fs::read(path)?)?;
+            let mut account: Account = serde_json::from_slice(&std::fs::read(path)?)?;
+            if account.generic_jmap() {
+                // Accept a bare host or a session URL, as the account form does.
+                account.jmap_url = moonmail_network::jmap_session_url(&account.jmap_url)?;
+            }
             account.check_registration(root)?;
+            let bearer = crate::account_setup::bearer(&account);
+            let prompt = match (account.transport, bearer) {
+                (moonmail_network::Transport::Imap, _) => "Mail server password: ",
+                (moonmail_network::Transport::Jmap, true) => "JMAP API token: ",
+                (moonmail_network::Transport::Jmap, false) => "JMAP password: ",
+            };
             let secret = moonmail_network::LoginSecret {
-                bearer: false,
-                value: rpassword::prompt_password("Mail server password: ")?.into(),
+                bearer,
+                value: rpassword::prompt_password(prompt)?.into(),
             };
             moonmail_network::check_account(&account, &secret)?;
-            if account.transport == moonmail_network::Transport::Jmap {
-                Auth::new(Keychain).api_token(&account.email, secret.value)?;
-            } else {
-                Auth::new(Keychain).password(&account.email, secret.value)?;
-            }
+            Auth::new(Keychain).save_login(&account, secret.value)?;
             account.save(root)?;
             println!(
                 "Connected {}. Run `just sync` to download mail.",
@@ -94,6 +100,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
                 Account::load(root)?
             };
             if let Some(account) = account {
+                Auth::new(Keychain).forget_calendar(account.provider, &account.email)?;
                 Auth::new(Keychain).disconnect(&account.email)?;
                 Account::remove(root, &account.email)?;
             }
@@ -134,6 +141,16 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             Archive::open(root)?.reset_index()?;
             crate::local::index_all(root)?;
             println!("Search projection rebuilt.");
+        },
+        "backup" => {
+            anyhow::ensure!(args.len() == 2, "Usage: moonmail backup NEW_DIRECTORY");
+            let summary = crate::archive_backup::backup(root, Path::new(&args[1]))?;
+            println!(
+                "Backed up {} files ({} bytes) to {}.",
+                summary.files,
+                summary.bytes,
+                summary.destination.display()
+            );
         },
         "import" => {
             let path =
@@ -221,7 +238,7 @@ pub fn dispatch(root: &Path, args: &[String]) -> Result<bool> {
             println!("Demo archive, search journal, pagination, reader and Correspondence passed.");
         },
         "--help" | "help" => println!(
-            "Moonmail\n\n  (no arguments)                Open the mail client\n  login EMAIL [PROVIDER]         Browser OAuth + PKCE; provider inferred from domain\n  password EMAIL [PROVIDER]      Verify IMAP/SMTP and store an app password\n  connect ACCOUNT.json           Connect custom IMAP/SMTP using a hidden password prompt\n  oauth-client PROVIDER FILE     Import Google/Microsoft desktop client JSON into Keychain\n  sync                          Sync all accounts and finish pending Sent copies\n  import PATH                   Read Maildir, mboxrd, or .eml files\n  msgvault                      Mirror the detected msgvault archive now\n  msgvault remove ACCOUNT       Hide a msgvault account and stop detecting it\n  msgvault restore              Detect msgvault accounts removed earlier\n  export ID PATH                Save original bytes as a new .eml file\n  export-many DIR IDs            Export up to 100 originals into a new folder\n  reindex                       Replay the search journal\n  status                        Show local archive counts\n  agent [TOOL --param value]    JSON tools for agents; works while the app is open\n  mcp                           Serve the agent tools over MCP (stdio)\n  disconnect [EMAIL]            Disconnect one account; retain local mail\n  --check                       Isolated Moonframe UI validation\n\nProviders: fastmail, google, microsoft, icloud, yahoo, aol, other.\nGoogle browser login uses an imported or packaged desktop OAuth client. Microsoft requires an imported client.\nmsgvault is found through $MSGVAULT_HOME or ~/.msgvault and mirrored read-only; MOONMAIL_MSGVAULT=0 turns detection off.\nMOONMAIL_DATA_DIR overrides the archive directory. MOONMAIL_DEMO=1 selects synthetic demo mail."
+            "Moonmail\n\n  (no arguments)                Open the mail client\n  login EMAIL [PROVIDER]         Browser OAuth + PKCE; provider inferred from domain\n  password EMAIL [PROVIDER]      Verify IMAP/SMTP and store an app password\n  connect ACCOUNT.json           Connect custom IMAP/SMTP using a hidden password prompt\n  oauth-client PROVIDER FILE     Import Google/Microsoft desktop client JSON into Keychain\n  sync                          Sync all accounts and finish pending Sent copies\n  verify-sent OUTBOX_ID          Check and file an accepted message in IMAP Sent\n  import PATH                   Read Maildir, mboxrd, or .eml files\n  backup DIRECTORY              Create a verified archive backup in a new directory\n  restore BACKUP DIRECTORY      Restore a verified backup into a new archive directory\n  msgvault                      Mirror the detected msgvault archive now\n  msgvault remove ACCOUNT       Hide a msgvault account and stop detecting it\n  msgvault restore              Detect msgvault accounts removed earlier\n  export ID PATH                Save original bytes as a new .eml file\n  export-many DIR IDs            Export up to 100 originals into a new folder\n  reindex                       Replay the search journal\n  status                        Show local archive counts\n  agent [TOOL --param value]    JSON tools for agents; works while the app is open\n  mcp                           Serve the agent tools over MCP (stdio)\n  disconnect [EMAIL]            Disconnect one account; retain local mail\n  --check                       Isolated Moonframe UI validation\n\nProviders: fastmail, google, microsoft, icloud, yahoo, aol, other.\nGoogle browser login uses an imported or packaged desktop OAuth client. Microsoft requires an imported client.\nmsgvault is found through $MSGVAULT_HOME or ~/.msgvault and mirrored read-only; MOONMAIL_MSGVAULT=0 turns detection off.\nMOONMAIL_DATA_DIR overrides the archive directory. MOONMAIL_DEMO=1 selects synthetic demo mail."
         ),
         value if value.starts_with('-') || matches!(value, "bundle" | "mockup" | "mockups") => {
             return Ok(false);

@@ -1,13 +1,18 @@
 //! Ephemeral IMAP/SMTP fixture daemon. No DNS delivery or external services.
+mod corpus;
+mod fetch;
 mod imap;
+mod mime;
+mod search;
 mod server;
 mod smtp;
 mod store;
 mod wire;
 
 pub use {
+    corpus::{BENCH_WINDOW, CorpusEntry, MessageKind},
     server::{Config, Endpoints, Server},
-    store::{ACCOUNTS, PASSWORD},
+    store::{ACCOUNTS, Limits, PASSWORD},
 };
 
 #[derive(Debug, thiserror::Error)]

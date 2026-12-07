@@ -1,8 +1,8 @@
 use {
     moonmail_core::{MailQuery, MailRepository, MailboxRole},
     moonmail_network::{
-        Account, IncomingMail, KeywordOutcome, Provider, RemoteFolder, RemoteMessage,
-        RemoteSnapshot, synchronize,
+        Account, IncomingMail, KeywordOutcome, MoveOutcome, Provider, RemoteChanges, RemoteFolder,
+        RemoteMessage, RemoteSnapshot, WriteAccess, synchronize,
     },
     moonmail_store::{Archive, FileBlobs, GmailMetadata, MoveTarget},
     std::io,
@@ -14,25 +14,33 @@ struct Gmail {
     downloads: usize,
     edits: Vec<(String, bool)>,
     archived: bool,
+    offers_spam: bool,
+    reported: bool,
 }
 
 impl IncomingMail for Gmail {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
-        Ok([
+        let mut roles = vec![
             ("INBOX", MailboxRole::Inbox),
             ("Tous les messages", MailboxRole::Archive),
             ("Importants", MailboxRole::Important),
-        ]
-        .into_iter()
-        .map(|(name, role)| RemoteFolder {
-            name: name.into(),
-            role: Some(role),
-            selectable: true,
-            delimiter: Some("/".into()),
-        })
-        .collect())
+        ];
+        if self.offers_spam {
+            roles.push(("[Gmail]/Courrier indésirable", MailboxRole::Junk));
+        }
+        Ok(roles
+            .into_iter()
+            .map(|(name, role)| RemoteFolder {
+                name: name.into(),
+                role: Some(role),
+                selectable: true,
+                delimiter: Some("/".into()),
+            })
+            .collect())
     }
+
     fn snapshot(&mut self, folder: &str) -> io::Result<RemoteSnapshot> {
         self.scans.push(folder.into());
         let mut labels = std::collections::BTreeSet::from(["My Project".to_owned()]);
@@ -43,7 +51,9 @@ impl IncomingMail for Gmail {
                 labels.remove(label);
             }
         }
-        let messages = if folder == "INBOX" && self.archived {
+        let messages = if (folder == "INBOX" && self.archived)
+            || ((folder == "[Gmail]/Courrier indésirable") != self.reported)
+        {
             Vec::new()
         } else {
             vec![RemoteMessage {
@@ -62,14 +72,35 @@ impl IncomingMail for Gmail {
         };
         Ok(RemoteSnapshot { epoch: 7, messages })
     }
+
     fn fetch(&mut self, _uid: u32) -> io::Result<Option<Vec<u8>>> {
         self.downloads += 1;
         Ok(Some(
             b"From: peer@example.org\r\nSubject: synthetic\r\n\r\nShared".to_vec(),
         ))
     }
+}
+
+impl RemoteChanges for Gmail {
+    fn move_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<MoveOutcome> {
+        assert_eq!(
+            self.scans.last().map(String::as_str),
+            Some("Tous les messages")
+        );
+        assert_eq!(uid, 20);
+        assert_eq!(destination, "[Gmail]/Courrier indésirable");
+        self.reported = true;
+        Ok(MoveOutcome::Moved)
+    }
+
     fn gmail_label(
         &mut self,
+        _access: &WriteAccess,
         folder: &str,
         epoch: u32,
         uid: u32,
@@ -83,7 +114,8 @@ impl IncomingMail for Gmail {
         }
         Ok(KeywordOutcome::Applied)
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         unreachable!()
     }
 }
@@ -186,5 +218,29 @@ fn upgraded_occurrences_converge_without_downloading_or_losing_pending_tags()
             .iter()
             .any(|k| k == "pending")
     );
+    Ok(())
+}
+
+#[test]
+fn report_an_archived_gmail_message_with_multiple_labels_from_search()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut archive = Archive::open(dir.path())?;
+    let account = Account::preset(Provider::Google, "synthetic@example.org")?;
+    let mut server = Gmail {
+        archived: true,
+        offers_spam: true,
+        ..Default::default()
+    };
+    synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+    let important = archive.role_mailbox(&account.email, MailboxRole::Important)?;
+    archive.set_sync_enabled(important, true)?;
+    synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+    let id = archive.page(&MailQuery::default(), 1)?.rows[0].id;
+    assert_eq!(archive.set_junk(&[id], None, false, true)?.moved, 1);
+    synchronize(&mut server, &account, &mut archive, &blobs, |_| {})?;
+    assert!(server.reported);
+    assert_eq!(archive.unresolved_keyword_count()?, 0);
     Ok(())
 }

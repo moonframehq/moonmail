@@ -1,8 +1,8 @@
 use {
     moonmail_core::{MailQuery, MailRepository},
     moonmail_network::{
-        Account, CopyOutcome, IncomingMail, KeywordOutcome, RemoteFolder, RemoteMessage,
-        RemoteSnapshot, synchronize, synchronize_cancellable,
+        Account, CopyOutcome, IncomingMail, KeywordOutcome, RemoteChanges, RemoteFolder,
+        RemoteMessage, RemoteSnapshot, WriteAccess, synchronize, synchronize_cancellable,
     },
     moonmail_store::{Archive, FileBlobs, MoveTarget},
     std::{
@@ -27,6 +27,7 @@ fn downloaded_entry_rules_queue_once_and_following_sync_uploads_their_keyword_in
         mailbox: inbox,
         name: "New entry".into(),
         source: "keyword:remote".into(),
+        destination: None,
         predicate: moonmail_core::MailPredicate::Keyword("remote".into()),
         keyword: "work".into(),
         value: true,
@@ -88,6 +89,7 @@ impl Server {
 }
 impl IncomingMail for Server {
     type Error = io::Error;
+
     fn folders(&mut self) -> io::Result<Vec<RemoteFolder>> {
         Ok(self
             .keywords
@@ -100,6 +102,7 @@ impl IncomingMail for Server {
             })
             .collect())
     }
+
     fn snapshot(&mut self, folder: &str) -> io::Result<RemoteSnapshot> {
         self.selected = folder.into();
         Ok(RemoteSnapshot {
@@ -121,16 +124,22 @@ impl IncomingMail for Server {
                 .collect(),
         })
     }
+
     fn fetch(&mut self, _: u32) -> io::Result<Option<Vec<u8>>> {
         Ok(Some(
             b"From: peer@example.org\r\nSubject: Synthetic keywords\r\n\r\nBody".to_vec(),
         ))
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> io::Result<()> {
+}
+
+impl RemoteChanges for Server {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> io::Result<()> {
         Ok(())
     }
+
     fn keyword(
         &mut self,
+        _access: &WriteAccess,
         folder: &str,
         epoch: u32,
         uid: u32,
@@ -162,7 +171,13 @@ impl IncomingMail for Server {
         }
         Ok(KeywordOutcome::Applied)
     }
-    fn copy_message(&mut self, uid: u32, destination: &str) -> io::Result<CopyOutcome> {
+
+    fn copy_message(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        destination: &str,
+    ) -> io::Result<CopyOutcome> {
         let k = self
             .keywords
             .get(&self.selected)

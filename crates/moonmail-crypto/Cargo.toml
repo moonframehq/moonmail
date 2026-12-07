@@ -1,0 +1,28 @@
+[package]
+edition.workspace      = true
+license.workspace      = true
+name                   = "moonmail-crypto"
+publish.workspace      = true
+rust-version.workspace = true
+version.workspace      = true
+
+[dependencies]
+base64.workspace        = true
+mailparse.workspace     = true
+moonmail-core.workspace = true
+serde.workspace         = true
+tempfile.workspace      = true
+thiserror.workspace     = true
+uuid.workspace          = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework               = { features = ["macos-12"], workspace = true }
+security-framework-sys.workspace = true
+sha2.workspace                   = true
+x509-parser.workspace            = true
+
+[dev-dependencies]
+mail-builder.workspace = true
+
+[lints]
+workspace = true

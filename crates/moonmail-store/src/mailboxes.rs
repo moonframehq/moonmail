@@ -5,6 +5,30 @@ use {
 };
 
 impl Archive {
+    /// The account that owns mailbox `id`, if it is still active.
+    pub fn mailbox_account(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT account FROM mailboxes WHERE id=?1 AND active=1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The ID of an active, selectable, sync-enabled mailbox, without creating it.
+    pub fn mailbox_sync_target(&self, account: &str, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM mailboxes WHERE account=?1 AND name=?2 AND active=1 AND selectable=1 AND sync_enabled=1",
+                params![account, name],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn mailbox_server_role(&self, id: i64, role: Option<MailboxRole>) -> Result<()> {
         self.connection.execute(
             "UPDATE mailboxes SET server_role=?2 WHERE id=?1",
@@ -38,41 +62,21 @@ impl Archive {
     /// Prefer the user's explicit role mapping. Never guess a destructive
     /// destination from a translated/display folder name or an ambiguous role.
     pub fn role_mailbox(&self, account: &str, role: MailboxRole) -> Result<i64> {
-        let explicit = self
-            .connection
-            .query_row(
-                "SELECT id,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
-                params![account, role.as_str()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .optional()?;
-        if let Some((id, active)) = explicit {
-            return if active {
-                Ok(id)
-            } else {
-                Err(Error::Invalid(
-                    "The configured role folder is unavailable; choose a new folder override",
-                ))
-            };
+        role_mailbox_on(&self.connection, account, role)
+    }
+
+    pub fn role_override(&self, account: &str, role: MailboxRole) -> Result<Option<(i64, String)>> {
+        let explicit = self.connection.query_row(
+            "SELECT id,name,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
+            params![account, role.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?))
+        ).optional()?;
+        match explicit {
+            Some((id, name, true)) => Ok(Some((id, name))),
+            Some(_) => Err(Error::Invalid(
+                "The configured role folder is unavailable; choose a new folder override",
+            )),
+            None => Ok(None),
         }
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM mailboxes WHERE account=?1 AND active=1 AND selectable=1
-             AND user_role IS NULL AND server_role=?2 ORDER BY id LIMIT 2",
-        )?;
-        let ids = statement
-            .query_map(params![account, role.as_str()], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some(id) = ids.first().copied() else {
-            return Err(Error::Invalid(
-                "Choose a folder role in Move & folders first",
-            ));
-        };
-        if ids.len() > 1 {
-            return Err(Error::Invalid(
-                "Multiple folders advertise this role; choose an explicit folder in Move & folders",
-            ));
-        }
-        Ok(id)
     }
 
     /// Apply a complete, successful remote LIST to one account's mailbox
@@ -139,4 +143,46 @@ impl Archive {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// [`Archive::role_mailbox`] for a caller that owns the transaction.
+pub(crate) fn role_mailbox_on(
+    connection: &rusqlite::Connection,
+    account: &str,
+    role: MailboxRole,
+) -> Result<i64> {
+    let explicit = connection
+        .query_row(
+            "SELECT id,active AND selectable FROM mailboxes WHERE account=?1 AND user_role=?2",
+            params![account, role.as_str()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, active)) = explicit {
+        return if active {
+            Ok(id)
+        } else {
+            Err(Error::Invalid(
+                "The configured role folder is unavailable; choose a new folder override",
+            ))
+        };
+    }
+    let mut statement = connection.prepare(
+        "SELECT id FROM mailboxes WHERE account=?1 AND active=1 AND selectable=1
+         AND user_role IS NULL AND server_role=?2 ORDER BY id LIMIT 2",
+    )?;
+    let ids = statement
+        .query_map(params![account, role.as_str()], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(id) = ids.first().copied() else {
+        return Err(Error::Invalid(
+            "Choose a folder role in Move & folders first",
+        ));
+    };
+    if ids.len() > 1 {
+        return Err(Error::Invalid(
+            "Multiple folders advertise this role; choose an explicit folder in Move & folders",
+        ));
+    }
+    Ok(id)
 }

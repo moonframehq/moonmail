@@ -75,7 +75,7 @@ impl Mail {
                 )?;
                 self.status = format!("Saved original message to {}", path.display());
             },
-            "attachment_save" => {
+            "attachment_save" | "attachment_preview" => {
                 let id = MessageId(
                     message
                         .get("message")
@@ -87,14 +87,36 @@ impl Mail {
                         && self.attachments.iter().any(|item| item.id == text("part")),
                     "This attachment view is stale; reopen the message attachments"
                 );
+                let blob = self.archive()?.message_blob(id)?;
+                let raw = FileBlobs::new(&self.root).get(&blob)?;
+                let bytes = moonmail_mime::MailparseParser.attachment(&raw, text("part"))?;
+                if action == "attachment_preview" {
+                    let item = self
+                        .attachments
+                        .iter()
+                        .find(|item| item.id == text("part"))
+                        .context("Attachment disappeared")?;
+                    let directory = tempfile::tempdir()?;
+                    let path = directory
+                        .path()
+                        .join(moonmail_mime::attachment_name(&item.name));
+                    crate::file_export::save_new(&path, &bytes)?;
+                    let mut preview = std::process::Command::new("/usr/bin/qlmanage")
+                        .arg("-p")
+                        .arg(path)
+                        .spawn()
+                        .context("Could not open Quick Look")?;
+                    std::thread::spawn(move || {
+                        let _ = preview.wait();
+                        drop(directory);
+                    });
+                    return Ok(());
+                }
                 let path = PathBuf::from(text("path"));
                 anyhow::ensure!(
                     path.is_absolute(),
                     "Choose an absolute destination with Save As"
                 );
-                let blob = self.archive()?.message_blob(id)?;
-                let raw = FileBlobs::new(&self.root).get(&blob)?;
-                let bytes = moonmail_mime::MailparseParser.attachment(&raw, text("part"))?;
                 crate::file_export::save_new(&path, &bytes)?;
                 self.status = format!("Saved attachment to {}", path.display());
             },
@@ -146,6 +168,7 @@ impl Mail {
                         );
                         let blob = blobs.put(&bytes)?;
                         draft.attachments.push(moonmail_store::DraftAttachment {
+                            calendar_reply: false,
                             id: uuid::Uuid::new_v4().to_string(),
                             name,
                             blob,
@@ -162,7 +185,10 @@ impl Mail {
                 }
                 // One durable edit after every selected file has been copied.
                 // Failed batches may leave unreferenced blobs, but no partial draft.
-                self.archive()?.save_draft(&draft)?;
+                let draft_to_save = draft.clone();
+                self.write_high("save_draft_attachments", move |archive| {
+                    archive.save_draft(&draft_to_save)
+                })?;
                 self.draft = Some(draft);
                 self.draft_before = None;
             },

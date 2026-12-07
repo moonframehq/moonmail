@@ -103,7 +103,7 @@ impl Archive {
         Ok(id)
     }
     pub fn saved_searches(&self) -> Result<Vec<SavedSearch>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = crate::archive::read_transaction(&self.connection)?;
         let searches = list(&transaction)?;
         transaction.commit()?;
         Ok(searches)
@@ -124,6 +124,15 @@ impl Archive {
         Ok((search, predicate))
     }
     pub fn delete_search(&self, id: i64) -> Result<()> {
+        if self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spamsieve_smart_scope WHERE search_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Invalid(
+                "Choose a different SpamSieve mailbox before deleting this smart mailbox",
+            ));
+        }
         let used: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM search_sources WHERE source_id=?1)",
             [id],
@@ -145,7 +154,7 @@ impl Archive {
     }
 }
 
-fn list(connection: &Connection) -> Result<Vec<SavedSearch>> {
+pub(crate) fn list(connection: &Connection) -> Result<Vec<SavedSearch>> {
     let mut query=connection.prepare("SELECT id,name,source,predicate FROM saved_searches ORDER BY name COLLATE NOCASE,id LIMIT 100")?;
     let mut searches = query
         .query_map([], row)?

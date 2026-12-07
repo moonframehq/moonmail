@@ -74,9 +74,9 @@ just ci
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/outbox.png" alt="The Outbox listing queued, failed, unknown, sent and cancelled messages with their actions">
+      <img src="docs/screenshots/outbox.png" alt="Outbox with the message list on the left and the selected outgoing message and its delivery actions on the right">
       <br>
-      <sub><b>Outbox.</b> An uncertain send stays visible and is never retried on its own.</sub>
+      <sub><b>Outbox.</b> Read outgoing mail in your preferred mailbox layout and see the delivery status of each message.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/screenshots/operations.png" alt="Mail operations listing queued, failed and unknown moves with their actions">
@@ -90,12 +90,12 @@ just ci
 
 - **Accounts**: up to 32, over IMAP and SMTP. Fastmail, Gmail, Microsoft,
   iCloud, Yahoo, AOL and custom servers, with credentials in macOS Keychain.
-  Fastmail also supports native JMAP sync and submission. [Setup and interop tests](docs/fastmail-testing.md).
+  Fastmail and other JMAP servers, such as Stalwart, also support native JMAP sync and submission. [JMAP servers](docs/guide.md#jmap-servers), [setup and interop tests](docs/fastmail-testing.md).
 - **Sync**: folders, flags and keywords, by hand or on a timer, with original
   messages kept byte for byte.
-- **Live Maildir** shares a local mail tree with Mutt and mbsync. Connect it from the Mail menu to follow deliveries, moves, expunges and flag changes. [Shared Maildir setup](docs/guide.md#share-a-live-maildir-with-mutt-and-mbsync).
+- **Live Maildir** shares a local mail tree with Mutt and mbsync. Connect it from the File menu to follow deliveries, moves, expunges and flag changes. [Shared Maildir setup](docs/guide.md#share-a-live-maildir-with-mutt-and-mbsync).
 - **msgvault** archives are found automatically in `$MSGVAULT_HOME` or `~/.msgvault` and mirrored read-only, one account per email source, with msgvault's folders, read state and deletions kept current. [msgvault setup](docs/guide.md#see-a-msgvault-archive).
-- **Local import** supports nested Maildir and Maildir++ folders, mboxrd and length-framed mbox, and individual or grouped EML files from the Mail menu and CLI.
+- **Local import** supports nested Maildir and Maildir++ folders, mboxrd and length-framed mbox, and individual or grouped EML files from the File menu and CLI.
 - **Reading**: threads, Correspondence, and sanitized HTML with remote images
   blocked by default. Load images for one message or enable automatic loading in Reading & Lists.
 - **Search**: fields, Boolean operators, saved searches and partitions, on a
@@ -124,7 +124,6 @@ just ci
 - INBOX supports IMAP IDLE. Folder reconciliation supports CONDSTORE and QRESYNC. Million-message account performance is unmeasured.
 - POP3, Exchange (EWS) and Microsoft Graph are unsupported. Gmail supports label edits and shared bodies across folders.
 - Composing is plain text. Sync exchanges drafts with the account’s mapped Drafts folder.
-- Only one composer window at a time.
 - Local mail is not encrypted by Moonmail, so rely on disk encryption.
 
 The [guide](docs/guide.md) covers every feature, account setup, limits and
@@ -133,3 +132,7 @@ development.
 ## License
 
 [MIT](LICENSE)
+
+### Calendars
+
+Moonmail shows Fastmail and iCloud calendars through CalDAV and Google calendars through Calendar API v3. Browse day, week, month and year views, or attach a read-only iCalendar folder fed by the optional Microsoft Work IQ helper. See the [calendar setup and invitation guide](docs/guide.md#calendars). Run the two-account scheduling fixture with `just test-caldav` and the protocol tests with `cargo test --locked -p moonmail-calendar`. Run `just test-workiq` for the offline Microsoft calendar export tests. The CalDAV fixture uses `alice@example.test` and `bob@example.test`, both with password `fixture`, and discards its data on exit.

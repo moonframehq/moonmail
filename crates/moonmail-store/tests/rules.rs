@@ -13,6 +13,7 @@ fn rule(mailbox: i64, name: &str, keyword: &str) -> KeywordRule {
         name: name.into(),
         source: String::new(),
         predicate: MailPredicate::Account("a".into()),
+        destination: None,
         keyword: keyword.into(),
         value: true,
         enabled: true,
@@ -192,7 +193,7 @@ fn rule_validation_and_v17_upgrade_preserve_keywords_without_synthetic_entry_eve
     let id = ingest(&mut archive, &blobs, inbox, "old", None)?;
     archive.set_keywords(&[id], "kept", true)?;
     let mut bad = rule(inbox, "Bad", "work");
-    bad.predicate = moonmail_search::parse_query("subject:hello")?;
+    bad.predicate = moonmail_search::parse_query("body:hello")?;
     assert!(archive.save_keyword_rule(&bad).is_err());
     bad.predicate = MailPredicate::Unread;
     bad.keyword = "bad atom".into();
@@ -210,5 +211,72 @@ fn rule_validation_and_v17_upgrade_preserve_keywords_without_synthetic_entry_eve
     assert_eq!(archive.message_keywords(id)?, ["kept"]);
     assert!(archive.keyword_rules()?.is_empty());
     assert!(archive.keyword_rule_runs(None)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn subject_move_runs_at_entry_and_rejects_cycles() -> Result {
+    use moonmail_core::{MailQuery, MailRepository};
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let blobs = FileBlobs::new(dir.path());
+    let inbox = archive.mailbox("a", "Inbox")?;
+    let filed = archive.mailbox("a", "Filed")?;
+    let mut invoice = rule(inbox, "File by subject", "");
+    invoice.destination = Some(filed);
+    invoice.source = "subject:\"SYNTHETIC entry\" AND NOT is:read".into();
+    invoice.predicate = moonmail_search::parse_query(&invoice.source)?;
+    archive.save_keyword_rule(&invoice)?;
+    let mut reverse = rule(filed, "Back", "");
+    reverse.destination = Some(inbox);
+    assert!(archive.save_keyword_rule(&reverse).is_err());
+
+    let local = ingest(&mut archive, &blobs, inbox, "local", None)?;
+    assert_eq!(
+        archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(filed),
+                    ..Default::default()
+                },
+                1
+            )?
+            .rows[0]
+            .id,
+        local
+    );
+    assert!(
+        archive
+            .page(
+                &MailQuery {
+                    mailbox: Some(inbox),
+                    ..Default::default()
+                },
+                1
+            )?
+            .rows
+            .is_empty()
+    );
+    let remote = ingest(&mut archive, &blobs, inbox, "remote", Some(7))?;
+    assert!(archive.has_pending_move(remote)?);
+    // The queued move already shows the message filed: Inbox no longer lists
+    // it, so the preview of what Inbox holds does not either.
+    let (matches, more) = archive.preview_entry_rule(inbox, Some(&invoice.predicate), 10)?;
+    assert!(matches.is_empty());
+    assert!(!more);
+    let filed_ids: Vec<_> = archive
+        .page(
+            &MailQuery {
+                mailbox: Some(filed),
+                ..Default::default()
+            },
+            10,
+        )?
+        .rows
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert!(filed_ids.contains(&remote) && filed_ids.contains(&local));
+    assert_eq!(archive.keyword_rule_runs(None)?.len(), 2);
     Ok(())
 }

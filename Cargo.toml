@@ -3,7 +3,9 @@ default-members = ["crates/moonmail-app"]
 members = [
   "crates/moonmail-app",
   "crates/moonmail-bench",
+  "crates/moonmail-calendar",
   "crates/moonmail-core",
+  "crates/moonmail-crypto",
   "crates/moonmail-mime",
   "crates/moonmail-network",
   "crates/moonmail-search",
@@ -23,7 +25,8 @@ version      = "0.1.0"
 ammonia                  = "4"
 anyhow                   = "1"
 base64                   = "0.22"
-chrono                   = { default-features = false, features = ["std"], version = "0.4" }
+chrono                   = { default-features = false, features = ["clock", "std"], version = "0.4" }
+chrono-tz                = "0.10"
 core-text                = "21"
 criterion                = "0.8"
 css-inline               = { default-features = false, version = "0.25" }
@@ -32,7 +35,7 @@ fs2                      = "0.4"
 html2text                = "0.16"
 image                    = { default-features = false, features = ["gif", "jpeg", "png", "webp"], version = "0.25" }
 imap                     = "=3.0.0-alpha.15"
-imap-codec               = { default-features = false, features = ["ext_condstore_qresync", "starttls"], version = "=2.0.0-alpha.10" }
+imap-codec               = { default-features = false, features = ["ext_condstore_qresync", "ext_id", "ext_namespace", "starttls"], version = "=2.0.0-alpha.10" }
 imap-proto               = "0.16.7"
 kuchikiki                = "=0.8.8-speedreader"
 linkify                  = "0.10"
@@ -40,8 +43,11 @@ mail-builder             = "2"
 mail-parser              = { features = ["full_encoding"], version = "1.0.1" }
 mail-send                = { default-features = false, features = ["aws_lc_rs", "tls12"], version = "0.7" }
 mailparse                = "0.18"
-moonframe                = { default-features = false, features = ["acp", "browser", "chat", "markdown", "studio"], git = "https://github.com/moonframehq/moonframe", rev = "7163be303a2917263890b1be6caef32406d95f74" }
+markdown                 = "1"
+moonframe                = { default-features = false, features = ["acp", "browser", "chat", "dock", "markdown", "status-item", "studio"], git = "https://github.com/moonframehq/moonframe", rev = "599dc4ae8e3c2371f9356928abd70d0000e4e96e" }
+moonmail-calendar        = { path = "crates/moonmail-calendar" }
 moonmail-core            = { path = "crates/moonmail-core" }
+moonmail-crypto          = { path = "crates/moonmail-crypto" }
 moonmail-mime            = { path = "crates/moonmail-mime" }
 moonmail-network         = { path = "crates/moonmail-network" }
 moonmail-search          = { path = "crates/moonmail-search" }
@@ -52,7 +58,9 @@ oauth2                   = { default-features = false, version = "5" }
 open                     = "5"
 percent-encoding         = "2"
 rcgen                    = { default-features = false, features = ["aws_lc_rs", "pem"], version = "0.14.10" }
+regex                    = "1"
 reqwest                  = { default-features = false, features = ["blocking", "json", "rustls-tls"], version = "0.12" }
+roxmltree                = "0.21"
 rpassword                = "7"
 rusqlite                 = { features = ["bundled"], version = "0.41.0" }
 rustix                   = { features = ["fs"], version = "1" }
@@ -60,6 +68,7 @@ rustls                   = { default-features = false, features = ["aws_lc_rs", 
 rustls-platform-verifier = "0.7"
 secrecy                  = { features = ["serde"], version = "0.10" }
 security-framework       = "=3.7.0"
+security-framework-sys   = "=2.17.0"
 serde                    = { features = ["derive"], version = "1" }
 serde_json               = "1"
 sha2                     = "0.11"
@@ -73,6 +82,7 @@ toml                     = "1"
 tracing                  = "0.1"
 url                      = "2"
 uuid                     = { features = ["v4"], version = "1" }
+x509-parser              = { default-features = false, version = "0.18" }
 
 [workspace.lints.rust]
 unsafe_code           = "deny"

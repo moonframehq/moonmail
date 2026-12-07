@@ -1,0 +1,49 @@
+From: Mallory <mallory@example.test>
+To: bob@example.test
+Subject: Signed by someone else
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <mismatch@example.test>
+MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary="sig-b"
+
+This is a signed message.
+--sig-b
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Synthetic signed body.
+Second line.
+
+--sig-b
+Content-Type: application/pkcs7-signature; name="smime.p7s"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7s"
+
+MIIFkwYJKoZIhvcNAQcCoIIFhDCCBYACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBoIID
+QzCCAz8wggInoAMCAQICAQIwDQYJKoZIhvcNAQELBQAwODEZMBcGA1UEAwwQTW9vbm1haWwgVGVz
+dCBDQTEbMBkGA1UECgwSTW9vbm1haWwgU3ludGhldGljMB4XDTI2MTEyODIwMzc0OFoXDTQ2MDEy
+NzIwMzc0OFowOzEWMBQGA1UEAwwNQWxpY2UgRXhhbXBsZTEhMB8GCSqGSIb3DQEJARYSYWxpY2VA
+ZXhhbXBsZS50ZXN0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyrTbCW2VhruCn+I
+LxlWiWQXEA1l1yM0Z4IW1+qX7YrDFP3kTHbyxDA5KnFrteck8O273T0bZJkN+wY9vpmRmqTZyqHG
+G1NQBWgaKie6A5+cow6+GDJ3FuCTx/H/6akDQ15wp+Kkf3KxyaxKm4GkOvrgzk8xTJSN7OF4V5Iy
+KBKZ1Ds+1OvQi2H24uAaajk8tinEPEiudo5R4hCdgnFCguoGTnrTl/x3oOF+8FmkgB70uzZc+QVg
+Kb38HlJAT5GdY+O3kk5BYkoQR9sYVb9CJD2bHpp0ptK5MYvXb9XNvoJcTr57Dig9DQLlaBcEt+Av
+nGmksz23asj/vP3ynBRHrwIDAQABo1EwTzAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNV
+HSUEDDAKBggrBgEFBQcDBDAdBgNVHREEFjAUgRJhbGljZUBleGFtcGxlLnRlc3QwDQYJKoZIhvcN
+AQELBQADggEBAJmfNXrMjiLhgkWJDd8QJF0FI1qs4S6FZtxzaHgcck9gNmKGfmtlExbcXKGYq/y9
+1aCHGjQ2FoDVgFApi/272w6Rr7Wexew6xuLb+v/agVXgQmmcPRCOFrLOPU6vZfmiblvN4byb9BM8
+qEhfn4QoXL/fpZxrm2E2uKqmL908AT4RtCO++Yi0dGJEW+QYd9fAFTiO31kj8ejYMjKXUKprt7CW
+mrc8bn6Lsp5dKKrRz1KoIt8xkNChTZR6mz+m8UT2Z1tK9tF/JpvWKRYxdq4mQs+VVuEeAgnTdZVf
+y/zmFD3Sjc+Xskc9JWvuurZXOjzg/ZiLBLjrhku43MfoCHUAOJYxggIWMIICEgIBATA9MDgxGTAX
+BgNVBAMMEE1vb25tYWlsIFRlc3QgQ0ExGzAZBgNVBAoMEk1vb25tYWlsIFN5bnRoZXRpYwIBAjAL
+BglghkgBZQMEAgGgga0wGAYJKoZIhvcNAQkDMQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcN
+MjYxMTI4MjAzNzQ5WjAvBgkqhkiG9w0BCQQxIgQg0bLs081JEeCx/9s+frfPHCvZvzF8sY0Dt4D2
+/+8+8eEwQgYJKoZIhvcNAQkPMTUwMzALBglghkgBZQMEASowCwYJYIZIAWUDBAEWMAsGCWCGSAFl
+AwQBAjAKBggqhkiG9w0DBzANBgkqhkiG9w0BAQEFAASCAQCg60dt7pl7oLJm51BzjzibyWNdZjog
+JqOq31t2vx2kT4k8p0R7f9gFjzSq2rjo2Mupg7XkwiHGXAstwm2N8MybOVZVaYvSOJoVL01Y3Fmn
+DBNuq77YF7hU4ApPPSLuFyKbeB0hhWtina0A5dST0TIjMnQJqfpYMthhL0gjpWQj1HLS+jDiNWS7
+zOzuG3daV3lLWpF7GCh7njFZDJv5AfnDxvMulwqLeMw1Nv2owgWfo2dkLpqebvKlrZu7zTNvxFs7
+AvbdFJzCueC86ZUtyJIvtZFuXpfDYUq3SwxueGoeu+stkXoaDy3zVaeYAqJgGCnBV99H6XWB3rAK
+8mu58HnW
+
+--sig-b--

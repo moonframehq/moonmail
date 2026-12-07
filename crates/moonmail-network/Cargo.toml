@@ -15,12 +15,14 @@ imap-proto.workspace               = true
 mail-builder.workspace             = true
 mail-send.workspace                = true
 mailparse.workspace                = true
+markdown.workspace                 = true
 moonmail-core.workspace            = true
 moonmail-mime.workspace            = true
 moonmail-store.workspace           = true
 native-tls.workspace               = true
 oauth2.workspace                   = true
 open.workspace                     = true
+regex.workspace                    = true
 reqwest.workspace                  = true
 rpassword.workspace                = true
 rustls.workspace                   = true
@@ -37,13 +39,19 @@ tokio-rustls.workspace             = true
 tracing.workspace                  = true
 url.workspace                      = true
 uuid.workspace                     = true
+x509-parser.workspace              = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
 
 [dev-dependencies]
+moonmail-crypto.workspace     = true
 moonmail-test-maild.workspace = true
 rusqlite.workspace            = true
+
+[features]
+# No account can change its server: see `WriteAccess`.
+read-only = []
 
 [lints]
 workspace = true

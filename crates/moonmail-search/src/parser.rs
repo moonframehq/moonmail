@@ -174,6 +174,7 @@ fn term(text: &str, colon: Option<usize>) -> Result<P, QueryError> {
         "from" => TextField::From,
         "to" => TextField::To,
         "cc" => TextField::Cc,
+        "filename" => TextField::Filename,
         "account" => return Ok(P::Account(value.into())),
         "in" => return Ok(P::Mailbox(value.into())),
         "sender-address" => return Ok(P::SenderAddress(value.into())),
@@ -184,6 +185,7 @@ fn term(text: &str, colon: Option<usize>) -> Result<P, QueryError> {
                 .ok_or(QueryError("invalid IMAP keyword atom"));
         },
         "tag" => return Ok(P::Tag(value.into())),
+        "list" => return Ok(P::List(value.into())),
         "is" => {
             return match value {
                 "unread" => Ok(P::Unread),

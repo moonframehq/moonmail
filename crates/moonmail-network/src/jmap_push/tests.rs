@@ -42,8 +42,19 @@ fn paused_subscription_suppresses_late_mail_and_dropped_client_stops_reconnectin
                     break;
                 }
             }
-            let body=json!({"apiUrl":"/api","downloadUrl":"/blob","uploadUrl":"/upload","eventSourceUrl":"/push",
-                "primaryAccounts":{"urn:ietf:params:jmap:mail":"a"},"capabilities":{"urn:ietf:params:jmap:core":{"maxObjectsInGet":2}}}).to_string();
+            let body = json!({
+                "apiUrl": "/api",
+                "downloadUrl": "/blob",
+                "uploadUrl": "/upload",
+                "eventSourceUrl": "/push",
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "accounts": {"a": {"accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}},
+                "capabilities": {
+                    "urn:ietf:params:jmap:core": {"maxObjectsInGet": 2},
+                    "urn:ietf:params:jmap:mail": {}
+                }
+            })
+            .to_string();
             write!(
                 session,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

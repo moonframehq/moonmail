@@ -6,8 +6,26 @@ use {
 pub const ACCOUNTS: [&str; 2] = ["alice@moonmail.test", "bob@moonmail.test"];
 pub const PASSWORD: &str = "moonmail-test-only";
 pub const MAX_MESSAGE: usize = 1024 * 1024;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_MESSAGES: usize = 256;
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_MESSAGES: usize = 256;
+pub const DEFAULT_INTERNAL_DATE: &str = "01-Jan-2026 00:00:00 +0000";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_message_bytes: usize,
+    pub max_bytes: usize,
+    pub max_messages: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: MAX_MESSAGE,
+            max_bytes: MAX_BYTES,
+            max_messages: MAX_MESSAGES,
+        }
+    }
+}
 
 pub(crate) fn validate_flags(flags: &BTreeSet<String>) -> Result {
     if flags.len() > 64 || flags.iter().any(|flag| flag.len() > 64) {
@@ -22,6 +40,7 @@ pub(crate) struct Message {
     pub modseq: u64,
     pub raw: Vec<u8>,
     pub flags: BTreeSet<String>,
+    pub internal_date: String,
 }
 
 pub(crate) struct Folder {
@@ -34,11 +53,19 @@ pub(crate) struct Store {
     pub epoch: u32,
     pub accounts: BTreeMap<String, BTreeMap<String, Folder>>,
     pub server_sent: bool,
+    /// Imitate Stalwart 0.15.5: `SEARCH HEADER` matches nothing.
+    pub header_search_misses: bool,
+    pub limits: Limits,
     bytes: usize,
 }
 
 impl Store {
-    pub fn new(server_sent: bool) -> Self {
+    #[cfg(test)]
+    pub fn new(server_sent: bool, header_search_misses: bool) -> Self {
+        Self::with_limits(server_sent, header_search_misses, Limits::default())
+    }
+
+    pub fn with_limits(server_sent: bool, header_search_misses: bool, limits: Limits) -> Self {
         let mut accounts = BTreeMap::new();
         for account in ACCOUNTS {
             accounts.insert(
@@ -63,6 +90,8 @@ impl Store {
             epoch: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1),
             accounts,
             server_sent,
+            header_search_misses,
+            limits,
             bytes: 0,
         }
     }
@@ -88,12 +117,32 @@ impl Store {
         raw: &[u8],
         flags: BTreeSet<String>,
     ) -> Result<u32> {
+        self.append_with_date(
+            account,
+            folder,
+            raw,
+            flags,
+            DEFAULT_INTERNAL_DATE.to_owned(),
+        )
+    }
+
+    pub fn append_with_date(
+        &mut self,
+        account: &str,
+        folder: &str,
+        raw: &[u8],
+        flags: BTreeSet<String>,
+        internal_date: String,
+    ) -> Result<u32> {
         validate_flags(&flags)?;
-        if raw.len() > MAX_MESSAGE || self.bytes + raw.len() > MAX_BYTES {
+        if raw.len() > self.limits.max_message_bytes
+            || self.bytes.saturating_add(raw.len()) > self.limits.max_bytes
+        {
             return Err(Error::Invalid("Fixture storage limit reached"));
         }
+        let max_messages = self.limits.max_messages;
         let mailbox = self.folder_mut(account, folder)?;
-        if mailbox.messages.len() >= MAX_MESSAGES {
+        if mailbox.messages.len() >= max_messages {
             return Err(Error::Invalid("Fixture mailbox message limit reached"));
         }
         let uid = mailbox.next;
@@ -106,6 +155,7 @@ impl Store {
             modseq: mailbox.highest_modseq,
             raw: raw.to_vec(),
             flags,
+            internal_date,
         });
         self.bytes += raw.len();
         Ok(uid)
@@ -122,7 +172,9 @@ impl Store {
             return Err(Error::Invalid("Only fixture accounts can send or receive"));
         }
         let copies = recipients.len() + usize::from(self.server_sent);
-        if raw.len() > MAX_MESSAGE || self.bytes + raw.len() * copies > MAX_BYTES {
+        if raw.len() > self.limits.max_message_bytes
+            || self.bytes.saturating_add(raw.len().saturating_mul(copies)) > self.limits.max_bytes
+        {
             return Err(Error::Invalid("Fixture storage limit reached"));
         }
         // Preflight all targets before publishing any delivery.
@@ -154,7 +206,7 @@ impl Store {
 
     fn preflight(&self, account: &str, folder: &str) -> Result {
         let folder = self.folder(account, folder)?;
-        if folder.next == u32::MAX || folder.messages.len() >= MAX_MESSAGES {
+        if folder.next == u32::MAX || folder.messages.len() >= self.limits.max_messages {
             return Err(Error::Invalid("Fixture mailbox limit reached"));
         }
         Ok(())
@@ -167,7 +219,7 @@ mod tests {
 
     #[test]
     fn delivery_preflights_all_targets_and_sent_before_publishing() -> Result {
-        let mut store = Store::new(true);
+        let mut store = Store::new(true, false);
         store.folder_mut(ACCOUNTS[1], "INBOX")?.next = u32::MAX;
         assert!(
             store
@@ -190,7 +242,7 @@ mod tests {
 
     #[test]
     fn quota_failure_is_atomic_and_expunge_reclaims_bytes_without_reusing_uids() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         let raw = vec![b'x'; MAX_MESSAGE];
         for _ in 0..32 {
             store.append(ACCOUNTS[0], "INBOX", &raw, BTreeSet::new())?;
@@ -213,7 +265,7 @@ mod tests {
 
     #[test]
     fn empty_messages_are_bounded_and_duplicate_recipients_deliver_once() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         store.deliver(
             ACCOUNTS[0],
             &[ACCOUNTS[1].into(), ACCOUNTS[1].into()],
@@ -238,7 +290,7 @@ mod modseq_tests {
 
     #[test]
     fn expunging_the_newest_message_advances_the_mailbox_clock() -> Result {
-        let mut store = Store::new(false);
+        let mut store = Store::new(false, false);
         store.append(ACCOUNTS[0], "INBOX", b"one", BTreeSet::new())?;
         store.append(ACCOUNTS[0], "INBOX", b"two", BTreeSet::new())?;
         let before = store.folder(ACCOUNTS[0], "INBOX")?.highest_modseq;

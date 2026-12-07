@@ -175,3 +175,52 @@ fn correspondence_roles_override_display_names_and_old_cursor_allows_deletion_wi
     assert!(archive.related_page(&query, 20)?.rows.is_empty());
     Ok(())
 }
+
+/// Reads take no write lock: a writer holding one (sync, an agent, the List-Id
+/// backfill) must not stall the related page or saved searches, which the
+/// window reads on every click.
+#[test]
+fn related_page_and_saved_searches_do_not_wait_for_a_writer() -> Result {
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut archive = Archive::open(dir.path())?;
+    let mailbox = archive.mailbox("a@example.org", "INBOX")?;
+    let anchor = ingest(
+        &mut archive,
+        &blobs,
+        "a@example.org",
+        mailbox,
+        1,
+        "root@example.org",
+    )?;
+    ingest(
+        &mut archive,
+        &blobs,
+        "a@example.org",
+        mailbox,
+        2,
+        "root@example.org",
+    )?;
+    let writer = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
+    writer.execute_batch("BEGIN IMMEDIATE; UPDATE messages SET snippet=snippet;")?;
+    let start = std::time::Instant::now();
+    archive.saved_searches()?;
+    let page = archive.related_page(
+        &RelatedQuery {
+            anchor,
+            relationship: Relationship::Correspondence,
+            sort: SortField::Date,
+            ascending: false,
+            before: None,
+        },
+        50,
+    )?;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "reads waited {:?} for the writer",
+        start.elapsed()
+    );
+    assert_eq!(page.anchor.id, anchor);
+    writer.execute_batch("ROLLBACK")?;
+    Ok(())
+}

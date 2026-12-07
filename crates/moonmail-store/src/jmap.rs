@@ -193,6 +193,28 @@ impl Archive {
         destroyed: &[String],
         full: bool,
     ) -> Result<()> {
+        self.checkpoint_jmap_with_seen(account, state, folder_state, destroyed, full, None)
+    }
+
+    /// Commit JMAP checkpoint; when `seen` is `Some`, stage the full seen-ID
+    /// set atomically inside this transaction so concurrent accounts sharing a
+    /// single writer connection never collide on `temp.jmap_inventory`.
+    pub fn checkpoint_jmap_with_seen(
+        &mut self,
+        account: &str,
+        state: &str,
+        folder_state: Option<&str>,
+        destroyed: &[String],
+        full: bool,
+        seen: Option<&[String]>,
+    ) -> Result<()> {
+        if let Some(ids) = seen {
+            self.begin_jmap_inventory()?;
+            for chunk in ids.chunks(500) {
+                let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                self.stage_jmap_ids(&refs)?;
+            }
+        }
         let tx = self.connection.transaction()?;
         if full {
             tx.execute("DELETE FROM occurrences WHERE message_id IN (SELECT id FROM messages WHERE account=?1 AND origin LIKE 'jmap:%' AND substr(origin,6) NOT IN (SELECT id FROM jmap_inventory))",[account])?;
@@ -212,10 +234,10 @@ impl Archive {
 impl Archive {
     pub fn mail_edits_pending(&self, account: &str) -> Result<bool> {
         Ok(self.connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM flag_operations f JOIN mailboxes b ON b.id=f.mailbox_id WHERE b.account=?1 )
-            OR EXISTS(SELECT 1 FROM keyword_operations k JOIN mailboxes b ON b.id=k.mailbox_id WHERE b.account=?1 AND k.state='queued')
-            OR EXISTS(SELECT 1 FROM move_operations m JOIN mailboxes b ON b.id=m.source_id WHERE b.account=?1 AND m.state='queued')
-            OR EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND state IN ('queued','running','unknown'))
+            OR EXISTS(SELECT 1 FROM keyword_operations k JOIN mailboxes b ON b.id=k.mailbox_id WHERE b.account=?1 AND k.state IN ('queued','blocked'))
+            OR EXISTS(SELECT 1 FROM move_operations m JOIN mailboxes b ON b.id=m.source_id WHERE b.account=?1 AND m.state IN ('queued','running','unknown'))
+            OR EXISTS(SELECT 1 FROM expunge_operations WHERE account=?1 AND state IN ('queued','unknown'))
             OR EXISTS(SELECT 1 FROM draft_uploads WHERE account=?1)
-            OR EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state='queued')")?.query_row([account],|r|r.get(0))?)
+            OR EXISTS(SELECT 1 FROM folder_operations WHERE account=?1 AND state IN ('queued','running','unknown'))")?.query_row([account],|r|r.get(0))?)
     }
 }

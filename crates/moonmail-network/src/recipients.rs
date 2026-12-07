@@ -13,7 +13,7 @@ pub(crate) fn address_key(address: &str) -> String {
     }
 }
 
-pub(crate) fn parse_recipients(value: &str) -> Result<Vec<MailboxAddress>> {
+pub fn parse_recipients(value: &str) -> Result<Vec<MailboxAddress>> {
     if value.len() > 64 * 1024 || value.chars().any(char::is_control) {
         return Err(Error::Invalid(
             "Recipient fields must be single lines of at most 64 KiB",
@@ -78,7 +78,7 @@ pub(crate) fn header_addresses(
 
 /// Editable recipient text. Quote display-name commas/quotes and remove decoded
 /// header controls so it can be safely round-tripped through the compose fields.
-pub(crate) fn editable(addresses: &[MailboxAddress]) -> String {
+pub fn editable(addresses: &[MailboxAddress]) -> String {
     addresses
         .iter()
         .map(

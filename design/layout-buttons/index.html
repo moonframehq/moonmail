@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Moonmail · Layout-Matched Buttons, Segmented Bars &amp; Filters</title>
+    <link rel="stylesheet" href="mockups.css" />
+    <script src="mockups.js" defer></script>
+  </head>
+  <body>
+    <header class="page-head">
+      <div class="brand">
+        <span class="moon" aria-hidden="true"></span>
+        <span>moonmail</span>
+        <span class="edition">LAYOUT-MATCHED CONTROLS · FULL APP PASS</span>
+      </div>
+
+      <div class="heading">
+        <div>
+          <h1>Every button, segment bar, and filter matches the active layout.</h1>
+          <p>
+            Mail Operations (<b>All / Needs attention / Queued / Done</b>,
+            <b>Sync now</b>, <b>Tags…</b>, <b>Filter operations…</b>, and
+            inspector recovery buttons) plus every screen and mod across the app
+            now share one layout-matched system: <b>Mail.app</b> pills
+            (<code>r999</code>), <b>MailMate</b> compact boxes
+            (<code>r6/5</code>), and <b>Moonmail</b> rounded squares
+            (<code>r8/7</code>).
+          </p>
+        </div>
+
+        <div class="head-actions">
+          <button id="theme" class="quiet" type="button">Dark appearance</button>
+          <button id="approve" class="choose-btn" type="button">
+            Send notes / approve <span>↗</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="controls-bar" role="region" aria-label="Preview controls">
+        <div class="control-group">
+          <span class="control-label">Layout</span>
+          <div class="host-seg" role="tablist" aria-label="Window layout">
+            <button type="button" role="tab" aria-selected="true" data-layout="mail">
+              Mail.app
+            </button>
+            <button type="button" role="tab" aria-selected="false" data-layout="mailmate">
+              MailMate
+            </button>
+            <button type="button" role="tab" aria-selected="false" data-layout="moonmail">
+              Moonmail
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Screen</span>
+          <div class="host-seg" role="tablist" aria-label="Mockup view">
+            <button type="button" role="tab" aria-selected="true" data-screen="operations">
+              01 · Mail Operations
+            </button>
+            <button type="button" role="tab" aria-selected="false" data-screen="reader">
+              02 · Reader &amp; Banners
+            </button>
+            <button type="button" role="tab" aria-selected="false" data-screen="screens">
+              03 · Settings, Composer, Safety &amp; Assistant
+            </button>
+            <button type="button" role="tab" aria-selected="false" data-screen="compare">
+              04 · All 3 Layouts Side-by-Side
+            </button>
+          </div>
+        </div>
+
+        <span id="layout-spec-pill" class="spec-pill">Mail.app · 32 / 26px · r999</span>
+      </div>
+    </header>
+
+    <main>
+      <div id="stage-root"></div>
+
+      <footer>
+        <span>
+          Exact <code>style.luau</code> tokens · <code>layout-button</code> ·
+          <code>layout-segmented</code> · <code>layout-search</code>
+        </span>
+        <span>
+          Switch layouts, filter operations, click rows or toggle Dark appearance.
+          Use Annotate in Sheprd to pin feedback anywhere.
+        </span>
+      </footer>
+
+      <div id="notice" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>

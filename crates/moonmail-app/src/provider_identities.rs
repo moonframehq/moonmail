@@ -39,15 +39,29 @@ impl Mail {
             .map(|provider| Account::preset(provider, "you@example.com"))
             .collect::<moonmail_network::Result<Vec<_>>>()?
         );
+        snapshot["from_accounts"] = json!(self.sender_choices(&accounts, self.draft.as_ref())?);
+        Ok(())
+    }
+
+    pub(super) fn sender_choices(
+        &self,
+        accounts: &[Account],
+        draft: Option<&Draft>,
+    ) -> Result<Vec<serde_json::Value>> {
         let mut choices = Vec::new();
         for account in accounts {
-            let current = self
-                .draft
-                .as_ref()
+            let current = draft
                 .is_some_and(|draft| draft.account == account.email && draft.identity.is_none());
-            choices.push(json!({"account":account.email,"identity":"","label":account.email,"current":current}));
+            let label = if account.name.is_empty() {
+                account.email.clone()
+            } else {
+                format!("{} <{}>", account.name, account.email)
+            };
+            choices.push(
+                json!({"account":account.email,"identity":"","label":label,"current":current}),
+            );
             for identity in self.archive()?.identities(&account.email)? {
-                let current = self.draft.as_ref().is_some_and(|draft| {
+                let current = draft.is_some_and(|draft| {
                     draft.account == account.email
                         && draft.identity.as_ref().is_some_and(|saved| {
                             saved.id == identity.id
@@ -65,9 +79,85 @@ impl Mail {
                 };
                 choices.push(json!({"account":account.email,"identity":identity.id,"label":label,"current":current}));
             }
+            if let Some(saved) = draft
+                .filter(|draft| draft.account == account.email)
+                .and_then(|draft| draft.identity.as_ref())
+                .filter(|saved| moonmail_network::is_pattern_identity(saved))
+            {
+                let label = if saved.name.is_empty() {
+                    saved.address.clone()
+                } else {
+                    format!("{} <{}>", saved.name, saved.address)
+                };
+                choices.push(json!({"account":account.email,"identity":saved.id,"label":label,"current":true}));
+            }
         }
-        snapshot["from_accounts"] = json!(choices);
-        Ok(())
+        Ok(choices)
+    }
+
+    pub(super) fn resolve_draft_identity(
+        &self,
+        draft: &Draft,
+        account_email: &str,
+        identity_id: &str,
+    ) -> Result<Option<moonmail_store::Identity>> {
+        if identity_id.is_empty() {
+            return Ok(None);
+        }
+        if draft.account == account_email
+            && let Some(saved) = draft.identity.as_ref()
+            && saved.id == identity_id
+            && moonmail_network::is_pattern_identity(saved)
+        {
+            return Ok(Some(saved.clone()));
+        }
+        if let Some(address) = identity_id.strip_prefix("pattern:")
+            && let Some(account) = Account::load_for(&self.root, account_email)?
+            && let Some(identity) = moonmail_network::pattern_identity(&account, address)?
+        {
+            return Ok(Some(identity));
+        }
+        Ok(Some(self.archive()?.identity(account_email, identity_id)?))
+    }
+
+    pub(super) fn choose_reply_identity(
+        &self,
+        account_email: &str,
+        identities: &[moonmail_store::Identity],
+        headers: Option<&moonmail_core::ReplyHeaders>,
+        message_id: Option<MessageId>,
+        raw: Option<&[u8]>,
+    ) -> Result<Option<moonmail_store::Identity>> {
+        let Some(account) = Account::load_for(&self.root, account_email)? else {
+            return Ok(moonmail_network::choose_identity(
+                identities,
+                account_email,
+                headers,
+            ));
+        };
+        let delivered_to = if headers.is_some()
+            && (!account.address_pattern.is_empty() || !identities.is_empty())
+        {
+            if let Some(bytes) = raw {
+                moonmail_mime::delivered_to_addresses(bytes)
+            } else if let Some(id) = message_id {
+                let blob = self.archive()?.message_blob(id)?;
+                FileBlobs::new(&self.root)
+                    .get(&blob)
+                    .map(|bytes| moonmail_mime::delivered_to_addresses(&bytes))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(moonmail_network::choose_identity_for_account(
+            &account,
+            identities,
+            headers,
+            &delivered_to,
+        ))
     }
 
     pub(super) fn configured_account(&self) -> Result<String> {
@@ -127,7 +217,9 @@ impl Mail {
                         .is_some_and(|identity| identity.is_default),
                 };
                 moonmail_network::validate_identity(&identity)?;
-                self.archive_mut()?.save_identity(&identity)?;
+                self.write_high("save_identity", move |archive| {
+                    archive.save_identity(&identity)
+                })?;
                 if id == self.identity_new_id {
                     self.identity_new_id = uuid::Uuid::new_v4().to_string();
                 }
@@ -137,9 +229,15 @@ impl Mail {
             "identity_default" => {
                 let mut identity = self.archive()?.identity(&account, &id)?;
                 identity.is_default = true;
-                self.archive_mut()?.save_identity(&identity)?;
+                self.write_high("save_identity", move |archive| {
+                    archive.save_identity(&identity)
+                })?;
             },
-            "identity_delete" => self.archive()?.delete_identity(&account, &id)?,
+            "identity_delete" => {
+                self.write_high("delete_identity", move |archive| {
+                    archive.delete_identity(&account, &id)
+                })?;
+            },
             _ => {},
         }
         Ok(())

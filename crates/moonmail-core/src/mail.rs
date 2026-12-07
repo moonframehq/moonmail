@@ -12,7 +12,7 @@ pub trait BlobStore {
     fn get(&self, hash: &str) -> Result<Vec<u8>, Self::Error>;
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mailbox {
     /// Last durably observed UIDVALIDITY; zero for an unscanned/local folder.
     pub epoch: u32,
@@ -87,6 +87,10 @@ pub struct MailSummary {
     /// True when any represented matching message has an unread occurrence.
     pub unread: bool,
     pub starred: bool,
+    /// Ingest-time metadata: the message lists files (CID body images excluded).
+    /// False when unknown; navigation never reads bodies to compute it.
+    #[serde(default)]
+    pub attachments: bool,
     /// Number of matching messages represented by a collapsed listing row.
     pub thread_count: u64,
 }
@@ -132,6 +136,8 @@ pub enum SortField {
 
 #[derive(Clone, Debug, Default)]
 pub struct MailQuery {
+    /// Match occurrences in active, selectable Inbox folders across accounts.
+    pub unified_inbox: bool,
     pub mailbox: Option<i64>,
     /// Restrict to messages owned by one account, across all its mailboxes.
     /// With neither a mailbox nor an account, adapters may show a message

@@ -136,19 +136,21 @@ webadmin.resource = "file://{root}/web.zip"
         for user in ("alice", "bob"):
             secret, token = provision(base, admin, user)
             env[f"MOONMAIL_STALWART_{user.upper()}_TOKEN"] = token
-            if mail_listeners:
-                env[f"MOONMAIL_STALWART_{user.upper()}_PASSWORD"] = secret
+            env[f"MOONMAIL_STALWART_{user.upper()}_PASSWORD"] = secret
         if mail_listeners:
             env["MOONMAIL_STALWART_STATE"] = str(root)
             subprocess.run(["cargo", "test", "--locked", "-p", "moonmail-network", "--test",
                             "local_mail", "--", "--ignored", "--exact", "stalwart_imap_smtp", "--nocapture"],
                            check=True, env=env)
             return
-        print("Stalwart ready. Two synthetic accounts have independent bearer grants.", flush=True)
+        print("Stalwart ready. Two synthetic accounts have passwords and independent bearer grants.",
+              flush=True)
+        # The network round trip, then the app-level account path (Basic and bearer).
+        tests = ["sync_performance"] if benchmark else ["two_account_round_trip",
+                                                        "app_account_round_trip"]
         command = [executable_test] if executable_test else [
             "cargo", "test", "--locked", "-p", "moonmail-network", "--test", "stalwart", "--"]
-        subprocess.run([*command, "--ignored", "--exact",
-                        "sync_performance" if benchmark else "two_account_round_trip",
+        subprocess.run([*command, "--ignored", "--exact", "--test-threads=1", *tests,
                         "--nocapture"], check=True, env=env)
     finally:
         proc.terminate()

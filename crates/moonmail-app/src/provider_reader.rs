@@ -47,6 +47,12 @@ impl ImageState {
         self.embedded = Default::default();
     }
 
+    /// Local CID images decoded from the selected original. They are not
+    /// remote resources, so they are shown without asking.
+    pub(super) fn set_embedded(&mut self, images: HashMap<String, String>) {
+        self.embedded = images.into();
+    }
+
     pub(super) fn notice(&self, urls: &[String], offline: bool) -> serde_json::Value {
         let status = if urls.is_empty() {
             "HTML".into()
@@ -90,6 +96,9 @@ impl Mail {
 
     pub(super) fn prepare_reader(&mut self, detail: &MailDetail) -> Result<()> {
         let revision = self.reader_revision.wrapping_add(1);
+        // Opened (decrypted) content never goes to a WebKit reader file.
+        let opened = self.security.view(detail);
+        let detail = opened.as_ref().unwrap_or(detail);
 
         let rich = detail.html.as_deref().map(|s| {
             crate::page::sanitize_images(
@@ -98,13 +107,26 @@ impl Mail {
                 self.image_state.remote.clone(),
             )
         });
-        let font = &self.preferences.reader;
-        match self.preferences.reader_renderer {
+        let fragments = self.reader_fragments(detail, rich);
+        let font = &self.reader_font();
+        // Opened (decrypted) content never reaches WebKit, which writes files.
+        let renderer = if opened.is_some() {
+            Renderer::Native
+        } else {
+            self.preferences.reader_renderer
+        };
+        match renderer {
             Renderer::Native => {
+                let plain = if fragments.plain_is_text {
+                    Native.plain(&detail.text, font)?
+                } else {
+                    Native.prepare(&fragments.plain, font)?
+                };
                 self.documents.replace(NativePages {
                     revision,
-                    plain: Some(Native.plain(&detail.text, font)?.into()),
-                    rich: rich
+                    plain: Some(plain.into()),
+                    rich: fragments
+                        .rich
                         .as_deref()
                         .map(|s| Native.prepare(s, font))
                         .transpose()?
@@ -124,8 +146,9 @@ impl Mail {
                     alternative,
                     revision,
                 };
-                let plain_url = web("plain").plain(&detail.text, font)?;
-                let html_url = rich
+                let plain_url = web("plain").prepare(&fragments.plain, font)?;
+                let html_url = fragments
+                    .rich
                     .as_deref()
                     .map(|s| web("message").prepare(s, font))
                     .transpose()?
@@ -139,17 +162,58 @@ impl Mail {
         Ok(())
     }
 
-    fn rebuild_reader(&mut self) -> Result<()> {
-        let detail = self.selected.take().context("Select a message")?;
+    pub(super) fn rebuild_reader(&mut self) -> Result<()> {
+        self.reader_view_dirty = true;
+        let detail = self.loaded_selected()?;
         let result = self.prepare_reader(&detail);
         self.selected = Some(detail);
         result
     }
 
     pub(super) fn auto_load_images(&mut self) {
-        if !self.demo && self.preferences.load_remote_images && self.image_state.skipped.is_none() {
+        if self.demo
+            || self.reader_links.image_urls.is_empty()
+            || self.image_state.skipped.is_some()
+        {
+            return;
+        }
+        if let Ok((false, trusted)) = self.selected_image_policy()
+            && (self.preferences.load_remote_images
+                || (self.preferences.trusted_remote_images && trusted))
+        {
             self.request_remote_images();
         }
+    }
+
+    pub(super) fn selected_image_policy(&self) -> Result<(bool, bool)> {
+        let id = self
+            .selected
+            .as_ref()
+            .context("Select a message")?
+            .summary
+            .id;
+        Ok(self.archive()?.remote_image_policy(id)?)
+    }
+
+    pub(super) fn refresh_image_policy(&mut self) -> Result<()> {
+        if self.demo || self.selected.is_none() || self.reader_links.image_urls.is_empty() {
+            return Ok(());
+        }
+        let (blocked, trusted) = self.selected_image_policy()?;
+        if blocked && self.image_state.requested {
+            let rendered = !self.image_state.remote.is_empty();
+            self.image_state.clear_remote();
+            if rendered {
+                self.rebuild_reader()?;
+            }
+        } else if !blocked
+            && !self.image_state.requested
+            && self.preferences.trusted_remote_images
+            && trusted
+        {
+            self.request_remote_images();
+        }
+        Ok(())
     }
 
     fn request_remote_images(&mut self) {
@@ -207,7 +271,7 @@ impl Mail {
                 .as_ref()
                 .is_some_and(|detail| detail.summary.id == job.message);
         self.image_state.job = None;
-        if current {
+        if current && !self.selected_image_policy()?.0 {
             let result = result.unwrap_or_else(|| EmbeddedImages {
                 resources: Default::default(),
                 skipped: self.reader_links.image_urls.len(),
@@ -215,6 +279,8 @@ impl Mail {
             self.image_state.remote = result.resources.into();
             self.image_state.skipped = Some(result.skipped);
             self.rebuild_reader()?;
+        } else if current {
+            self.image_state.clear_remote();
         } else {
             // At most one download worker, even when rapidly navigating messages.
             self.start_image_job();
@@ -259,8 +325,9 @@ impl Mail {
                 .as_ref()
                 .filter(|detail| detail.summary.id == id)
                 .context("Select this message before loading its images")?;
+            let effective = self.security.view(detail);
             anyhow::ensure!(
-                detail.html.is_some(),
+                effective.as_ref().unwrap_or(detail).html.is_some(),
                 "This message has no HTML alternative"
             );
             if action == "reader_remote_images" {
@@ -268,6 +335,10 @@ impl Mail {
                 anyhow::ensure!(
                     !self.reader_links.image_urls.is_empty(),
                     "No remote images in this message"
+                );
+                anyhow::ensure!(
+                    !self.selected_image_policy()?.0,
+                    "Remote images are blocked for junk and deleted mail"
                 );
                 self.request_remote_images();
                 return Ok(());

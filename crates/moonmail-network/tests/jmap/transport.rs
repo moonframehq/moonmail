@@ -44,7 +44,7 @@ fn session_discovery_falls_back_and_checks_each_redirect_before_authentication()
 
 #[test]
 fn mismatched_identity_and_malformed_provider_acknowledgements_fail() -> Result {
-    let (url, worker) = server(6, |n, base, r| match n {
+    let (url, worker) = server(10, |n, base, r| match n {
         0 => session(base),
         1 => method(&r, "Identity/get", json!({"list":[]})),
         2 => method(
@@ -52,11 +52,27 @@ fn mismatched_identity_and_malformed_provider_acknowledgements_fail() -> Result 
             "Identity/get",
             json!({"list":[{"id":"one","email":ACCOUNT},{"id":"two","email":ACCOUNT}]}),
         ),
-        3 => json(json!({"methodResponses":[["Email/set",{"accountId":"another"},"a"]]})),
-        4 => json(json!({"methodResponses":[["error",{"type":"serverPartialFail"},"a"]]})),
+        3 => method(&r, "Identity/get", json!({"list":[]})),
+        4 => method(
+            &r,
+            "Identity/get",
+            json!({"list":[{"id":"w1","email":"*@example.test"},{"id":"w2","email":"*@example.test"}]}),
+        ),
+        5 => method(
+            &r,
+            "Identity/get",
+            json!({"list":[{"id":"one","email":ACCOUNT}]}),
+        ),
+        6 => method(
+            &r,
+            "Mailbox/get",
+            json!({"state":"f","list":[{"id":"d1","name":"Drafts","role":"drafts"},{"id":"d2","name":"Drafts 2","role":"drafts"}]}),
+        ),
+        7 => json(json!({"methodResponses":[["Email/set",{"accountId":"another"},"a"]]})),
+        8 => json(json!({"methodResponses":[["error",{"type":"serverPartialFail"},"a"]]})),
         _ => method(&r, "Email/set", json!({})),
     });
-    let client = Client::discover(&url, "fixture".into())?;
+    let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     for _ in 0..2 {
         assert!(matches!(
             client.check_identity(ACCOUNT),
@@ -64,15 +80,31 @@ fn mismatched_identity_and_malformed_provider_acknowledgements_fail() -> Result 
         ));
     }
     assert!(matches!(
-        client.destroy_email("email"),
+        client.check_identity("no-domain"),
+        Err(JmapError::Rejected)
+    ));
+    assert!(matches!(
+        client.check_identity(ACCOUNT),
+        Err(JmapError::Rejected)
+    ));
+    assert_eq!(
+        Client::failure(
+            &client
+                .submit(&write()?, ACCOUNT, &["recipient@example.test".into()], MIME)
+                .unwrap_err()
+        ),
+        SubmissionFailure::NotSubmitted
+    );
+    assert!(matches!(
+        client.destroy_email(&write()?, "email"),
         Err(JmapError::Protocol)
     ));
     assert!(matches!(
-        client.destroy_email("email"),
+        client.destroy_email(&write()?, "email"),
         Err(JmapError::ServerFailure)
     ));
     assert!(matches!(
-        client.destroy_email("email"),
+        client.destroy_email(&write()?, "email"),
         Err(JmapError::Protocol)
     ));
     worker.join().unwrap();
@@ -115,9 +147,9 @@ fn definite_submission_rejections_are_safe_to_surface_as_unsent() -> Result {
                 json!({"notCreated":{"send":{"type":"invalidRecipients"}}}),
             ),
         });
-        let mut client = Client::discover(&url, "fixture".into())?;
+        let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         let e = client
-            .submit(ACCOUNT, &["recipient@example.test".into()], MIME)
+            .submit(&write()?, ACCOUNT, &["recipient@example.test".into()], MIME)
             .unwrap_err();
         assert_eq!(
             Client::failure(&e),
@@ -141,9 +173,9 @@ fn expired_transport_and_invalid_discovery_templates_return_typed_errors() -> Re
             data["apiUrl"] = json!(template);
             json(data)
         });
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         assert!(matches!(
-            client.destroy_email("m"),
+            client.destroy_email(&write()?, "m"),
             Err(JmapError::Protocol)
         ));
         worker.join().unwrap();
@@ -171,11 +203,11 @@ fn transport_failures_before_submission_leave_the_outbox_retryable() -> Result {
                 _ => Reply(503, vec![]),
             },
         );
-        let mut client = Client::discover(&url, "fixture".into())?;
+        let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         assert_eq!(
             Client::failure(
                 &client
-                    .submit(ACCOUNT, &["r@example.test".into()], MIME)
+                    .submit(&write()?, ACCOUNT, &["r@example.test".into()], MIME)
                     .unwrap_err()
             ),
             SubmissionFailure::NotSubmitted

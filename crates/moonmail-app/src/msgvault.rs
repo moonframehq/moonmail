@@ -7,7 +7,8 @@ use {
     moonmail_core::MailboxRole,
     moonmail_mime::StalwartParser,
     moonmail_store::{
-        Archive, FileBlobs, IncomingMessage, IngestError, MsgvaultAccount, MsgvaultChange,
+        Archive, ArchiveWriterHandle, FileBlobs, IncomingMessage, IngestError, MsgvaultAccount,
+        MsgvaultChange, StoredMime,
     },
     rusqlite::{Connection, OpenFlags, OptionalExtension},
     std::{
@@ -58,9 +59,31 @@ pub fn locate() -> Option<PathBuf> {
 
 /// Register every msgvault source holding email. Returns the new accounts.
 pub fn detect(root: &Path, database: &Path) -> Result<Vec<String>> {
+    let mut archive = Archive::open(root)?;
+    detect_with(database, |account, path, id| {
+        Ok(archive.register_msgvault(account, path, id)?)
+    })
+}
+
+/// Register every msgvault source holding email via `ArchiveWriterHandle` (`write_high`).
+pub fn detect_with_writer(database: &Path, writer: &ArchiveWriterHandle) -> Result<Vec<String>> {
+    detect_with(database, |account, path, id| {
+        let account = account.to_owned();
+        let path = path.to_owned();
+        Ok(
+            writer.write_high_labeled("register_msgvault", move |archive| {
+                archive.register_msgvault(&account, &path, id)
+            })?,
+        )
+    })
+}
+
+fn detect_with(
+    database: &Path,
+    mut register: impl FnMut(&str, &str, i64) -> Result<bool>,
+) -> Result<Vec<String>> {
     let database = database.canonicalize()?;
     let vault = open(&database)?;
-    let mut archive = Archive::open(root)?;
     let path = database.to_str().context("msgvault path must be UTF-8")?;
     let mut added = Vec::new();
     let mut q = vault.prepare(
@@ -71,7 +94,7 @@ pub fn detect(root: &Path, database: &Path) -> Result<Vec<String>> {
     for source in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
         let (id, identifier) = source?;
         let account = format!("msgvault {}", address(&identifier));
-        if archive.register_msgvault(&account, path, id)? {
+        if register(&account, path, id)? {
             added.push(account);
         }
     }
@@ -147,8 +170,36 @@ pub fn release(archive: &Archive, blobs: &FileBlobs) -> Result<usize> {
     }
 }
 
+enum Target<'a> {
+    Direct(&'a mut Archive),
+    Managed {
+        reader: &'a Archive,
+        writer: &'a ArchiveWriterHandle,
+    },
+}
+
+impl Target<'_> {
+    fn reader(&self) -> &Archive {
+        match self {
+            Self::Direct(archive) => archive,
+            Self::Managed { reader, .. } => reader,
+        }
+    }
+
+    fn write_low<T, F>(&mut self, label: &'static str, op: F) -> moonmail_store::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Archive) -> moonmail_store::Result<T> + Send + 'static,
+    {
+        match self {
+            Self::Direct(archive) => op(archive),
+            Self::Managed { writer, .. } => writer.write_low_labeled(label, op),
+        }
+    }
+}
+
 struct Mirror<'a> {
-    archive: &'a mut Archive,
+    target: Target<'a>,
     vault: &'a Connection,
     account: &'a MsgvaultAccount,
     roles: HashMap<String, Option<String>>,
@@ -157,7 +208,7 @@ struct Mirror<'a> {
 
 impl Mirror<'_> {
     fn new<'a>(
-        archive: &'a mut Archive,
+        target: Target<'a>,
         vault: &'a Connection,
         account: &'a MsgvaultAccount,
     ) -> Result<Mirror<'a>> {
@@ -166,7 +217,7 @@ impl Mirror<'_> {
             .query_map([account.source], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Mirror {
-            archive,
+            target,
             vault,
             account,
             roles,
@@ -192,11 +243,12 @@ impl Mirror<'_> {
                     return Ok(*id);
                 }
                 let system = self.roles.get(name).cloned().flatten();
-                let id = self.archive.msgvault_mailbox(
-                    &self.account.account,
-                    name,
-                    role(name, system.as_deref()),
-                )?;
+                let acct = self.account.account.clone();
+                let name_owned = name.to_owned();
+                let resolved_role = role(name, system.as_deref());
+                let id = self.target.write_low("msgvault_mailbox", move |archive| {
+                    archive.msgvault_mailbox(&acct, &name_owned, resolved_role)
+                })?;
                 self.mailboxes.insert(name.to_owned(), id);
                 Ok(id)
             })
@@ -227,7 +279,10 @@ impl Mirror<'_> {
                 [self.account.source],
                 |r| r.get(0),
             )?;
-            self.archive.begin_msgvault(account, newest)?;
+            let acct = account.clone();
+            self.target.write_low("begin_msgvault", move |archive| {
+                archive.begin_msgvault(&acct, newest)
+            })?;
             (cursor, backfill) = (newest, newest + 1);
         }
         let mut count = 0;
@@ -247,7 +302,11 @@ impl Mirror<'_> {
                     progress(count);
                 },
                 None => {
-                    self.archive.finish_msgvault_backfill(account)?;
+                    let acct = account.clone();
+                    self.target
+                        .write_low("finish_msgvault_backfill", move |archive| {
+                            archive.finish_msgvault_backfill(&acct)
+                        })?;
                     backfill = 0;
                 },
             }
@@ -255,7 +314,8 @@ impl Mirror<'_> {
     }
 
     /// Mirror up to one batch of email above (`newer`) or below `mark`.
-    /// Returns the last msgvault ID processed and how many were mirrored.
+    /// Prepares MIME and hashes completely off the writer thread and commits
+    /// bounded items via `write_low`.
     fn batch(&mut self, mark: i64, newer: bool) -> Result<Option<(i64, usize)>> {
         let batch = {
             let mut q = self.vault.prepare_cached(if newer {
@@ -287,51 +347,60 @@ impl Mirror<'_> {
         for (id, seen, live, received_at) in batch {
             let raw = if live { self.raw(id)? } else { None };
             let Some(raw) = raw else {
-                self.archive.skip_msgvault(&self.account.account, id)?;
+                let acct = self.account.account.clone();
+                self.target.write_low("skip_msgvault", move |archive| {
+                    archive.skip_msgvault(&acct, id)
+                })?;
                 continue;
             };
             let labels = self.labels(id)?;
             let mailboxes = self.mailboxes(&labels)?;
-            let origin = format!("msgvault:{id}");
-            // msgvault keeps the original; Moonmail records where, not a copy.
-            self.archive.reference_external(
-                &moonmail_store::content_digest(&raw),
-                &self.account.database,
-                id,
-            )?;
-            let message = match self.archive.ingest(
-                &parser,
-                &Referenced,
-                IncomingMessage {
-                    account: &self.account.account,
-                    mailbox: mailboxes[0],
-                    origin: &origin,
-                    epoch: 0,
-                    uid: None,
-                    seen,
-                    starred: labels.split(SEPARATOR).any(|label| label == "STARRED"),
-                    received_at,
-                    raw: &raw,
-                },
-            ) {
-                Ok(message) => message,
+            let digest = moonmail_store::content_digest(&raw);
+            // Parse MIME off the writer thread before acquiring the SQLite writer.
+            let stored = match StoredMime::prepare(&parser, &Referenced, &raw) {
+                Ok(stored) => stored,
                 Err(IngestError::Parser(_)) => {
                     tracing::warn!(id, "msgvault message has unreadable MIME; skipped");
-                    self.archive.skip_msgvault(&self.account.account, id)?;
+                    let acct = self.account.account.clone();
+                    self.target.write_low("skip_msgvault", move |archive| {
+                        archive.skip_msgvault(&acct, id)
+                    })?;
                     continue;
                 },
                 Err(error) => return Err(error.into()),
             };
-            let recorded = self.archive.record_msgvault(
-                &self.account.account,
-                message,
-                &MsgvaultChange {
-                    vault: id,
-                    seen,
-                    labels: &labels,
-                    mailboxes: Some(&mailboxes),
-                },
-            )?;
+            let acct = self.account.account.clone();
+            let database = self.account.database.clone();
+            let origin = format!("msgvault:{id}");
+            let starred = labels.split(SEPARATOR).any(|label| label == "STARRED");
+            let recorded = self.target.write_low("msgvault_ingest", move |archive| {
+                // msgvault keeps the original; Moonmail records where, not a copy.
+                archive.reference_external(&digest, &database, id)?;
+                let message = archive.ingest_stored_with_keywords(
+                    IncomingMessage {
+                        account: &acct,
+                        mailbox: mailboxes[0],
+                        origin: &origin,
+                        epoch: 0,
+                        uid: None,
+                        seen,
+                        starred,
+                        received_at,
+                        raw: stored,
+                    },
+                    &[],
+                )?;
+                archive.record_msgvault(
+                    &acct,
+                    message,
+                    &MsgvaultChange {
+                        vault: id,
+                        seen,
+                        labels: &labels,
+                        mailboxes: Some(&mailboxes),
+                    },
+                )
+            })?;
             if !recorded {
                 return Ok(None);
             }
@@ -379,7 +448,10 @@ impl Mirror<'_> {
 
     /// Follow read state, label and deletion changes for mirrored messages.
     fn reconcile(&mut self) -> Result<usize> {
-        let states = self.archive.msgvault_states(&self.account.account)?;
+        let states = self
+            .target
+            .reader()
+            .msgvault_states(&self.account.account)?;
         if states.is_empty() {
             return Ok(0);
         }
@@ -414,8 +486,10 @@ impl Mirror<'_> {
         for (vault, old) in &states {
             match current.get(vault) {
                 Some((seen, true, labels)) if *seen == old.seen && *labels == old.labels => {},
-                Some((seen, true, labels)) => found.push((old, *vault, *seen, Some(labels))),
-                _ => found.push((old, *vault, old.seen, None)),
+                Some((seen, true, labels)) => {
+                    found.push((old.clone(), *vault, *seen, Some(labels.clone())))
+                },
+                _ => found.push((old.clone(), *vault, old.seen, None)),
             }
         }
         let mut mailboxes = Vec::with_capacity(found.len());
@@ -425,25 +499,35 @@ impl Mirror<'_> {
                 None => None,
             });
         }
-        let changes = found
-            .iter()
-            .zip(&mailboxes)
-            .map(|((old, vault, seen, labels), mailboxes)| {
-                (
-                    *old,
-                    MsgvaultChange {
-                        vault: *vault,
-                        seen: *seen,
-                        labels: labels.map_or("", String::as_str),
-                        mailboxes: mailboxes.as_deref(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        for chunk in changes.chunks(500) {
-            self.archive.update_msgvault(&self.account.account, chunk)?;
+        let owned: Vec<_> = found
+            .into_iter()
+            .zip(mailboxes)
+            .map(|((old, vault, seen, labels), mailboxes)| (old, vault, seen, labels, mailboxes))
+            .collect();
+        let total = owned.len();
+        for chunk in owned.chunks(100) {
+            let acct = self.account.account.clone();
+            let chunk_owned = chunk.to_vec();
+            self.target
+                .write_low("msgvault_reconcile", move |archive| {
+                    let changes: Vec<_> = chunk_owned
+                        .iter()
+                        .map(|(old, vault, seen, labels, mailboxes)| {
+                            (
+                                old,
+                                MsgvaultChange {
+                                    vault: *vault,
+                                    seen: *seen,
+                                    labels: labels.as_deref().unwrap_or(""),
+                                    mailboxes: mailboxes.as_deref(),
+                                },
+                            )
+                        })
+                        .collect();
+                    archive.update_msgvault(&acct, &changes)
+                })?;
         }
-        Ok(changes.len())
+        Ok(total)
     }
 }
 
@@ -458,7 +542,7 @@ pub fn sync(
     let mut errors = Vec::new();
     for account in archive.msgvault_accounts()? {
         let result = open(Path::new(&account.database)).and_then(|vault| {
-            let mut mirror = Mirror::new(archive, &vault, &account)?;
+            let mut mirror = Mirror::new(Target::Direct(archive), &vault, &account)?;
             let fresh = mirror.reconcile()?;
             let arrived = mirror.ingest(&mut |count| progress(&account.account, count))?;
             Ok(fresh + arrived)
@@ -469,6 +553,35 @@ pub fn sync(
         }
     }
     let released = release(archive, &blobs)?;
+    if released > 0 {
+        tracing::info!(released, "released copies msgvault keeps");
+    }
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(changed)
+}
+
+fn sync_with_writer(
+    root: &Path,
+    reader: &Archive,
+    writer: &ArchiveWriterHandle,
+    mut progress: impl FnMut(&str, usize),
+) -> Result<usize> {
+    let blobs = FileBlobs::new(root);
+    let mut changed = 0;
+    let mut errors = Vec::new();
+    for account in reader.msgvault_accounts()? {
+        let result = open(Path::new(&account.database)).and_then(|vault| {
+            let mut mirror = Mirror::new(Target::Managed { reader, writer }, &vault, &account)?;
+            let fresh = mirror.reconcile()?;
+            let arrived = mirror.ingest(&mut |count| progress(&account.account, count))?;
+            Ok(fresh + arrived)
+        });
+        match result {
+            Ok(count) => changed += count,
+            Err(error) => errors.push(format!("{}: {error:#}", account.account)),
+        }
+    }
+    let released = release(reader, &blobs)?;
     if released > 0 {
         tracing::info!(released, "released copies msgvault keeps");
     }
@@ -500,7 +613,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(root: PathBuf) -> Result<Self> {
+    pub fn start(root: PathBuf, writer: ArchiveWriterHandle) -> Result<Self> {
         let (stop, signal) = mpsc::channel();
         let (send, events) = mpsc::channel();
         std::thread::Builder::new()
@@ -508,9 +621,9 @@ impl Worker {
             .spawn(move || {
                 let mut seen = HashMap::new();
                 let mut last_error = None;
-                let mut archive = None;
+                let mut reader = None;
                 loop {
-                    let report = scan(&root, &mut archive, &mut seen, &send);
+                    let report = scan_with_writer(&root, &mut reader, &writer, &mut seen, &send);
                     let (changed, error) = match report {
                         Ok(changed) => (changed, None),
                         Err(error) => (false, Some(format!("{error:#}"))),
@@ -543,6 +656,49 @@ impl Worker {
 
 type Stamps = HashMap<String, Vec<Option<(u64, std::time::SystemTime)>>>;
 
+fn scan_with_writer(
+    root: &Path,
+    connection: &mut Option<Archive>,
+    writer: &ArchiveWriterHandle,
+    seen: &mut Stamps,
+    send: &mpsc::Sender<Event>,
+) -> Result<bool> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("msgvault.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {},
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let reader = match connection {
+        Some(archive) => archive,
+        None => connection.insert(Archive::open_read_only(root)?),
+    };
+    let databases = reader
+        .msgvault_accounts()?
+        .into_iter()
+        .map(|account| account.database)
+        .collect::<Vec<_>>();
+    let stamps = databases
+        .iter()
+        .map(|database| (database.clone(), stamp(database)))
+        .collect::<Stamps>();
+    if stamps == *seen {
+        return Ok(false);
+    }
+    let changed = sync_with_writer(root, reader, writer, |account, count| {
+        let _ = send.send(Event::Progress(format!(
+            "{account}: {count} messages mirrored…"
+        )));
+    })?;
+    *seen = stamps;
+    Ok(changed > 0)
+}
+
+#[cfg(test)]
 fn scan(
     root: &Path,
     connection: &mut Option<Archive>,

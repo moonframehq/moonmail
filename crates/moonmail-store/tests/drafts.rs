@@ -65,6 +65,32 @@ fn draft_pages_cover_all_metadata_and_reopen_preserves_independent_content() -> 
 }
 
 #[test]
+fn drafts_marked_for_encryption_are_never_uploaded() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let mut draft = Draft {
+        id: "sealed".into(),
+        account: "me@example.org".into(),
+        body: "confidential".into(),
+        protection: Some(moonmail_core::Protection {
+            protocol: Some(moonmail_core::Protocol::OpenPgp),
+            sign: false,
+            encrypt: true,
+        }),
+        ..Default::default()
+    };
+    archive.save_draft(&draft)?;
+    assert!(archive.dirty_draft(&draft.account, 0)?.is_none());
+    if let Some(protection) = &mut draft.protection {
+        protection.encrypt = false;
+        protection.sign = true;
+    }
+    archive.save_draft(&draft)?;
+    assert!(archive.dirty_draft(&draft.account, 0)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn migration_and_lost_append_receipt_preserve_newer_edits_and_discard_intent() -> Result {
     let dir = tempfile::tempdir()?;
     let mut draft = Draft {

@@ -1,23 +1,40 @@
 mod account_setup;
 mod agent;
 mod app_icon;
+mod archive_backup;
 mod cli;
 mod columns;
+mod composer_windows;
+mod date_format;
 mod file_export;
 mod fonts;
 mod forward;
+mod history;
 mod layout;
+mod list_source;
 mod live_maildir;
 mod local;
 mod mail_import;
+mod mailbox_styles;
 mod msgvault;
 mod native_reader;
 mod navigation;
 mod page;
+mod perf;
 mod provider;
 mod reader_backend;
+mod reader_calendar;
+mod reader_highlight;
+mod reader_message;
 mod reader_resources;
+mod reader_unsubscribe;
+mod reader_worker;
 mod remote_images;
+mod search_worker;
+mod security_settings;
+mod sync_slice;
+mod toolbar;
+mod unread_badges;
 
 use {
     anyhow::Result,
@@ -55,6 +72,17 @@ impl AssetSource for AppAssets {
 
 fn run() -> Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Restore has an explicit new destination and must not initialize or lock
+    // the currently selected archive before validating that destination.
+    if args.first().is_some_and(|arg| arg == "restore") {
+        anyhow::ensure!(
+            args.len() == 3,
+            "Usage: moonmail restore BACKUP NEW_ARCHIVE_DIRECTORY"
+        );
+        archive_backup::restore(args[1].as_ref(), args[2].as_ref())?;
+        println!("Restored archive to {}.", args[2]);
+        return Ok(ExitCode::SUCCESS);
+    }
     #[cfg(all(feature = "capture", target_os = "macos"))]
     if let [command, output, helper] = args.as_slice()
         && command == "reader-bench"
@@ -78,6 +106,18 @@ fn run() -> Result<ExitCode> {
     // Agent tools run beside the open app as a second archive client, so they
     // skip the app's exclusive lock and its startup recovery.
     match args.first().map(String::as_str) {
+        Some("verify-sent") => {
+            anyhow::ensure!(args.len() == 2, "Usage: moonmail verify-sent OUTBOX_ID");
+            let id = args[1].parse::<i64>()?;
+            moonmail_network::repair_sent_copy(&root, id)?;
+            println!(
+                "{}",
+                moonmail_store::Archive::open(&root)?
+                    .outbox_item(id)?
+                    .sent_copy_detail
+            );
+            return Ok(ExitCode::SUCCESS);
+        },
         Some("agent") => return Ok(agent::cli::run(&root, &args[1..])),
         Some("mcp") => {
             let stdin = std::io::stdin();
@@ -167,14 +207,32 @@ fn run() -> Result<ExitCode> {
         });
     let documents = reader_backend::DocumentSlot::default();
     let view_documents = documents.clone();
+    let outbox_documents = reader_backend::DocumentSlot::default();
+    let view_outbox = outbox_documents.clone();
+    let sync = sync_slice::SyncSlice::default();
+    let sync_for_mail = sync.clone();
+    let calendar = provider::CalendarSlot::new(root.clone(), demo);
+    let mail_calendar = calendar.clone();
+    let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
         .view("mail-reader", move |init, _, _| {
             native_reader::ReaderView::new(view_documents.clone(), init.props())
         })
+        .view("outbox-reader", move |init, _, _| {
+            native_reader::ReaderView::new(view_outbox.clone(), init.props())
+        })
+        .native("sync", move || sync_slice::SyncProvider::new(sync.clone()))
+        .native("calendar", move || {
+            provider::CalendarProvider::new(calendar.clone())
+        })
         .native("mail", move || {
             provider::Mail::new(root.clone(), demo)
+                .with_calendar(mail_calendar.clone())
+                .with_composers(windows.clone())
                 .with_font_config(font_config.clone())
                 .with_documents(documents.clone())
+                .with_outbox_documents(outbox_documents.clone())
+                .with_sync_slice(sync_for_mail.clone())
         })
         .run())
 }

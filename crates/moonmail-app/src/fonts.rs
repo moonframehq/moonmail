@@ -40,38 +40,57 @@ impl ReaderFont {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub security: crate::security_settings::SecuritySettings,
     pub interface_family: String,
     pub list_family: String,
     pub font_size: u16,
+    pub folder_row_height: u16,
     pub reader: ReaderFont,
     pub reader_renderer: crate::reader_backend::Renderer,
     pub load_remote_images: bool,
+    pub trusted_remote_images: bool,
     pub threaded: bool,
+    pub sort: moonmail_core::SortField,
+    pub sort_ascending: bool,
+    pub related_ascending: bool,
     pub mark_read: bool,
     /// Zero is manual; automatic synchronization only runs while the app is open.
     pub sync_minutes: u16,
     pub sync_paused: bool,
     pub app_icon: crate::app_icon::AppIcon,
+    pub list_position: crate::layout::ListPosition,
     pub layout: crate::layout::Layout,
     pub columns: crate::columns::Columns,
+    pub badges: crate::unread_badges::Badges,
+    /// Customized toolbar buttons; `None` follows the layout's default.
+    pub toolbar: Option<Vec<String>>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            security: Default::default(),
             interface_family: ".AppleSystemUIFont".into(),
             list_family: "JetBrains Mono".into(),
             font_size: 12,
+            folder_row_height: 20,
             reader: ReaderFont::default(),
             reader_renderer: Default::default(),
             load_remote_images: false,
+            trusted_remote_images: false,
             threaded: false,
+            sort: moonmail_core::SortField::Date,
+            sort_ascending: false,
+            related_ascending: false,
             mark_read: true,
             sync_minutes: 15,
             sync_paused: false,
             app_icon: crate::app_icon::AppIcon::default(),
+            list_position: Default::default(),
             layout: crate::layout::Layout::default(),
             columns: crate::columns::Columns::default(),
+            badges: crate::unread_badges::Badges::default(),
+            toolbar: None,
         }
     }
 }
@@ -89,7 +108,15 @@ impl Preferences {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.security.validate()?;
         self.columns.validate()?;
+        if let Some(toolbar) = &self.toolbar {
+            crate::toolbar::validate(toolbar)?;
+        }
+        anyhow::ensure!(
+            (20..=32).contains(&self.folder_row_height),
+            "Folder row height must be between 20 and 32 points"
+        );
         anyhow::ensure!(
             matches!(self.sync_minutes, 0 | 1 | 5 | 15 | 30),
             "Choose manual sync or 1, 5, 15, or 30 minutes"

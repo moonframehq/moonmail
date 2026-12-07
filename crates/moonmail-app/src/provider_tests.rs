@@ -8,7 +8,10 @@ pub(super) fn data(value: Value) -> Data {
     match value {
         Value::Null => Data::Nil,
         Value::Bool(value) => Data::Bool(value),
-        Value::Number(value) => Data::Integer(value.as_i64().unwrap_or_default()),
+        Value::Number(value) => value.as_i64().map_or_else(
+            || Data::Number(value.as_f64().unwrap_or_default()),
+            Data::Integer,
+        ),
         Value::String(value) => Data::String(value),
         Value::Array(values) => Data::List(values.into_iter().map(data).collect()),
         Value::Object(values) => {
@@ -17,21 +20,7 @@ pub(super) fn data(value: Value) -> Data {
     }
 }
 
-#[test]
-fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut mail =
-        Mail::new(dir.path().to_owned(), true).with_font_config(dir.path().join("ui/style.luau"));
-    let mut archive = Archive::open(dir.path())?;
-    moonmail_store::seed_demo(&mut archive, &FileBlobs::new(dir.path()))?;
-    let mut index = crate::local::open_index(dir.path(), &archive)?;
-    while crate::local::index_batch(&archive, &mut index)? {}
-    mail.index = Some(index);
-    mail.archive = Some(archive);
-    mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
-    mail.refresh()?;
-    let id = mail.page.rows[0].id;
-    mail.select(id, true)?;
+pub(super) fn ui_workspace() -> Result<Workspace> {
     // Use the same toolbox components as the running app, located from Cargo
     // metadata rather than a machine-specific checkout path or copied fixtures.
     let metadata = std::process::Command::new("cargo")
@@ -52,7 +41,7 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         .and_then(|p| p.parent())
         .context("No toolbox root")?
         .join("app");
-    let mut workspace = Workspace::open(
+    Ok(Workspace::open(
         Roots::bundled(
             toolbox,
             Vec::new(),
@@ -62,7 +51,383 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             },
         ),
         false,
+    ))
+}
+
+#[test]
+fn assistant_sends_only_changed_mail_context() -> Result<()> {
+    let mut workspace = ui_workspace()?;
+    let mut mail = json!({
+        "agent": { "dir": "/demo" },
+        "selected": { "summary": { "id": 1, "subject": "Hello", "sender": "A", "address": "a@example.test" } },
+        "search": "unread"
+    });
+    workspace.set_host("mail", data(mail.clone()));
+    let instance = "agent-chat#mail-assistant-1";
+    let submit = |workspace: &mut Workspace| -> Result<Option<String>> {
+        workspace.send(
+            "mail-agent",
+            instance,
+            data(json!({"msg":"send","value":"Tell me more"})),
+        );
+        let (_, _, prompt) = workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(provider, _, msg)| provider == "chat" && msg.get("prompt").is_some())
+            .context("No outgoing Assistant prompt")?;
+        Ok(prompt
+            .get("context")
+            .and_then(Data::as_str)
+            .map(str::to_owned))
+    };
+    workspace.send(
+        "provider:chat",
+        "mail-agent",
+        data(json!({"msg":"chat-started","generation":1,"chat":"one"})),
     );
+    let initial = submit(&mut workspace)?.context("No initial context")?;
+    assert!(initial.contains("Open email: message 1"));
+    assert!(initial.contains("Mail view: search unread"));
+    let previous = json!({"kind":{"type":"user","text":format!("<app-context>\n{initial}\n</app-context>\n\nTell me more")}});
+    let mut service =
+        json!({"chats":[{"id":"one","status":"live","transcript":{"entries":[previous]}}]});
+    workspace.set_host("chat", data(service.clone()));
+    assert_eq!(submit(&mut workspace)?, None);
+
+    mail["related"] = json!({"anchor":{"id":17}});
+    workspace.set_host("mail", data(mail.clone()));
+    let pinned = submit(&mut workspace)?.context("Missing pinned correspondence")?;
+    assert!(pinned.starts_with("Mail view: correspondence pane pinned to message 17 "));
+    assert!(!pinned.contains("Open email:"));
+    mail["related"] = Value::Null;
+    mail["search"] = json!("flagged");
+    workspace.set_host("mail", data(mail.clone()));
+    assert_eq!(
+        submit(&mut workspace)?.as_deref(),
+        Some("Mail view: search flagged")
+    );
+    mail["search"] = json!("unread");
+    mail["selected"]["summary"]["id"] = json!(2);
+    workspace.set_host("mail", data(mail.clone()));
+    let changed = submit(&mut workspace)?.context("Missing new selection")?;
+    assert!(changed.starts_with("Open email: message 2"));
+    assert!(!changed.contains("Mail view"));
+    // A queued change can be removed before the agent sees it.
+    let frame = format!("<app-context>\n{changed}\n</app-context>\n\nSummarize");
+    service["chats"][0]["transcript"]["queued"] = json!([{ "text": frame }]);
+    workspace.set_host("chat", data(service.clone()));
+    assert_eq!(submit(&mut workspace)?, Some(changed));
+    // Reselect the delivered email while a different one is queued. The agent
+    // needs email 1 again in case the queued prompt runs before this follow-up.
+    mail["selected"]["summary"]["id"] = json!(1);
+    workspace.set_host("mail", data(mail.clone()));
+    assert_eq!(submit(&mut workspace)?.as_deref(), initial.lines().next());
+
+    mail["selected"]["summary"]["id"] = json!(2);
+    workspace.set_host("mail", data(mail.clone()));
+    // Once delivered, this partial update replaces the open email only.
+    service["chats"][0]["transcript"]["queued"] = json!([]);
+    service["chats"][0]["transcript"]["entries"] = json!([
+        previous, {"kind":{"type":"user","text":frame}}
+    ]);
+    workspace.set_host("chat", data(service));
+    assert_eq!(submit(&mut workspace)?, None);
+    mail["selected"] = Value::Null;
+    workspace.set_host("mail", data(mail));
+    assert_eq!(submit(&mut workspace)?.as_deref(), Some("Open email: none"));
+
+    workspace.send(
+        "provider:chat",
+        "mail-agent",
+        data(json!({"msg":"chat-started","generation":1,"chat":"two"})),
+    );
+    assert!(
+        submit(&mut workspace)?
+            .context("Missing new chat context")?
+            .contains("Mail view: search unread")
+    );
+    Ok(())
+}
+
+#[test]
+fn assistant_follows_calendar_view_suggestions_and_context() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("studio.ics"),
+        include_bytes!("../../../fixtures/caldav/studio.ics"),
+    )?;
+    let mut mail = Mail::new(root.path().to_owned(), true);
+    mail.initialize()?;
+    mail.handle(data(
+        json!({"action":"calendar_attach","paths":[folder.path()],"anchor":"2026-11-25"}),
+    ))?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mail.calendar_slot.with(|cal| cal.view.is_none()) {
+        mail.poll_calendar_folder()?;
+        anyhow::ensure!(std::time::Instant::now() < until, "Calendar load timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // `app_state` exposes calendar data (including cached events in Year mode),
+    // while mutations such as `calendar_invite` stay user-only.
+    mail.handle(data(json!({"action":"calendar_jump","mode":"year"})))?;
+    let state = mail.calendar_agent_state();
+    assert_eq!(state["mode"], "year");
+    assert_eq!(state["read_only_folder"], true);
+    assert!(
+        state["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|e| e["title"] == "Drawings review")),
+        "Year view app_state still exposes cached events for the assistant"
+    );
+    assert!(AGENT_ACTIONS.contains(&"calendar_jump"));
+    for user_only in [
+        "calendar_attach",
+        "calendar_connect",
+        "calendar_invite",
+        "calendar_accept",
+        "calendar_mail_accept",
+    ] {
+        assert!(
+            !AGENT_ACTIONS.contains(&user_only),
+            "{user_only} must stay user-only"
+        );
+    }
+
+    let mut workspace = ui_workspace()?;
+    workspace.set_host("mail", data(mail.snapshot()?));
+    let assistant_tree = |workspace: &Workspace| -> Result<String> {
+        let panel = workspace.slot("mail-agent").context("Missing Assistant")?;
+        let diag = panel.view_diagnostics("mail-agent");
+        anyhow::ensure!(diag.is_empty(), "mail-agent diagnostics: {diag:?}");
+        let chat = workspace
+            .slot("mail-agent/agent-chat#mail-assistant-1")
+            .context("Missing agent-chat instance")?;
+        Ok(format!(
+            "{:?}",
+            chat.view().context("Missing agent-chat view")?
+        ))
+    };
+    let submit = |workspace: &mut Workspace| -> Result<Option<String>> {
+        workspace.take_outbox();
+        workspace.send(
+            "mail-agent",
+            "agent-chat#mail-assistant-1",
+            data(json!({"msg":"send","value":"What is on my schedule?"})),
+        );
+        let (_, _, prompt) = workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(provider, _, msg)| provider == "chat" && msg.get("prompt").is_some())
+            .context("No outgoing Assistant prompt")?;
+        Ok(prompt
+            .get("context")
+            .and_then(Data::as_str)
+            .map(str::to_owned))
+    };
+
+    // On Mail, the assistant starts about mail.
+    assert!(assistant_tree(&workspace)?.contains("Ask about your mail"));
+
+    // Opening Calendar switches the assistant UI and prompt context to calendar.
+    workspace.send("shell", "shell", "calendars".into());
+    workspace.send("shell", "shell", "toggle-agent".into());
+    let cal_panel = assistant_tree(&workspace)?;
+    assert!(cal_panel.contains("Ask about your calendar"));
+    assert!(cal_panel.contains("What's on my schedule?"));
+    assert!(!cal_panel.contains("Summarize my unread mail"));
+
+    workspace.send(
+        "provider:chat",
+        "mail-agent",
+        data(json!({"msg":"chat-started","generation":1,"chat":"cal-chat"})),
+    );
+    let year_ctx = submit(&mut workspace)?.context("Missing Year calendar context")?;
+    assert!(year_ctx.contains("Active view: calendar"));
+    assert!(year_ctx.contains("Calendar view: year view for 2026"));
+    assert!(year_ctx.contains("Selected event: none"));
+    assert!(year_ctx.contains("Calendar events: November ("));
+    assert!(!year_ctx.contains("Open email:"));
+
+    let delivered_year = json!({"kind":{"type":"user","text":format!("<app-context>\n{year_ctx}\n</app-context>\n\nWhat is on my schedule?")}});
+    workspace.set_host(
+        "chat",
+        data(json!({"chats":[{"id":"cal-chat","status":"live","transcript":{"entries":[delivered_year.clone()]}}]})),
+    );
+    assert_eq!(submit(&mut workspace)?, None);
+
+    // Switching to Month view and selecting an event sends only the changed calendar fields.
+    mail.handle(data(json!({"action":"calendar_jump","mode":"month"})))?;
+    let month_snapshot = mail.snapshot()?;
+    let revision = month_snapshot["calendar"]["revision"]
+        .as_str()
+        .context("calendar revision")?
+        .to_owned();
+    let drawings_index = month_snapshot["calendar"]["events"]
+        .as_array()
+        .context("events")?
+        .iter()
+        .position(|e| e["title"] == "Drawings review")
+        .context("Drawings review")?
+        + 1;
+    workspace.set_host("mail", data(month_snapshot));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"calendar_event": format!("{revision}/{drawings_index}")})),
+    );
+    let month_ctx = submit(&mut workspace)?.context("Missing Month calendar context")?;
+    assert!(!month_ctx.contains("Active view:"));
+    assert!(month_ctx.contains("Calendar view: month view for November 2026"));
+    assert!(month_ctx.contains("Selected event: ") && month_ctx.contains("Drawings review"));
+    assert!(month_ctx.contains("Calendar events: ") && month_ctx.contains("Studio workshop"));
+
+    // Switching back to Mail restores the mail assistant UI and informs the active chat.
+    workspace.send("shell", "shell", "mail".into());
+    let chat_node = format!(
+        "{:?}",
+        workspace
+            .slot("mail-agent/agent-chat#mail-assistant-1")
+            .context("Missing agent-chat")?
+            .view()
+            .context("Missing agent-chat node")?
+    );
+    assert!(chat_node.contains("Ask about your mail…"));
+    let back_to_mail = submit(&mut workspace)?.context("Missing mail context after switch")?;
+    assert!(back_to_mail.contains("Active view: mail"));
+    assert!(back_to_mail.contains("Open email:"));
+    assert!(back_to_mail.contains("Mail view:"));
+    workspace.send("shell", "mail-agent", "new".into());
+    let fresh_mail = format!(
+        "{:?}",
+        workspace
+            .slot("mail-agent/agent-chat#mail-assistant-2")
+            .context("Missing fresh agent-chat")?
+            .view()
+            .context("Missing fresh agent-chat view")?
+            .snapshot()
+            .tree
+    );
+    assert!(fresh_mail.contains("Ask about your mail"));
+    assert!(fresh_mail.contains("Summarize my unread mail"));
+    Ok(())
+}
+
+#[test]
+fn assistant_inspects_delivered_prompts_and_starts_a_fresh_chat() -> Result<()> {
+    let mut workspace = ui_workspace()?;
+    workspace.set_host(
+        "mail",
+        data(json!({
+            "agent": {"dir": "/demo"}, "search": "current-selection"
+        })),
+    );
+    let started = data(json!({"msg":"chat-started","generation":1,"chat":"old"}));
+    workspace.send("provider:chat", "mail-agent", started.clone());
+    workspace.set_host("chat", data(json!({"chats":[
+        {"id":"other","transcript":{"entries":[{"kind":{"type":"user","text":"different-chat"}}]}},
+        {"id":"old","status":"live","transcript":{
+            "entries":[
+                {"kind":{"type":"user","text":"<app-context>\nMail view: search original-selection\n</app-context>\n\nfirst question"}},
+                {"kind":{"type":"agent","text":"assistant-reply"}},
+                {"kind":{"type":"user","text":"follow-up question"}}
+            ],
+            "queued":[{"text":"queued-question"}]
+        }}
+    ]})));
+    let panel = |workspace: &Workspace| -> Result<String> {
+        let slot = workspace.slot("mail-agent").context("Missing Assistant")?;
+        Ok(format!(
+            "{:?}",
+            slot.view()
+                .context("Missing Assistant view")?
+                .snapshot()
+                .tree
+        ))
+    };
+    workspace.send("shell", "mail-agent", "prompt".into());
+    let history = panel(&workspace)?;
+    assert!(
+        history
+            .find("follow-up question")
+            .context("Missing follow-up")?
+            < history
+                .find("first question")
+                .context("Missing original prompt")?
+    );
+    assert!(history.contains("<app-context>") && history.contains("original-selection"));
+    for absent in [
+        "current-selection",
+        "assistant-reply",
+        "queued-question",
+        "different-chat",
+    ] {
+        assert!(!history.contains(absent), "{absent}");
+    }
+
+    workspace.send("shell", "mail-agent", "new".into());
+    // A delayed notification from the first instance cannot reclaim the panel.
+    workspace.send("provider:chat", "mail-agent", started);
+    workspace.send("shell", "mail-agent", "prompt".into());
+    let empty = panel(&workspace)?;
+    assert!(empty.contains("No prompt sent yet."));
+    assert!(!empty.contains("original-selection"));
+    workspace.send("shell", "mail-agent", "prompt".into());
+    workspace.take_outbox();
+    workspace.send(
+        "mail-agent",
+        "agent-chat#mail-assistant-2",
+        data(json!({"msg":"send","value":"New question"})),
+    );
+    let (_, instance, start) = workspace
+        .take_outbox()
+        .into_iter()
+        .find(|(to, _, msg)| to == "chat" && msg.get("start").is_some())
+        .context("New chat did not start a session")?;
+    assert_eq!(start.get("cwd").and_then(Data::as_str), Some("/demo"));
+    workspace.send(
+        "provider:chat",
+        &instance,
+        data(json!({"reply":"agent-chat-start","ok":true,"chat":"fresh"})),
+    );
+    let (_, _, sent) = workspace
+        .take_outbox()
+        .into_iter()
+        .find(|(to, _, msg)| to == "chat" && msg.get("prompt").is_some())
+        .context("First prompt was not sent")?;
+    assert_eq!(sent.get("chat").and_then(Data::as_str), Some("fresh"));
+    assert_eq!(
+        sent.get("prompt").and_then(Data::as_str),
+        Some("New question")
+    );
+    assert!(
+        sent.get("context")
+            .and_then(Data::as_str)
+            .context("Missing fresh mail context")?
+            .contains("current-selection")
+    );
+    workspace.send("shell", "mail-agent", "prompt".into());
+    assert!(panel(&workspace)?.contains("Waiting for the conversation transcript"));
+    Ok(())
+}
+
+#[test]
+fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut mail =
+        Mail::new(dir.path().to_owned(), true).with_font_config(dir.path().join("ui/style.luau"));
+    let mut archive = Archive::open(dir.path())?;
+    moonmail_store::seed_demo(&mut archive, &FileBlobs::new(dir.path()))?;
+    let mut index = crate::local::open_index(dir.path(), &archive)?;
+    while crate::local::index_batch(dir.path(), &archive, &mut index)? {}
+    mail.index = Some(index);
+    mail.attach_test_archive(archive)?;
+    mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
+    mail.refresh()?;
+    let id = mail.page.rows[0].id;
+    mail.select(id, true)?;
+    let mut workspace = ui_workspace()?;
     workspace.set_host("mail", data(mail.snapshot()?));
     assert!(
         workspace.problems().is_empty(),
@@ -167,6 +532,7 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "appearance",
         "fonts",
         "reading",
+        "junk",
         "sync",
         "account",
         "storage",
@@ -178,6 +544,29 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             workspace.problems()
         );
     }
+    workspace.send("shell", "settings", data(json!({"page":"junk"})));
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "settings",
+        data(json!({"report_picker":"you@example.com"})),
+    );
+    workspace.send("shell", "settings", data(json!({"report_folder":"0"})));
+    workspace.send("shell", "settings", data(json!({"sieve_folder":"smart:7"})));
+    let actions = workspace.take_outbox();
+    assert!(
+        actions
+            .iter()
+            .any(
+                |(_, _, m)| m.get("action").and_then(Data::as_str) == Some("junk_report_folder")
+                    && m.get("mailbox").and_then(Data::as_i64) == Some(0)
+            )
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|(_, _, m)| m.get("smart_mailbox").and_then(Data::as_i64) == Some(7))
+    );
     workspace.send("shell", "settings", data(json!({"page":"account"})));
     for message in [
         json!("add-account"),
@@ -257,6 +646,14 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
             .iter()
             .all(|row| row.subject.contains("quieter"))
     );
+    // The reader never keeps a message the results do not contain.
+    assert!(
+        mail.selected
+            .as_ref()
+            .is_none_or(|detail| { mail.page.rows.iter().any(|row| row.id == detail.summary.id) })
+    );
+    let result = mail.page.rows[0].id;
+    mail.handle(data(json!({"action":"select","id":result.0})))?;
     mail.handle(data(json!({"action":"reply"})))?;
     let draft = mail.draft.as_ref().context("No reply draft")?;
     assert!(draft.subject.starts_with("Re:"));
@@ -283,12 +680,14 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         ..Default::default()
     };
     let blob = FileBlobs::new(dir.path()).put(b"From: you@example.com\r\n\r\nSynthetic")?;
-    mail.archive_mut()?.queue(
-        &outbox_draft,
-        "you@example.com",
-        &blob,
-        &["peer@example.org".into()],
-    )?;
+    mail.write_high("test_queue", move |archive| {
+        archive.queue(
+            &outbox_draft,
+            "you@example.com",
+            &blob,
+            &["peer@example.org".into()],
+        )
+    })?;
     workspace.set_host("mail", data(mail.snapshot()?));
     for pane in [
         "compose",
@@ -301,7 +700,6 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
         "rich",
         "thread",
         "links",
-        "searches",
         "mailbox-chooser",
         "move-chooser",
         "copy-chooser",
@@ -468,21 +866,27 @@ fn populated_ui_actions_reader_search_draft_and_all_panes() -> Result<()> {
     let inbox = mail
         .archive()?
         .role_mailbox("you@example.com", MailboxRole::Inbox)?;
-    let fixture = mail.archive_mut()?.ingest(
+    let stored = moonmail_store::StoredMime::prepare(
         &moonmail_mime::StalwartParser::default(),
         &FileBlobs::new(dir.path()),
-        moonmail_store::IncomingMessage {
-            account: "you@example.com",
-            mailbox: inbox,
-            origin: "attachment-layout",
-            epoch: 0,
-            uid: None,
-            seen: true,
-            starred: false,
-            received_at: 1,
-            raw: include_bytes!("../../moonmail-mime/tests/fixtures/attachments.eml"),
-        },
+        include_bytes!("../../moonmail-mime/tests/fixtures/attachments.eml"),
     )?;
+    let fixture = mail.write_high("test_ingest_fixture", move |archive| {
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: "you@example.com",
+                mailbox: inbox,
+                origin: "attachment-layout",
+                epoch: 0,
+                uid: None,
+                seen: true,
+                starred: false,
+                received_at: 1,
+                raw: stored,
+            },
+            &[],
+        )
+    })?;
     mail.select(fixture, true)?;
     mail.handle(data(json!({"action":"attachments","message":fixture})))?;
     workspace.set_host("mail", data(mail.snapshot()?));
@@ -601,6 +1005,400 @@ fn column_edits_reject_stale_events_and_failed_saves_without_changing_navigation
 }
 
 #[test]
+fn subject_truncates_and_columns_resize_with_adaptive_dates() -> Result<()> {
+    use moonframe::moonframe_core::{Cursor, Node};
+
+    fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+        visit(node);
+        match node {
+            Node::Stack(stack) => {
+                for child in &stack.children {
+                    walk(child, visit);
+                }
+            },
+            Node::Split(split) => {
+                for pane in &split.panes {
+                    for child in &pane.children {
+                        walk(child, visit);
+                    }
+                }
+            },
+            Node::List(list) => {
+                for row in &list.rows {
+                    walk(row, visit);
+                }
+            },
+            Node::Panel(panel) => {
+                for child in &panel.children {
+                    walk(child, visit);
+                }
+            },
+            Node::Popover(popover) => {
+                for child in &popover.anchor {
+                    walk(child, visit);
+                }
+                walk(&popover.content, visit);
+            },
+            Node::Overlay(overlay) => {
+                walk(&overlay.content, visit);
+            },
+            _ => {},
+        }
+    }
+
+    fn collect_texts(node: &Node) -> Vec<String> {
+        let mut texts = Vec::new();
+        walk(node, &mut |n| {
+            if let Node::Text(text) = n {
+                texts.push(text.text.clone());
+            }
+        });
+        texts
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox("you@example.com", "INBOX")?;
+    let long_subject = "Synthetic very long shipping logistics status update that must truncate cleanly instead of overflowing into the date column";
+    let raw = format!(
+        "From: Logistics Desk <desk@example.org>\r\n\
+         To: You <you@example.com>\r\n\
+         Date: Mon, 26 Oct 2026 08:44:00 +0000\r\n\
+         Subject: {long_subject}\r\n\
+         Message-ID: <long-subj-1@example.org>\r\n\r\n\
+         Synthetic message body.\r\n"
+    );
+    let fixed_ts = 1_792_994_640i64; // 2026-10-26 08:44:00 UTC
+    archive.ingest(
+        &moonmail_mime::StalwartParser::default(),
+        &FileBlobs::new(dir.path()),
+        moonmail_store::IncomingMessage {
+            account: "you@example.com",
+            mailbox: inbox,
+            origin: "synthetic-columns",
+            epoch: 0,
+            uid: Some(1),
+            seen: true,
+            starred: false,
+            received_at: fixed_ts,
+            raw: raw.as_bytes(),
+        },
+    )?;
+    drop(archive);
+
+    let mut mail =
+        Mail::new(dir.path().to_owned(), true).with_font_config(dir.path().join("ui/style.luau"));
+    mail.initialize()?;
+    mail.handle(data(json!({"action":"layout","value":"mailmate"})))?;
+    // Wait for background correspondence page if needed so both lists are populated.
+    let initial_snapshot = mail.snapshot()?;
+    let row0 = &initial_snapshot["rows"][0];
+    let full_date = row0["date_fmt"]["full"]
+        .as_str()
+        .context("missing date_fmt.full")?
+        .to_owned();
+    let medium_date = row0["date_fmt"]["medium"]
+        .as_str()
+        .context("missing date_fmt.medium")?
+        .to_owned();
+    let short_date = row0["date_fmt"]["short"]
+        .as_str()
+        .context("missing date_fmt.short")?
+        .to_owned();
+    let compact_date = row0["date_fmt"]["compact"]
+        .as_str()
+        .context("missing date_fmt.compact")?
+        .to_owned();
+    let clock_time = row0["date_fmt"]["time"]
+        .as_str()
+        .context("missing date_fmt.time")?
+        .to_owned();
+    let initial_list_key = initial_snapshot["list_key"]
+        .as_str()
+        .context("missing list_key")?
+        .to_owned();
+    let base_key = initial_snapshot["columns_key"]
+        .as_str()
+        .context("missing columns_key")?
+        .to_owned();
+
+    let mut workspace = ui_workspace()?;
+    workspace.set_host("mail", data(initial_snapshot.clone()));
+    workspace.set_host("sync", data(json!({"syncing":false})));
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+
+    // 1. Verify Subject cell is unsized flex_1 (width=None, height=None, grow=true, shrink=true)
+    //    with truncate=true text, and resize handles expose col-resize cursor.
+    let tree = workspace.shell().view().context("No shell view")?;
+    let mut found_subject_cell = false;
+    let mut found_col_resize_handle = false;
+    let mut found_medium_date_split = false;
+    walk(tree, &mut |node| {
+        if let Node::Stack(stack) = node {
+            if stack
+                .pointer
+                .as_ref()
+                .is_some_and(|p| p.cursor == Some(Cursor::ColResize))
+            {
+                found_col_resize_handle = true;
+            }
+            if stack.children.len() == 1
+                && let Node::Text(text) = &stack.children[0]
+                && text.text == long_subject
+            {
+                found_subject_cell = true;
+                assert!(text.truncate, "subject text must truncate");
+                assert!(
+                    stack.frame.grow && stack.frame.shrink,
+                    "subject cell must grow and shrink"
+                );
+                assert_eq!(
+                    stack.frame.width, None,
+                    "subject cell must not have a fixed width"
+                );
+                assert_eq!(
+                    stack.frame.height, None,
+                    "subject cell must not set fixed height so Moonframe uses flex_1 instead of flex_shrink_0"
+                );
+            }
+            if stack.frame.width == Some(156.0) {
+                let texts = collect_texts(node);
+                if texts == vec![medium_date.clone(), clock_time.clone()] {
+                    found_medium_date_split = true;
+                }
+            }
+        }
+    });
+    assert!(found_subject_cell, "expected rendered subject cell");
+    assert!(
+        found_col_resize_handle,
+        "expected col-resize handle in table header"
+    );
+    assert!(
+        found_medium_date_split,
+        "default 156pt Date column should display medium date + aligned time"
+    );
+
+    // 2. Drag Date column wider (156 -> 226pt): live-adapts to full month + time, persists on up.
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 156,
+            "sign": -1,
+            "related": false,
+            "base": base_key,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": -70.0
+        })),
+    );
+    let wide_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_full_date = false;
+    walk(&wide_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(226.0)
+            && collect_texts(node) == vec![full_date.clone(), clock_time.clone()]
+        {
+            found_full_date = true;
+        }
+    });
+    assert!(
+        found_full_date,
+        "dragging Date column to 226pt should live-adapt to full month + time"
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": -70.0
+        })),
+    );
+    let outbox = workspace.take_outbox();
+    assert_eq!(outbox.len(), 1, "mouse-up should emit columns_edit");
+    assert_eq!(
+        outbox[0].2.get("action").and_then(Data::as_str),
+        Some("columns_edit")
+    );
+    assert_eq!(
+        outbox[0].2.get("field").and_then(Data::as_str),
+        Some("date")
+    );
+    assert_eq!(outbox[0].2.get("width").and_then(Data::as_i64), Some(226));
+
+    // Apply persisted edit to provider and confirm list_key stays unchanged (no scroll reset).
+    mail.handle(outbox[0].2.clone())?;
+    assert_eq!(mail.preferences.columns.0[2].width, 226);
+    let wide_snapshot = mail.snapshot()?;
+    assert_eq!(
+        wide_snapshot["list_key"].as_str(),
+        Some(initial_list_key.as_str()),
+        "resizing column width must not reset list_key / scroll position"
+    );
+    let wide_base = wide_snapshot["columns_key"]
+        .as_str()
+        .context("missing columns_key")?
+        .to_owned();
+    workspace.set_host("mail", data(wide_snapshot));
+
+    // 3. Drag Date column narrow (226 -> 136pt) and ultra-compact (226 -> 80pt).
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 226,
+            "sign": -1,
+            "related": false,
+            "base": wide_base,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": 90.0
+        })),
+    );
+    let narrow_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_short_date = false;
+    walk(&narrow_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(136.0)
+            && collect_texts(node) == vec![short_date.clone(), clock_time.clone()]
+        {
+            found_short_date = true;
+        }
+    });
+    assert!(
+        found_short_date,
+        "dragging Date column to 136pt should adapt to numeric short date + time"
+    );
+
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "move",
+            "dx": 146.0
+        })),
+    );
+    let compact_tree = workspace.shell().view().context("No shell view")?.clone();
+    let mut found_compact_date = false;
+    walk(&compact_tree, &mut |node| {
+        if let Node::Stack(stack) = node
+            && stack.frame.width == Some(80.0)
+            && collect_texts(node) == vec![compact_date.clone()]
+        {
+            found_compact_date = true;
+        }
+    });
+    assert!(
+        found_compact_date,
+        "dragging Date column to 80pt should adapt to compact date without time"
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": 146.0
+        })),
+    );
+    workspace.take_outbox();
+
+    // 4. Double-clicking the Date divider resets to default 156pt.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 2,
+            "start": 80,
+            "sign": -1,
+            "related": false,
+            "base": wide_base,
+            "other_fixed": 220,
+            "dx": 0.0
+        })),
+    );
+    let reset_outbox = workspace.take_outbox();
+    assert_eq!(reset_outbox.len(), 1);
+    assert_eq!(
+        reset_outbox[0].2.get("width").and_then(Data::as_i64),
+        Some(156)
+    );
+
+    // 5. Correspondence Date column resizes cleanly in shell state.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "down",
+            "button": "left",
+            "clicks": 1,
+            "start": 106,
+            "sign": -1,
+            "related": true,
+            "base": "",
+            "other_fixed": 0,
+            "dx": 0.0
+        })),
+    );
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({
+            "col_resize": "date",
+            "phase": "up",
+            "dx": -60.0
+        })),
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "no state persistence or Luau problems: {:?}",
+        workspace.problems()
+    );
+    assert!(
+        workspace.shell().view_diagnostics("shell").is_empty(),
+        "no shell view diagnostics: {:?}",
+        workspace.shell().view_diagnostics("shell")
+    );
+    Ok(())
+}
+
+#[test]
 fn attachment_actions_copy_files_atomically_bind_drafts_and_export_without_overwrite() -> Result<()>
 {
     let dir = tempfile::tempdir()?;
@@ -623,7 +1421,7 @@ fn attachment_actions_copy_files_atomically_bind_drafts_and_export_without_overw
         },
     )?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.reader_dir = Some(tempfile::tempdir_in(dir.path())?);
     mail.select(id, true)?;
     mail.handle(data(json!({"action":"attachments","message":id})))?;
@@ -726,7 +1524,7 @@ fn checked_messages_move_atomically_and_role_overrides_drive_archive_action() ->
     let archive_folder = archive.role_mailbox("you@example.com", MailboxRole::Archive)?;
     let custom = archive.mailbox("you@example.com", "Filed manually")?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(json!({"action":"folder","id":inbox})))?;
     let ids: Vec<_> = mail.page.rows.iter().take(2).map(|row| row.id).collect();
     for id in &ids {
@@ -782,22 +1580,32 @@ fn checked_messages_move_atomically_and_role_overrides_drive_archive_action() ->
 fn active_search_refreshes_after_indexing_and_applies_live_flag_filters() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut mail = Mail::new(dir.path().to_owned(), true);
-    let archive = Archive::open(dir.path())?;
-    let inbox = archive.mailbox("me@example.org", "INBOX")?;
-    mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    let inbox = Archive::open(dir.path())?.mailbox("me@example.org", "INBOX")?;
+    mail.initialize()?;
     mail.handle(data(json!({"action":"folder","id":inbox})))?;
     mail.handle(data(json!({"action":"search","value":"ccneedle"})))?;
     assert!(mail.page.rows.is_empty());
-    let id = mail.archive_mut()?.ingest(
+    let stored = moonmail_store::StoredMime::prepare(
         &moonmail_mime::StalwartParser::default(),
         &FileBlobs::new(dir.path()),
-        moonmail_store::IncomingMessage {
-            account: "me@example.org", mailbox: inbox, origin: "synthetic", epoch: 1,
-            uid: Some(1), seen: false, starred: false, received_at: 1,
-            raw: b"From: Nickname <sender@example.org>\r\nTo: me@example.org\r\nCc: ccneedle@example.org\r\nSubject: Synthetic\r\n\r\nBody",
-        },
+        b"From: Nickname <sender@example.org>\r\nTo: me@example.org\r\nCc: ccneedle@example.org\r\nSubject: Synthetic\r\n\r\nBody",
     )?;
+    let id = mail.write_high("test_ingest", move |archive| {
+        archive.ingest_stored_with_keywords(
+            moonmail_store::IncomingMessage {
+                account: "me@example.org",
+                mailbox: inbox,
+                origin: "synthetic",
+                epoch: 1,
+                uid: Some(1),
+                seen: false,
+                starred: false,
+                received_at: 1,
+                raw: stored,
+            },
+            &[],
+        )
+    })?;
     assert!(mail.index_pending()?);
     mail.refresh()?;
     assert_eq!(
@@ -807,7 +1615,9 @@ fn active_search_refreshes_after_indexing_and_applies_live_flag_filters() -> Res
     assert!(!mail.index_pending()?);
     mail.handle(data(json!({"action":"filter","value":"unread"})))?;
     assert_eq!(mail.page.rows.len(), 1);
-    mail.archive_mut()?.set_flag(id, "seen", true)?;
+    mail.write_high("test_set_flag", move |archive| {
+        archive.set_flag(id, "seen", true)
+    })?;
     mail.refresh()?;
     assert!(
         mail.page.rows.is_empty(),
@@ -836,28 +1646,33 @@ fn reply_action_propagates_references_and_falls_back_to_in_reply_to() -> Result<
     ] {
         let dir = tempfile::tempdir()?;
         let mut mail = Mail::new(dir.path().to_owned(), true);
-        let archive = Archive::open(dir.path())?;
-        let inbox = archive.mailbox("me@example.org", "INBOX")?;
-        mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-        mail.archive = Some(archive);
+        let inbox = Archive::open(dir.path())?.mailbox("me@example.org", "INBOX")?;
+        mail.initialize()?;
         let raw = format!(
             "From: sender@example.org\r\nTo: me@example.org\r\nCc: peer@example.org\r\nMessage-ID: <parent{uid}@example.org>\r\nSubject: Synthetic\r\n{ancestry}\r\nBody"
         );
-        let id = mail.archive_mut()?.ingest(
+        let stored = moonmail_store::StoredMime::prepare(
             &parser,
             &FileBlobs::new(dir.path()),
-            moonmail_store::IncomingMessage {
-                account: "me@example.org",
-                mailbox: inbox,
-                origin: &uid.to_string(),
-                epoch: 1,
-                uid: Some(uid),
-                seen: false,
-                starred: false,
-                received_at: 1,
-                raw: raw.as_bytes(),
-            },
+            raw.as_bytes(),
         )?;
+        let origin = uid.to_string();
+        let id = mail.write_high("test_ingest", move |archive| {
+            archive.ingest_stored_with_keywords(
+                moonmail_store::IncomingMessage {
+                    account: "me@example.org",
+                    mailbox: inbox,
+                    origin: &origin,
+                    epoch: 1,
+                    uid: Some(uid),
+                    seen: false,
+                    starred: false,
+                    received_at: 1,
+                    raw: stored,
+                },
+                &[],
+            )
+        })?;
         mail.selected = Some(mail.archive()?.detail(id)?);
         mail.handle(data(
             json!({"action":if uid == 1 {"reply"} else {"reply_all"}}),
@@ -900,7 +1715,7 @@ fn independent_drafts_reject_stale_events_and_failed_edits_preserve_saved_conten
     let mut mail = Mail::new(dir.path().to_owned(), false);
     let archive = Archive::open(dir.path())?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     Account::fastmail("me@example.org")?.save(dir.path())?;
     mail.handle(data(json!({"action":"compose"})))?;
     let first = mail
@@ -1024,7 +1839,7 @@ fn queue_only_restoration_and_cancellation_preserve_other_drafts_without_network
     let mut mail = Mail::new(dir.path().to_owned(), true);
     let archive = Archive::open(dir.path())?;
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(json!({"action":"compose"})))?;
     let draft_id = mail.draft.as_ref().context("missing draft")?.id.clone();
     for (field, value) in [
@@ -1078,7 +1893,7 @@ fn queue_only_restoration_and_cancellation_preserve_other_drafts_without_network
     Ok(())
 }
 
-fn bundled_workspace() -> Result<Workspace> {
+pub(super) fn bundled_workspace() -> Result<Workspace> {
     let metadata = std::process::Command::new("cargo")
         .args(["metadata", "--locked", "--format-version=1"])
         .output()?;
@@ -1108,6 +1923,37 @@ fn bundled_workspace() -> Result<Workspace> {
         ),
         false,
     ))
+}
+
+#[test]
+fn folder_spacing_updates_live_and_survives_other_settings_saves() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("preferences.json"), r#"{"font_size":13}"#)?;
+    let mut mail =
+        Mail::new(dir.path().into(), true).with_font_config(dir.path().join("ui/style.luau"));
+    mail.initialize()?;
+    assert_eq!(mail.preferences.folder_row_height, 20);
+
+    let mut workspace = bundled_workspace()?;
+    for (step, expected) in [(-2, 20), (2, 22), (2, 24), (-2, 22)] {
+        mail.handle(data(json!({"action":"folder_spacing","step":step})))?;
+        let snapshot = mail.snapshot()?;
+        assert_eq!(snapshot["preferences"]["folder_row_height"], expected);
+        workspace.set_host("mail", data(snapshot));
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        let settings = workspace.slot("settings").context("No settings")?;
+        assert!(format!("{:?}", settings.view()).contains(&format!("{expected} pt")));
+    }
+    mail.handle(data(json!({"action":"settings_save","interface_family":"Helvetica","list_family":"Menlo","font_size":"13","reader_family":"Helvetica","reader_size":"12"})))?;
+    assert_eq!(
+        crate::fonts::Preferences::load(dir.path())?.folder_row_height,
+        22
+    );
+    Ok(())
 }
 
 #[test]
@@ -1142,6 +1988,30 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
             "layout {name} problems: {:?}",
             workspace.problems()
         );
+        // Mail and Calendar share each layout's navigation, including live badges.
+        let markers = [
+            "activity-bar-item",
+            "activity-bar-count",
+            "rail-btn",
+            "sidebar-footer",
+        ];
+        let navigation = |workspace: &Workspace| -> Result<_> {
+            let shell = workspace.shell();
+            let tree = format!(
+                "{:?}",
+                shell.view().context("Missing shell")?.snapshot().tree
+            );
+            Ok(markers.map(|class| tree.matches(class).count()))
+        };
+        let mail_navigation = navigation(&workspace)?;
+        assert!(mail_navigation.iter().any(|n| *n > 0));
+        workspace.send("shell", "shell", "calendars".into());
+        assert_eq!(
+            navigation(&workspace)?,
+            mail_navigation,
+            "{name} calendar navigation"
+        );
+        workspace.send("shell", "shell", "mail".into());
     }
     mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12"})))?;
     assert_eq!(
@@ -1149,8 +2019,103 @@ fn layout_switching_persists_validates_and_renders_all_three_modes() -> Result<(
         crate::layout::Layout::Moonmail,
         "other settings preserve chosen layout"
     );
+    for (name, position, marker) in [
+        (
+            "top",
+            crate::layout::ListPosition::Top,
+            "mail-table-heading",
+        ),
+        (
+            "left",
+            crate::layout::ListPosition::Left,
+            "mail-list-header",
+        ),
+    ] {
+        mail.handle(data(json!({"action":"list_position","value":name})))?;
+        let saved = crate::fonts::Preferences::load(dir.path())?;
+        assert_eq!(saved.list_position, position);
+        assert_eq!(saved.layout, crate::layout::Layout::Moonmail);
+        workspace.set_host("mail", data(mail.snapshot()?));
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        let shell_tree = format!(
+            "{:?}",
+            workspace
+                .shell()
+                .view()
+                .context("Missing shell")?
+                .snapshot()
+                .tree
+        );
+        assert!(
+            shell_tree.contains("mail-layout-switch-moonmail"),
+            "toolbar layout switcher missing in {name} mode"
+        );
+        assert!(
+            shell_tree.contains(marker),
+            "expected {marker} in {name} mode"
+        );
+    }
+    assert!(
+        mail.handle(data(json!({"action":"list_position","value":"bottom"})))
+            .is_err()
+    );
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Top
+    );
+    assert_eq!(mail.status, "Message list on top");
+    mail.handle(data(json!({"action":"list_position","value":"toggle"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
+    assert_eq!(mail.status, "Message list on left");
     mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mailmate"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Left
+    );
     assert_eq!(mail.preferences.layout, crate::layout::Layout::MailMate);
+    // Restore Defaults resets list_position when passed explicitly.
+    mail.handle(data(json!({"action":"settings_save","interface_family":".AppleSystemUIFont","list_family":"Menlo","font_size":"12","reader_family":"Helvetica","reader_size":"12","layout":"mail","list_position":"automatic"})))?;
+    assert_eq!(
+        mail.preferences.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    assert_eq!(
+        crate::fonts::Preferences::load(dir.path())?.list_position,
+        crate::layout::ListPosition::Automatic
+    );
+    // Verify the Settings mod renders the visual list layout chooser cleanly.
+    workspace.set_host("mail", data(mail.snapshot()?));
+    let settings_tree = format!(
+        "{:?}",
+        workspace
+            .slot("settings")
+            .context("Missing settings slot")?
+            .view()
+            .context("Missing settings view")?
+            .snapshot()
+            .tree
+    );
+    assert!(
+        settings_tree.contains("mm-layout-choice"),
+        "Settings Appearance should render visual layout chooser"
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "settings problems: {:?}",
+        workspace.problems()
+    );
     Ok(())
 }
 
@@ -1203,6 +2168,97 @@ fn connect_live_maildir_from_picker_and_resume_on_launch() -> Result<()> {
 }
 
 #[test]
+fn unified_inbox_switches_between_accounts_and_files_each_messages_inbox_occurrence() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let blobs = FileBlobs::new(dir.path());
+    let personal = archive.mailbox("personal@example.test", "inBox")?;
+    let work = archive.mailbox("work@example.test", "Incoming")?;
+    archive.mailbox_server_role(work, Some(MailboxRole::Inbox))?;
+    let filed = archive.mailbox("work@example.test", "Archive")?;
+    archive.set_mailbox_role(filed, Some(MailboxRole::Archive))?;
+    let project = archive.mailbox("work@example.test", "Project")?;
+    let mut ids = Vec::new();
+    for (account, mailbox, subject) in [
+        ("personal@example.test", personal, "Weekend"),
+        ("work@example.test", work, "Review"),
+        ("work@example.test", filed, "Old review"),
+    ] {
+        let raw = format!("From: a@example.test\r\nSubject: {subject}\r\n\r\nbody");
+        ids.push(archive.ingest(
+            &moonmail_mime::StalwartParser::default(),
+            &blobs,
+            moonmail_store::IncomingMessage {
+                account,
+                mailbox,
+                origin: subject,
+                epoch: 0,
+                uid: None,
+                seen: false,
+                starred: false,
+                received_at: 0,
+                raw: raw.as_bytes(),
+            },
+        )?);
+    }
+    archive.queue_copies(
+        &ids[1..2],
+        Some(work),
+        moonmail_store::MoveTarget::Folder(project),
+    )?;
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
+    mail.attach_test_archive(archive)?;
+    mail.handle(data(json!({"action":"inbox"})))?;
+    let snapshot = mail.snapshot()?;
+    assert_eq!(snapshot["unified_inbox"], true);
+    assert_eq!(snapshot["inbox_unread"], 2);
+    let merged: HashSet<_> = mail.page.rows.iter().map(|row| row.id).collect();
+    assert_eq!(merged, ids[..2].iter().copied().collect());
+
+    // The label is independently actionable even when the branch is expanded.
+    let mut workspace = ui_workspace()?;
+    workspace.set_host("mail", data(snapshot));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"folder_toggle":"role:INBOX"})),
+    );
+    assert!(
+        workspace
+            .take_outbox()
+            .iter()
+            .all(|(target, _, _)| target != "mail")
+    );
+    workspace.send("shell", "shell", data(json!({"action":"inbox"})));
+    assert!(
+        workspace
+            .take_outbox()
+            .iter()
+            .any(|(target, _, msg)| target == "mail"
+                && msg.get("action").and_then(Data::as_str) == Some("inbox"))
+    );
+
+    mail.handle(data(json!({"action":"folder","id":personal})))?;
+    assert!(!mail.query.unified_inbox);
+    assert_eq!(mail.page.rows.len(), 1);
+    assert_eq!(mail.page.rows[0].id, ids[0]);
+    mail.handle(data(json!({"action":"inbox"})))?;
+    mail.checked.insert(ids[1]);
+    mail.handle(data(json!({"action":"archive_messages"})))?;
+    assert_eq!(mail.page.rows.len(), 1);
+    assert_eq!(mail.page.rows[0].id, ids[0]);
+    assert_eq!(mail.archive()?.unified_inbox_unread()?, 1);
+    mail.handle(data(json!({"action":"folder","id":project})))?;
+    assert_eq!(mail.page.rows[0].id, ids[1]);
+    mail.handle(data(json!({"action":"folder","id":0})))?;
+    assert!(!mail.query.unified_inbox);
+    assert_eq!(mail.page.rows.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn an_account_root_shows_only_that_accounts_mail() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut mail = Mail::new(dir.path().to_owned(), true);
@@ -1229,7 +2285,7 @@ fn an_account_root_shows_only_that_accounts_mail() -> Result<()> {
         )?;
     }
     mail.index = Some(crate::local::open_index(dir.path(), &archive)?);
-    mail.archive = Some(archive);
+    mail.attach_test_archive(archive)?;
     mail.handle(data(
         json!({"action":"account","account":"msgvault you@example.com"}),
     ))?;
@@ -1244,6 +2300,303 @@ fn an_account_root_shows_only_that_accounts_mail() -> Result<()> {
             json!({"action":"account","account":"gone@example.test"})
         ))
         .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn scramble_masks_rendered_mail_and_restores_the_original_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &FileBlobs::new(dir.path()))?;
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    let mut workspace = ui_workspace()?;
+    let toggle = || data(json!({"action":"toggle_scramble"}));
+    for layout in ["mail", "mailmate", "moonmail"] {
+        mail.handle(data(json!({"action":"layout","value":layout})))?;
+        for enabled in [false, true, false] {
+            if mail.scrambled != enabled {
+                mail.handle(toggle())?;
+            }
+            let mut snapshot = mail.snapshot()?;
+            snapshot["preferences"]["reader_renderer"] = json!(if layout == "mailmate" {
+                "native"
+            } else {
+                "webkit"
+            });
+            snapshot["selected"]["summary"]["address"] = json!("private@hidden.test");
+            snapshot["selected"]["summary"]["subject"] = json!("Private selected subject");
+            snapshot["reader_selected"]["summary"]["address"] = json!("private@hidden.test");
+            snapshot["reader_selected"]["summary"]["subject"] = json!("Private selected subject");
+            snapshot["rows"][0]["subject"] = json!("Private list subject");
+            snapshot["status"] = json!("Private sync status");
+            snapshot["draft"] = json!({"id":"demo","recipients":"Private recipient","subject":"Private draft","body":"Private body","account":"private@example.test","cc":"","bcc":"","reply_id":""});
+            workspace.set_host("mail", data(snapshot));
+            assert!(
+                workspace.problems().is_empty(),
+                "{:?}",
+                workspace.problems()
+            );
+            let shell = format!("{:?}", workspace.shell().view().context("missing shell")?);
+            assert_eq!(shell.contains("Nela soren,"), enabled);
+            assert_eq!(shell.contains("@example.invalid"), enabled);
+            assert_eq!(shell.contains("private@hidden.test"), !enabled);
+            assert!(!shell.contains("•••"));
+            for (slot, secret) in [
+                (workspace.shell(), "Private selected subject"),
+                (
+                    workspace.slot("mail-composer").context("composer")?,
+                    "Private body",
+                ),
+                (workspace.slot("settings").context("settings")?, ""),
+            ] {
+                let tree = format!("{:?}", slot.view().context("missing view")?);
+                assert_eq!(tree.contains("Scramble Mode"), enabled);
+                if !secret.is_empty() {
+                    assert_eq!(tree.contains(secret), !enabled);
+                }
+                if enabled {
+                    assert!(!tree.contains("Private"));
+                    assert!(!tree.contains("message-reader"));
+                    assert!(!tree.contains("private@example.test"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn outbox_browses_frozen_messages_without_touching_the_inbox_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    moonmail_store::seed_demo(&mut Archive::open(dir.path())?, &blobs)?;
+    let mut mail = Mail::new(dir.path().into(), true);
+    mail.initialize()?;
+    let inbox_anchor = mail.anchor;
+    mail.handle(data(json!({"action":"outbox_open"})))?;
+    assert!(mail.outbox_reader.id.is_none());
+
+    let frozen = blobs.put(b"From: you@example.com\r\nTo: peer@example.org\r\nSubject: Review\r\n\r\nFrozen review body")?;
+    let mut ids = Vec::new();
+    for number in 0..51 {
+        let blob = if number == 1 {
+            "missing".to_owned()
+        } else {
+            frozen.clone()
+        };
+        ids.push(mail.write_high("test_queue", move |archive| {
+            archive.queue(
+                &Draft {
+                    id: format!("outbox-{number}"),
+                    subject: format!("Review {number}"),
+                    ..Default::default()
+                },
+                "you@example.com",
+                &blob,
+                &["peer@example.org".into()],
+            )
+        })?);
+    }
+    mail.handle(data(json!({"action":"outbox_open"})))?;
+    let snapshot = mail.snapshot()?;
+    let preview = &snapshot["outbox_reader"];
+    assert_eq!(preview["id"], ids[50]);
+    let url = url::Url::parse(preview["url"].as_str().context("Missing Outbox URL")?)?;
+    let path = url
+        .to_file_path()
+        .map_err(|_| anyhow::anyhow!("Invalid URL"))?;
+    assert!(std::fs::read_to_string(path)?.contains("Frozen review body"));
+    assert!(!snapshot.to_string().contains("Frozen review body"));
+    mail.handle(data(json!({"action":"outbox_select","id":ids[1]})))?;
+    let stale = mail.snapshot()?;
+    assert_eq!(stale["outbox_reader"]["id"], ids[1]);
+    assert_eq!(stale["outbox_reader"]["unavailable"], true);
+    assert_eq!(stale["outbox_reader"]["url"], "");
+
+    mail.handle(data(json!({"action":"outbox_move","value":"down"})))?;
+    assert_eq!(mail.outbox_reader.id, Some(ids[0]));
+    assert_eq!(mail.snapshot()?["outbox_previous"], true);
+    mail.handle(data(json!({"action":"outbox_move","value":"up"})))?;
+    assert_eq!(mail.outbox_reader.id, Some(ids[1]));
+    assert_eq!(mail.snapshot()?["outbox_previous"], false);
+    assert_eq!(mail.anchor, inbox_anchor);
+    assert!(
+        mail.archive()?
+            .outbox()?
+            .iter()
+            .all(|row| row.state == "queued")
+    );
+
+    let mut workspace = bundled_workspace()?;
+    workspace.set_host("mail", data(mail.snapshot()?));
+    workspace.send("shell", "shell", "outbox".into());
+    workspace.take_outbox();
+    workspace.send("shell", "shell", data(json!({"action":"archive_messages"})));
+    assert!(workspace.take_outbox().is_empty());
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"action":"move","value":"down"})),
+    );
+    assert!(
+        workspace
+            .take_outbox()
+            .iter()
+            .any(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("outbox_move"))
+    );
+    workspace.send("shell", "shell", "mail".into());
+    workspace.take_outbox();
+    workspace.send("shell", "shell", data(json!({"action":"archive_messages"})));
+    assert!(workspace.take_outbox().iter().any(|(_,_,msg)| msg.get("action").and_then(Data::as_str)==Some("archive_messages")));
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    Ok(())
+}
+
+#[test]
+fn activity_bar_and_operations_table_shell_behavior() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    moonmail_store::seed_demo(&mut archive, &FileBlobs::new(dir.path()))?;
+    let inbox = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "INBOX")
+        .context("demo INBOX")?
+        .id;
+    let trash = archive
+        .mailboxes()?
+        .into_iter()
+        .find(|m| m.name == "Trash")
+        .context("demo Trash")?
+        .id;
+    let messages = archive.page(
+        &MailQuery {
+            mailbox: Some(inbox),
+            ..Default::default()
+        },
+        10,
+    )?;
+    let first = messages.rows[0].id;
+    let second = messages.rows[1].id;
+    drop(archive);
+
+    let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,11,'failed','Destination folder disappeared')",
+        rusqlite::params![first.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO move_operations(message_id,source_id,destination_id,epoch,uid,state,detail) VALUES (?1,?2,?3,7,12,'queued','')",
+        rusqlite::params![second.0 as i64, inbox, trash],
+    )?;
+    db.execute(
+        "INSERT INTO keyword_operations(mailbox_id,epoch,uid,keyword,value,state,detail) VALUES (?1,7,11,'$label1',1,'blocked','Server rejected keyword')",
+        [inbox],
+    )?;
+    drop(db);
+
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    let snapshot = mail.snapshot()?;
+    assert_eq!(snapshot["unresolved_operations"], 3);
+    assert_eq!(
+        snapshot["all_keyword_operations"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        snapshot["all_keyword_operations"][0]["account"],
+        "you@example.com"
+    );
+
+    let mut workspace = bundled_workspace()?;
+    workspace.set_host("mail", data(snapshot));
+
+    // Saved searches screen is removed; "searches" does not change pane.
+    workspace.send("shell", "shell", "searches".into());
+    let mail_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(!mail_tree.contains("Saved Searches"));
+    assert!(mail_tree.contains("Contacts"));
+    assert!(mail_tree.contains("Drafts"));
+    assert!(mail_tree.contains("Outbox"));
+
+    // Operations screen renders unified table + right inspector.
+    workspace.send("shell", "shell", "operations".into());
+    let ops_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(ops_tree.contains("Mail Operations"));
+    assert!(ops_tree.contains("3 operations shown"));
+    assert!(ops_tree.contains("Destination folder disappeared"));
+    assert!(ops_tree.contains("Cancel failed operation"));
+    assert!(ops_tree.contains("Server ID"));
+    assert!(ops_tree.contains("Folder / Route"));
+    assert!(ops_tree.contains("Account"));
+
+    // Narrow table widths progressively hide secondary columns so Subject never collapses.
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":480,"height":600})),
+    );
+    let narrow_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(narrow_tree.contains("Subject / Item"));
+    assert!(!narrow_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":640,"height":600})),
+    );
+    let medium_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(medium_tree.contains("Folder / Route"));
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_measure":true,"width":900,"height":600})),
+    );
+
+    // Filtering, sorting, selection, and bulk cancel work cleanly.
+    workspace.send("shell", "shell", data(json!({"ops_filter":"queued"})));
+    let queued_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(queued_tree.contains("1 operation shown"));
+
+    workspace.send("shell", "shell", data(json!({"ops_filter":"all"})));
+    workspace.send("shell", "shell", data(json!({"ops_sort":"subject"})));
+    workspace.send("shell", "shell", data(json!({"ops_select":"keyword:1"})));
+    let kw_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(kw_tree.contains("Retry keyword edit"));
+    assert!(kw_tree.contains("Discard local intent"));
+
+    workspace.take_outbox();
+    workspace.send(
+        "shell",
+        "shell",
+        data(json!({"ops_bulk_cancel":[{"action":"cancel_move","id":1},{"action":"cancel_move","id":2}]})),
+    );
+    let cancels: Vec<_> = workspace
+        .take_outbox()
+        .into_iter()
+        .filter(|(_, _, msg)| msg.get("action").and_then(Data::as_str) == Some("cancel_move"))
+        .collect();
+    assert_eq!(cancels.len(), 2);
+
+    // A queued move offers Undo, alone or checked with others.
+    workspace.send("shell", "shell", data(json!({"ops_select":"move:2"})));
+    workspace.send("shell", "shell", data(json!({"ops_toggle":"move:2"})));
+    let undo_tree = format!("{:?}", workspace.slot("shell").context("No shell")?.view());
+    assert!(undo_tree.contains("Undo cancels it before anything reaches the server"));
+    assert!(undo_tree.contains("Undo selected (1)"));
+    mail.handle(data(json!({"action":"undo_move","id":2})))?;
+    assert!(mail.status.contains("INBOX"), "{}", mail.status);
+    let undone = mail.snapshot()?;
+    assert_eq!(undone["unresolved_operations"], 2);
+
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
     );
     Ok(())
 }

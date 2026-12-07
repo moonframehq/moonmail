@@ -114,7 +114,7 @@ fn permanent_deletion_revalidates_scope_and_never_replays_an_uncertain_write() -
                 delta(&r, "s", "s", vec![], vec![])
             },
         );
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         assert_eq!(
             client
                 .sync(ACCOUNT, &mut db, &blobs, |_| {}, || false)
@@ -223,7 +223,7 @@ fn cancelled_or_concurrently_claimed_deletions_cannot_issue_a_second_write() -> 
                 response(&calls[1],json!({"state":"s","list":[{"id":"m","mailboxIds":{"in":true}}],"notFound":[]}))]}),
             )
         });
-        let client = Client::discover(&url, "fixture".into())?;
+        let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
         let first = std::cell::Cell::new(true);
         let result = client.sync(
             ACCOUNT,
@@ -253,5 +253,53 @@ fn cancelled_or_concurrently_claimed_deletions_cannot_issue_a_second_write() -> 
         );
         w.join().unwrap();
     }
+    Ok(())
+}
+
+#[test]
+fn read_only_client_holds_back_jmap_deletions_and_logs_dry_run() -> Result {
+    use moonmail_store::DeletionTarget;
+    let root = tempfile::tempdir()?;
+    let (mut db, id, inbox, _) = journal_fixture(root.path())?;
+    db.mailbox_server_role(inbox, Some(MailboxRole::Trash))?;
+    let uid = db.jmap_uid(ACCOUNT, "m")?;
+    db.queue_expunge(
+        ACCOUNT,
+        inbox,
+        "Inbox",
+        0,
+        MailboxRole::Trash,
+        DeletionTarget::Message(id, uid),
+    )?;
+    let (url, w) = server(2, move |n, base, r| {
+        if n == 0 {
+            return session(base);
+        }
+        for call in r.json()["methodCalls"].as_array().unwrap() {
+            let name = call[0].as_str().unwrap();
+            assert!(
+                ["/get", "/query", "/changes", "/queryChanges"]
+                    .iter()
+                    .any(|verb| name.ends_with(verb)),
+                "read-only client sent {name}"
+            );
+        }
+        delta(&r, "s", "s", vec![], vec![])
+    });
+    let client = Client::discover(&url, "fixture".into())?;
+    client.sync(
+        ACCOUNT,
+        &mut db,
+        &FileBlobs::new(root.path()),
+        |_| {},
+        || false,
+    )?;
+    w.join().unwrap();
+    assert_eq!(db.remote_operations(None)?[0].state, "queued");
+    assert_eq!(db.held_back(ACCOUNT)?, 1);
+    let logged = db.dry_runs(10)?;
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].kind, "delete");
+    assert_eq!(logged[0].command, "Email/set destroy in Inbox");
     Ok(())
 }

@@ -84,3 +84,32 @@ fn root_unnamed_and_duplicate_files_have_stable_scoped_ids_and_limits_are_explic
     assert_eq!(attachment_name("../.."), "attachment.bin");
     Ok(())
 }
+
+#[test]
+fn nameless_parts_get_type_names_and_cid_images_are_not_counted_as_files() -> Result {
+    let parser = MailparseParser;
+    let raw = b"Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.org\">\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <logo@example.org>\r\nContent-Disposition: inline\r\n\r\npng\r\n--x\r\nContent-Type: image/jpeg\r\nContent-ID: <banner.jpg@example.org>\r\n\r\njpg\r\n--x--\r\n";
+    let names: Vec<_> = parser
+        .attachments(raw)?
+        .into_iter()
+        .map(|file| file.name)
+        .collect();
+    assert_eq!(names, ["image.png", "banner.jpg"]);
+    assert_eq!(
+        moonmail_mime::derived_name("text/calendar", None),
+        "invite.ics"
+    );
+    assert_eq!(
+        moonmail_mime::derived_name("image/png", Some("../../evil@x")),
+        "image.png"
+    );
+    // Parts with a Content-ID and no attachment disposition are body resources.
+    assert!(!moonmail_mime::has_attachments(raw)?);
+    let explicit = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <logo@example.org>\r\nContent-Disposition: attachment\r\n\r\npng\r\n--x--\r\n";
+    assert!(moonmail_mime::has_attachments(explicit)?);
+    assert!(!moonmail_mime::has_attachments(
+        b"Content-Type: text/plain\r\n\r\nBody"
+    )?);
+    assert!(moonmail_mime::has_attachments(RAW)?);
+    Ok(())
+}

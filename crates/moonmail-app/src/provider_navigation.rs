@@ -5,6 +5,7 @@ impl Mail {
     /// scope. Unread filtering happens after grouping, so group cursors and
     /// representatives cannot change merely because an unread child is hidden.
     pub(super) fn seek_message(&mut self, up: bool, unread: bool) -> Result<()> {
+        self.ensure_prepared_search()?;
         let mut scope = self.query.clone();
         scope.before = None;
         scope.threaded |= !unread;
@@ -60,12 +61,15 @@ impl Mail {
         }
         self.query.threaded = scope.threaded;
         self.query.before = before;
-        self.checked.clear();
+        self.clear_checked();
+        self.related_focus = false;
+        self.collapsed_branches.clear();
         self.expanded.clear();
         self.refresh()?;
         if selected != group {
             self.expanded.insert(group, expanded_before);
         }
+        self.selection_anchor = Some(selected);
         self.select(selected, true)?;
         self.status = if unread {
             "Unread message selected"
@@ -77,47 +81,88 @@ impl Mail {
     }
 
     pub(super) fn next_page(&mut self) -> Result<bool> {
+        if self.is_date_ascending() {
+            // In tail-first ascending mode, "next" moves downward toward newer messages.
+            if self.query.before.is_none() {
+                return Ok(false);
+            }
+            self.ensure_prepared_search()?;
+            let mut forward = self.query.clone();
+            forward.ascending = true;
+            forward.before = self.page.last.clone().or(self.query.before.clone());
+            let step = self.page_size.saturating_add(1);
+            let newer = self.archive()?.page(&forward, step)?;
+            if newer.rows.is_empty() {
+                self.query.before = None;
+            } else if newer.rows.len() == step {
+                self.query.before = newer.last;
+            } else {
+                self.query.before = None;
+            }
+            self.collapsed_branches.clear();
+            self.expanded.clear();
+            self.clear_checked();
+            self.refresh()?;
+            self.scroll_to_row_index(Some(1));
+            return Ok(true);
+        }
         let Some(next) = self.page.next.clone() else {
             return Ok(false);
         };
         self.query.before = Some(next);
+        self.collapsed_branches.clear();
         self.expanded.clear();
-        self.checked.clear();
+        self.clear_checked();
         self.refresh()?;
+        self.scroll_to_row_index(Some(1));
         Ok(true)
     }
 
     pub(super) fn previous_page(&mut self) -> Result<bool> {
+        if self.is_date_ascending() {
+            // In tail-first ascending mode, "previous" moves upward toward older messages.
+            let Some(older) = self.page.next.clone() else {
+                return Ok(false);
+            };
+            self.query.before = Some(older);
+            self.collapsed_branches.clear();
+            self.expanded.clear();
+            self.clear_checked();
+            self.refresh()?;
+            let bottom = self.page.rows.len();
+            self.scroll_to_row_index((bottom > 0).then_some(bottom));
+            return Ok(true);
+        }
         if self.query.before.is_none() {
             return Ok(false);
         }
+        self.ensure_prepared_search()?;
         let mut reverse = self.query.clone();
         reverse.ascending = !reverse.ascending;
         reverse.before = self.page.first.clone().or(self.query.before.clone());
-        // One extra row supplies the exclusive start of the preceding 75 rows.
+        // One extra row supplies the exclusive start of the preceding page.
         // Bounds retain group activity and collation keys even on the final page.
-        let previous = self.archive()?.page(&reverse, 76)?;
+        let step = self.page_size.saturating_add(1);
+        let previous = self.archive()?.page(&reverse, step)?;
         if previous.rows.is_empty() {
             return Ok(false);
         }
-        self.query.before = if previous.rows.len() == 76 {
+        self.query.before = if previous.rows.len() == step {
             previous.last
         } else {
             None
         };
+        self.collapsed_branches.clear();
         self.expanded.clear();
-        self.checked.clear();
+        self.clear_checked();
         self.refresh()?;
+        let bottom = self.page.rows.len();
+        self.scroll_to_row_index((bottom > 0).then_some(bottom));
         Ok(true)
     }
 
     pub(super) fn navigate_message(&mut self, up: bool) -> Result<()> {
-        let visible: Vec<_> = self
-            .listing()?
-            .into_iter()
-            .filter(|row| row["thread_pager"] != true)
-            .filter_map(|row| row["id"].as_u64().map(MessageId))
-            .collect();
+        let visible = self.visible_message_ids()?;
         let current = self
             .selected
             .as_ref()
@@ -126,12 +171,25 @@ impl Mail {
             Some(index) if up && index > 0 => visible.get(index - 1).copied(),
             Some(index) if !up && index + 1 < visible.len() => visible.get(index + 1).copied(),
             Some(_) if up && self.previous_page()? => self.page.rows.last().map(|row| row.id),
-            Some(_) if !up && self.next_page()? => self.page.rows.first().map(|row| row.id),
+            Some(_) if !up => {
+                if self.query.search_matches && self.background.is_some() {
+                    self.ensure_prepared_search()?;
+                }
+                if self.next_page()? {
+                    self.page.rows.first().map(|row| row.id)
+                } else {
+                    None
+                }
+            },
             None => if up { visible.last() } else { visible.first() }.copied(),
             _ => None,
         };
         if let Some(id) = next {
+            self.clear_checked();
+            self.related_focus = false;
+            self.selection_anchor = Some(id);
             self.select(id, true)?;
+            self.scroll_to_message(id);
         }
         Ok(())
     }
@@ -159,6 +217,16 @@ impl Mail {
         Ok(account)
     }
 
+    /// Positive values identify physical folders. Reserve a distinct token for the
+    /// merged Inbox so a dialog opened there cannot act on an All Messages selection.
+    pub(super) fn action_scope(&self) -> Option<i64> {
+        if self.query.unified_inbox {
+            Some(-1)
+        } else {
+            self.query.mailbox
+        }
+    }
+
     pub(super) fn validate_move_choice(&self, message: &Data, ids: &[MessageId]) -> Result<()> {
         let Some(Data::List(expected)) = message.get("messages") else {
             bail!("Reopen the selection action");
@@ -175,7 +243,7 @@ impl Mail {
         anyhow::ensure!(
             expected == ids
                 && !ids.is_empty()
-                && message.get("scope").and_then(Data::as_i64) == self.query.mailbox,
+                && message.get("scope").and_then(Data::as_i64) == self.action_scope(),
             "Selection changed; reopen the selection action"
         );
         Ok(())

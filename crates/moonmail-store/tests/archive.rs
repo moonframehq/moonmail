@@ -143,7 +143,12 @@ fn journal_replay_and_outbox_crash_recovery() -> Result {
     );
     archive.acknowledge_index(seq)?;
     assert!(archive.index_work(100)?.is_empty());
+    let before_reset = archive.index_generation()?;
     archive.reset_index()?;
+    assert!(
+        !archive.acknowledge_index_for(before_reset, seq)?,
+        "stale generation ack must not skip reindexing after reset_index"
+    );
     assert_eq!(archive.index_work(100)?.len(), 1);
     let draft = Draft {
         id: "draft-one".into(),
@@ -264,4 +269,25 @@ fn correspondence_reserves_space_for_old_and_retired_anchors() -> Result {
         recipientless
     );
     Ok(())
+}
+
+#[test]
+fn concurrent_open_initializes_wal_without_database_busy() -> Result {
+    let dir = tempfile::tempdir()?;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| -> Result {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let root = dir.path();
+            let barrier = barrier.clone();
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                Archive::open(root).map(|_| ())
+            }));
+        }
+        for handle in handles {
+            handle.join().map_err(|_| "archive opener panicked")??;
+        }
+        Ok(())
+    })
 }

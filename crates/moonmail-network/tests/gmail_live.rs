@@ -39,6 +39,7 @@ fn gmail_round_trip() -> Result {
         subject: format!("[Moonmail CI] {run}"),
         body: format!("Synthetic Gmail round-trip test.\nRun: {run}\nUnicode: café 🌙\n"),
         attachments: vec![DraftAttachment {
+            calendar_reply: false,
             id: "synthetic-file".into(),
             name: "moonmail-ci.txt".into(),
             blob: stage(

@@ -63,8 +63,8 @@ const fn p(name: &'static str, kind: Kind, required: bool, about: &'static str) 
     }
 }
 
-const QUERY: &str = "Moonmail search: words, \"phrases\", subject: body: from: to: cc: account: in:FOLDER is:unread|read|starred keyword: tag: sender-address: recipient-address: after:YYYY-MM-DD before:YYYY-MM-DD, AND/OR/NOT and parentheses";
-const APP_ACTION: &str = "Do what a click in Moonmail's window does, by its UI action: navigation (folder, account, filter, search, select, next, previous, sort, threaded, layout), selection (toggle_selection, selection_flag, star, unread, thread_read), filing (archive_messages, trash_messages, move_messages, copy_messages, keyword_set), writing (compose, reply, reply_all, forward, draft with field recipients|cc|bcc|subject|body and value, draft_open, draft_discard, queue_only), queue (send the open draft: asks the user like send_draft), rules (rule_save, rule_apply, rule_delete), folders (folder_create, folder_rename, folder_delete, folder_role, folder_sync) and sync. Actions that open files, change accounts, credentials or settings, delete permanently, or send are the user's own. Check the result with app_state.";
+const QUERY: &str = "Moonmail search: words, \"phrases\", subject: body: from: to: cc: filename: account: in:FOLDER is:unread|read|starred keyword: tag: sender-address: recipient-address: after:YYYY-MM-DD before:YYYY-MM-DD, AND/OR/NOT and parentheses";
+const APP_ACTION: &str = "Do what a click in Moonmail's window does, by its UI action: navigation (inbox for all accounts, folder, account, filter, search, select, next, previous, sort, threaded, thread_branch, layout, list_position, calendar_open, calendar_jump, calendar_folder, calendar_load), selection (toggle_selection, selection_flag, star, unread, thread_read), filing (archive_messages, trash_messages, move_messages, copy_messages, keyword_set), writing (compose, reply, reply_all, forward, draft with field recipients|cc|bcc|subject|body and value, draft_open, draft_discard, queue_only), queue (send the open draft: asks the user like send_draft), rules (rule_save, rule_apply, rule_delete), folders (folder_create, folder_rename, folder_delete, folder_role, folder_sync) and sync. Actions that open files, change accounts, credentials or settings, delete permanently, or send are the user's own. Check the result with app_state.";
 const LIMIT: Param = p("limit", Kind::Integer, false, "Most rows returned");
 const ID: Param = p("id", Kind::Integer, true, "Local message ID");
 const IDS: Param = p("ids", Kind::Ids, true, "Local message IDs, at most 100");
@@ -136,7 +136,7 @@ pub const TOOLS: &[Tool] = &[
                 "query",
                 Kind::Text,
                 false,
-                "Condition using metadata fields only; empty matches all",
+                "Subject or metadata condition; empty matches all",
             ),
             LIMIT,
         ],
@@ -228,12 +228,12 @@ pub const TOOLS: &[Tool] = &[
                 "query",
                 Kind::Text,
                 false,
-                "Condition using metadata fields only; empty matches all",
+                "Subject or metadata condition; empty matches all",
             ),
             p(
                 "keyword",
                 Kind::Text,
-                true,
+                false,
                 "Keyword the rule sets or clears",
             ),
             p(
@@ -241,6 +241,12 @@ pub const TOOLS: &[Tool] = &[
                 Kind::Boolean,
                 false,
                 "false clears the keyword (default true)",
+            ),
+            p(
+                "destination",
+                Kind::Integer,
+                false,
+                "Move into this folder instead of editing keywords",
             ),
             p("enabled", Kind::Boolean, false, "Default true"),
             p("id", Kind::Integer, false, "Rule to replace"),
@@ -439,7 +445,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "app_state",
-        about: "What the open Moonmail window shows: the view, folder, search, listed rows, selected and checked messages, the open draft, status and errors. Use it to see the effect of app_action.",
+        about: "What the open Moonmail window shows: the view, folder, search, listed rows, selected and checked messages, the pinned Correspondence or Reply Thread anchor and current page of related messages, the open draft, status and errors. Use it to see the effect of app_action.",
         effect: Effect::Show,
         params: &[],
     },

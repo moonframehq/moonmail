@@ -1,9 +1,18 @@
 use {
     moonmail_core::{BlobStore, MailboxRole},
-    moonmail_network::{Account, IncomingMail, RemoteFolder, RemoteSnapshot, save_sent_copy},
+    moonmail_network::{
+        Account, IncomingMail, RemoteChanges, RemoteFolder, RemoteSnapshot, WriteAccess,
+        save_sent_copy,
+    },
     moonmail_store::{Archive, Draft, FileBlobs, IncomingMessage},
 };
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 
 struct Mailbox {
     fail: bool,
@@ -11,19 +20,31 @@ struct Mailbox {
 }
 impl IncomingMail for Mailbox {
     type Error = std::io::Error;
+
     fn folders(&mut self) -> std::io::Result<Vec<RemoteFolder>> {
         unreachable!()
     }
+
     fn snapshot(&mut self, _: &str) -> std::io::Result<RemoteSnapshot> {
         unreachable!()
     }
+
     fn fetch(&mut self, _: u32) -> std::io::Result<Option<Vec<u8>>> {
         unreachable!()
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> std::io::Result<()> {
+}
+
+impl RemoteChanges for Mailbox {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> std::io::Result<()> {
         unreachable!()
     }
-    fn append_sent(&mut self, folder: &str, raw: &[u8]) -> std::io::Result<bool> {
+
+    fn append_sent(
+        &mut self,
+        _access: &WriteAccess,
+        folder: &str,
+        raw: &[u8],
+    ) -> std::io::Result<bool> {
         self.copies.push((folder.to_owned(), raw.to_vec()));
         if self.fail {
             Err(std::io::Error::other("synthetic lost APPEND response"))
@@ -58,13 +79,14 @@ fn accepted_copy_is_exact_account_bound_and_never_repeated() -> Result {
         copies: Vec::new(),
     };
     // Missing role preserves pending intent; sending to a guessed folder is forbidden.
-    assert!(save_sent_copy(&mut remote, &account, &archive, &blobs, id).is_err());
+    assert!(save_sent_copy(&mut remote, &write()?, &account, &archive, &blobs, id).is_err());
     assert!(remote.copies.is_empty());
     let folder = archive.mailbox(&account.email, "Envoyés")?;
     archive.mailbox_server_role(folder, Some(MailboxRole::Sent))?;
     assert!(
         save_sent_copy(
             &mut remote,
+            &write()?,
             &Account::fastmail("other@example.org")?,
             &archive,
             &blobs,
@@ -72,12 +94,12 @@ fn accepted_copy_is_exact_account_bound_and_never_repeated() -> Result {
         )
         .is_err()
     );
-    save_sent_copy(&mut remote, &account, &archive, &blobs, id)?;
+    save_sent_copy(&mut remote, &write()?, &account, &archive, &blobs, id)?;
     assert_eq!(
         remote.copies[0],
         ("Envoyés".into(), blobs.get(&archive.outbox_item(id)?.blob)?)
     );
-    assert!(save_sent_copy(&mut remote, &account, &archive, &blobs, id).is_err());
+    assert!(save_sent_copy(&mut remote, &write()?, &account, &archive, &blobs, id).is_err());
     assert_eq!(remote.copies.len(), 1);
     assert_eq!(archive.outbox_item(id)?.state, "sent");
     assert_eq!(archive.outbox_item(id)?.sent_copy_state, "saved");
@@ -98,7 +120,7 @@ fn lost_append_and_restart_require_observation_never_smtp_or_append_retry() -> R
         fail: true,
         copies: Vec::new(),
     };
-    assert!(save_sent_copy(&mut remote, &account, &archive, &blobs, id).is_err());
+    assert!(save_sent_copy(&mut remote, &write()?, &account, &archive, &blobs, id).is_err());
     assert_eq!(archive.outbox_item(id)?.sent_copy_state, "unknown");
     let interrupted = accepted(&mut archive, &blobs, "interrupted")?;
     assert!(archive.claim_sent_copy(interrupted, "Sent")?);
@@ -108,7 +130,7 @@ fn lost_append_and_restart_require_observation_never_smtp_or_append_retry() -> R
     assert_eq!(archive.outbox_item(interrupted)?.sent_copy_state, "unknown");
     assert!(archive.pending_sent_copies(&account.email)?.is_empty());
     assert!(archive.retry_outbox(id).is_err());
-    assert!(save_sent_copy(&mut remote, &account, &archive, &blobs, id).is_err());
+    assert!(save_sent_copy(&mut remote, &write()?, &account, &archive, &blobs, id).is_err());
     assert_eq!(remote.copies.len(), 1);
     let raw = blobs.get(&archive.outbox_item(id)?.blob)?;
     archive.ingest(
@@ -127,7 +149,7 @@ fn lost_append_and_restart_require_observation_never_smtp_or_append_retry() -> R
         },
     )?;
     archive.reconcile_sent(&account.email)?;
-    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "saved");
+    assert_eq!(archive.outbox_item(id)?.sent_copy_state, "verified");
     assert_eq!(archive.outbox_item(id)?.state, "sent");
     Ok(())
 }

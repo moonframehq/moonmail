@@ -56,36 +56,26 @@ impl Mail {
         }
         let provider = crate::account_setup::provider(&text("provider"))?;
         let email = text("email");
-        let mut account = Account::preset(provider, &email)?;
-        if let Some(config) = message.get("config") {
-            let value = |key| config.get(key).and_then(Data::as_str).unwrap_or_default();
-            let tls = |key| -> Result<moonmail_network::TlsMode> {
-                match value(key) {
-                    "implicit" => Ok(moonmail_network::TlsMode::Implicit),
-                    "starttls" => Ok(moonmail_network::TlsMode::Starttls),
-                    _ => bail!("Choose TLS or STARTTLS"),
-                }
-            };
-            account.transport = match value("transport") {
-                "" | "imap" => moonmail_network::Transport::Imap,
-                "jmap" => moonmail_network::Transport::Jmap,
-                _ => bail!("Unknown mail transport"),
-            };
-            account.imap_host = value("imap_host").to_owned();
-            account.smtp_host = value("smtp_host").to_owned();
-            account.imap_port = value("imap_port").parse().context("Invalid IMAP port")?;
-            account.smtp_port = value("smtp_port").parse().context("Invalid SMTP port")?;
-            account.imap_tls = tls("imap_tls")?;
-            account.smtp_tls = tls("smtp_tls")?;
-            account.imap_username = value("imap_username").to_owned();
-            account.smtp_username = value("smtp_username").to_owned();
-            account.sent_copy = match value("sent_copy") {
-                "append" => moonmail_network::SentCopy::Append,
-                "server" => moonmail_network::SentCopy::Server,
-                "" => account.sent_copy,
-                _ => bail!("Choose how Sent copies are saved"),
-            };
+        let mut account = configured(provider, &email, message.get("config"))?;
+        // Reconnecting keeps what Internet Accounts set without signing in again.
+        if let Some(previous) = Account::load_for(&self.root, &email)? {
+            account.offline = previous.offline;
+            account.read_only = previous.read_only;
+            account.mailbox_schedules = previous.mailbox_schedules;
+            if message
+                .get("config")
+                .and_then(|config| config.get("address_pattern"))
+                .is_none()
+            {
+                account.address_pattern = previous.address_pattern;
+            }
+            if account.provider == moonmail_network::Provider::Other
+                && account.transport == moonmail_network::Transport::Imap
+            {
+                account.certificate_pins = previous.certificate_pins;
+            }
         }
+        self.certificates.apply_approved(&mut account);
         // OAuth grants must never be sent to manually substituted hosts.
         if action == "login" {
             let preset = Account::preset(provider, &email)?;
@@ -107,7 +97,7 @@ impl Mail {
             let auth = Auth::new(Keychain);
             let secret = if password_login {
                 moonmail_network::LoginSecret {
-                    bearer: account.transport == moonmail_network::Transport::Jmap,
+                    bearer: crate::account_setup::bearer(&account),
                     value: crate::account_setup::prompt_password(&email)?,
                 }
             } else {
@@ -119,16 +109,66 @@ impl Mail {
                 auth.credentials_for(&account)?
             };
             let _ = progress.try_send(Event::Progress("Checking account authentication…".into()));
-            moonmail_network::check_account(&account, &secret)?;
-            if password_login {
-                if secret.bearer {
-                    auth.api_token(&email, secret.value)?;
-                } else {
-                    auth.password(&email, secret.value)?;
+            if let Err(error) = moonmail_network::check_account(&account, &secret) {
+                if account.provider == moonmail_network::Provider::Other
+                    && moonmail_network::certificate_refused(&error)
+                {
+                    let _ = progress.try_send(Event::CertificateRefused);
                 }
+                return Err(error.into());
+            }
+            if password_login {
+                auth.save_login(&account, secret.value)?;
             }
             account.save(&root)?;
             Ok(())
         })
     }
+}
+
+/// The account a setup dialog describes: the provider's preset, then the
+/// dialog's server settings, name and description.
+pub(super) fn configured(
+    provider: moonmail_network::Provider,
+    email: &str,
+    config: Option<&Data>,
+) -> Result<Account> {
+    let mut account = Account::preset(provider, email)?;
+    if let Some(config) = config {
+        let value = |key| config.get(key).and_then(Data::as_str).unwrap_or_default();
+        let tls = |key| -> Result<moonmail_network::TlsMode> {
+            match value(key) {
+                "implicit" => Ok(moonmail_network::TlsMode::Implicit),
+                "starttls" => Ok(moonmail_network::TlsMode::Starttls),
+                _ => bail!("Choose TLS or STARTTLS"),
+            }
+        };
+        account.transport = match value("transport") {
+            "" | "imap" => moonmail_network::Transport::Imap,
+            "jmap" => moonmail_network::Transport::Jmap,
+            _ => bail!("Unknown mail transport"),
+        };
+        account.imap_host = value("imap_host").to_owned();
+        account.smtp_host = value("smtp_host").to_owned();
+        account.imap_port = value("imap_port").parse().context("Invalid IMAP port")?;
+        account.smtp_port = value("smtp_port").parse().context("Invalid SMTP port")?;
+        account.imap_tls = tls("imap_tls")?;
+        account.smtp_tls = tls("smtp_tls")?;
+        account.imap_username = value("imap_username").to_owned();
+        account.smtp_username = value("smtp_username").to_owned();
+        account.sent_copy = match value("sent_copy") {
+            "append" => moonmail_network::SentCopy::Append,
+            "server" => moonmail_network::SentCopy::Server,
+            "" => account.sent_copy,
+            _ => bail!("Choose how Sent copies are saved"),
+        };
+        if account.generic_jmap() {
+            crate::account_setup::apply_jmap(&mut account, value)?;
+        }
+        account.name = value("name").trim().to_owned();
+        account.label = value("label").trim().to_owned();
+        account.address_pattern = value("address_pattern").trim().to_owned();
+    }
+    account.validate()?;
+    Ok(account)
 }
