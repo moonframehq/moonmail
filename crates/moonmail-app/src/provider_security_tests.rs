@@ -4,6 +4,7 @@ use {
     std::time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 fn fixture(name: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(format!(
         "{}/../../fixtures/crypto/{name}",

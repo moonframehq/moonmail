@@ -90,6 +90,7 @@ pub fn is_plain_signed_data(der: &[u8]) -> bool {
 /// Whether `der` is a detached ContentInfo holding SignedData over `id-data`
 /// with no encapsulated `eContent` field (so verification covers detached bytes
 /// and cannot trigger EnvelopedData private-key access or spoof embedded text).
+#[cfg(any(target_os = "macos", test))]
 pub fn is_detached_signed_data(der: &[u8]) -> bool {
     plain_signed_data(der, true).is_some()
 }

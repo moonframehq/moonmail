@@ -13,6 +13,50 @@ root=$(pwd)
 binary=$root/target/debug/moonmail
 
 if [ "$(uname)" != Darwin ] || [ "$(launchctl managername)" = Aqua ]; then
+    # Under a terminal multiplexer (Herdr, tmux) or SSH on Linux, the shell can
+    # inherit a non-graphical session environment without WAYLAND_DISPLAY or
+    # DISPLAY, which causes GPUI to start headlessly with no visible window.
+    if [ "$(uname)" = Linux ] \
+        && [ -z "${WAYLAND_DISPLAY-}" ] \
+        && [ -z "${DISPLAY-}" ] \
+        && [ -z "${ZED_HEADLESS-}" ]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemd_env=$(systemctl --user show-environment 2>/dev/null || true)
+            if [ -n "$systemd_env" ]; then
+                while IFS= read -r line; do
+                    case "$line" in
+                        WAYLAND_DISPLAY=*)
+                            export WAYLAND_DISPLAY="${line#*=}" ;;
+                        DISPLAY=*)
+                            export DISPLAY="${line#*=}" ;;
+                        XAUTHORITY=*)
+                            export XAUTHORITY="${line#*=}" ;;
+                        XDG_SESSION_TYPE=*)
+                            export XDG_SESSION_TYPE="${line#*=}" ;;
+                        XDG_CURRENT_DESKTOP=*)
+                            export XDG_CURRENT_DESKTOP="${line#*=}" ;;
+                        DBUS_SESSION_BUS_ADDRESS=*)
+                            export DBUS_SESSION_BUS_ADDRESS="${line#*=}" ;;
+                    esac
+                done <<EOF
+$systemd_env
+EOF
+            fi
+        fi
+        if [ -z "${WAYLAND_DISPLAY-}" ] && [ -z "${DISPLAY-}" ]; then
+            runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+            for sock in "$runtime_dir"/wayland-*; do
+                case "$sock" in
+                    *.lock) continue ;;
+                esac
+                if [ -S "$sock" ]; then
+                    WAYLAND_DISPLAY=$(basename "$sock")
+                    export WAYLAND_DISPLAY
+                    break
+                fi
+            done
+        fi
+    fi
     if [ -n "${MOONMAIL_RUN_LOG-}" ]; then
         exec "$binary" "$@" >"$MOONMAIL_RUN_LOG" 2>&1
     fi

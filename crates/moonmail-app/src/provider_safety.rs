@@ -8,7 +8,6 @@ use {
     super::*,
     moonmail_core::{MessageSafety, SafetyCheck, SafetyGroup, SafetyVerdict},
     moonmail_crypto::Verdict as CryptoVerdict,
-    std::io::Write,
 };
 
 impl Mail {
@@ -400,6 +399,7 @@ impl Mail {
 
 #[cfg(target_os = "macos")]
 fn copy_to_clipboard(text: &str) -> Result<()> {
+    use std::io::Write;
     let mut child = std::process::Command::new("pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
