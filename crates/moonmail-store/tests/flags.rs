@@ -35,6 +35,7 @@ fn bulk_flags_commit_all_occurrences_and_remote_intents_or_roll_back_every_messa
     let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
     db.execute("INSERT INTO occurrences(mailbox_id,message_id,epoch,uid,seen,flagged) VALUES (?1,?2,8,9,0,0)",rusqlite::params![destination,ids[0].0 as i64])?;
     archive.queue_copies(&[ids[1]], Some(source), MoveTarget::Folder(destination))?;
+    assert!(archive.mark_opened(ids[1])?.is_none());
     assert!(archive.set_flags(&ids, "seen", true).is_err());
     assert!(archive.pending_flags("a")?.is_empty());
     assert!(archive.detail(ids[0])?.summary.unread);
@@ -76,6 +77,12 @@ fn bulk_flags_commit_all_occurrences_and_remote_intents_or_roll_back_every_messa
             .filter(|flag| flag.kind == "seen")
             .all(|flag| !flag.value)
     );
+    let change = archive
+        .mark_opened(ids[0])?
+        .ok_or("expected unread transition")?;
+    assert_eq!(change.folders, vec![(source, 1), (destination, 1)]);
+    assert!(change.all && !change.inbox);
+    assert!(archive.mark_opened(ids[0])?.is_none());
     assert!(archive.set_flags(&[], "seen", true).is_err());
     assert!(archive.set_flags(&vec![ids[0]; 101], "seen", true).is_err());
     assert!(archive.set_flags(&ids, "deleted", true).is_err());

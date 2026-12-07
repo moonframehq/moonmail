@@ -578,16 +578,25 @@ fn run_backfill(
     }
 }
 
-fn count(archive: &Archive, query: &MailQuery, flagged: bool) -> moonmail_store::Result<Counts> {
+pub(super) fn count(
+    archive: &Archive,
+    query: &MailQuery,
+    flagged: bool,
+) -> moonmail_store::Result<Counts> {
     let cap = super::mailboxes::COUNT_CAP;
+    let all_query = MailQuery::default();
+    let all = archive.count(&all_query, cap)?;
+    // Search scope counts require `temp.search_matches` and come from `moonmail-search-reader`.
+    let scope = if query.search_matches {
+        None
+    } else if query == &all_query {
+        Some(all)
+    } else {
+        Some(archive.count(query, cap)?)
+    };
     Ok(Counts {
-        // Search scope counts require `temp.search_matches` and come from `moonmail-search-reader`.
-        scope: if query.search_matches {
-            None
-        } else {
-            Some(archive.count(query, cap)?)
-        },
-        all: archive.count(&MailQuery::default(), cap)?,
+        scope,
+        all,
         flagged: if flagged {
             archive.count(
                 &MailQuery {

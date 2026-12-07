@@ -51,15 +51,18 @@ fn inbox_occurrences() -> String {
 /// sender chooses the Message-ID, so sender, subject and body text must match
 /// too; a different message reusing a Message-ID cannot hide another.
 fn hide_mirrored(occurrences: &str) -> String {
+    // Narrow by Message-ID, sender and subject before comparing bodies: as a
+    // join, SQLite read every msgvault message's body first, which made
+    // each All Messages count read the whole bodies table.
     format!(
         "NOT (m.rfc_id IS NOT NULL
     AND m.account IN (SELECT account FROM msgvault_accounts)
     AND EXISTS(SELECT 1 FROM messages d
-        JOIN bodies db ON db.message_id=d.id JOIN bodies mb ON mb.message_id=m.id
         WHERE d.rfc_id=m.rfc_id AND d.address=m.address AND d.subject=m.subject
-        AND db.text=mb.text
         AND d.account NOT IN (SELECT account FROM msgvault_accounts)
-        AND EXISTS(SELECT 1 FROM {occurrences} o WHERE o.message_id=d.id)))"
+        AND EXISTS(SELECT 1 FROM {occurrences} o WHERE o.message_id=d.id)
+        AND (SELECT text FROM bodies WHERE message_id=d.id)
+            = (SELECT text FROM bodies WHERE message_id=m.id)))"
     )
 }
 
@@ -75,6 +78,43 @@ impl Archive {
             .connection
             .prepare_cached(&sql)?
             .query_row([], |row| row.get::<_, i64>(0))? as u64)
+    }
+
+    /// Whether this message currently has any unread occurrence.
+    pub fn has_unread(&self, id: MessageId) -> Result<bool> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM occurrences WHERE message_id=?1 AND seen=0)",
+            )?
+            .query_row([id.0 as i64], |row| row.get(0))?)
+    }
+
+    /// Unread occurrences that marking this one message seen will clear.
+    pub(super) fn unread_locations(&self, id: MessageId) -> Result<Vec<(i64, u64)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT mailbox_id,COUNT(*) FROM occurrences WHERE message_id=?1 AND seen=0 GROUP BY mailbox_id",
+        )?;
+        Ok(statement
+            .query_map([id.0 as i64], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a live unread message contributes to All Messages and Inbox.
+    pub(super) fn unread_membership(&self, id: MessageId) -> Result<(bool, bool)> {
+        let sql = format!(
+            "WITH {} SELECT {}, EXISTS(SELECT 1 FROM inbox_occurrences o
+            WHERE o.message_id=m.id AND o.seen=0) AND {} FROM messages m WHERE m.id=?1",
+            inbox_occurrences(),
+            hide_mirrored("occurrences"),
+            hide_mirrored("inbox_occurrences")
+        );
+        Ok(self
+            .connection
+            .prepare_cached(&sql)?
+            .query_row([id.0 as i64], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 
     pub fn live_summary(&self, id: MessageId) -> Result<Option<MailSummary>> {

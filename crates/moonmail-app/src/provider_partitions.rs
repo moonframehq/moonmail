@@ -107,6 +107,15 @@ impl Mail {
 #[cfg(test)]
 mod tests {
     use super::{super::tests::data, *};
+    fn check_worker_count(mail: &mut Mail) -> Result<()> {
+        perf_tests::wait(mail, |mail| Ok(mail.counts_current()))?;
+        assert_eq!(
+            mail.snapshot()?["scope_count"]["total"],
+            mail.page.rows.len()
+        );
+        Ok(())
+    }
+
     #[test]
     fn partition_actions_bind_source_field_page_and_keep_exact_filter_on_refresh() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -120,7 +129,9 @@ mod tests {
         drop(archive);
         let mut mail = Mail::new(dir.path().to_owned(), true);
         mail.initialize()?;
+        mail.start_background();
         mail.handle(data(json!({"action":"partition_open","id":id})))?;
+        check_worker_count(&mut mail)?;
         let key = mail.snapshot()?["partition_key"].clone();
         mail.handle(data(
             json!({"action":"partition_field","id":id,"key":key,"field":"sender"}),
@@ -137,6 +148,7 @@ mod tests {
         mail.handle(data(
             json!({"action":"partition_choose","id":id,"key":key,"after":null,"value":value}),
         ))?;
+        check_worker_count(&mut mail)?;
         let count = mail.page.rows.len();
         assert!(count > 0 && count < 72);
         mail.refresh()?;
@@ -150,6 +162,7 @@ mod tests {
             )
         })?;
         mail.refresh()?;
+        check_worker_count(&mut mail)?;
         assert_eq!(mail.snapshot()?["partition_value"], value);
         assert!(mail.page.rows.iter().all(|r| r.unread));
         mail.handle(data(json!({"action":"partition_open","id":id})))?;
@@ -161,6 +174,7 @@ mod tests {
             "old parent predicate key is stale"
         );
         mail.handle(data(json!({"action":"search_open","id":id})))?;
+        check_worker_count(&mut mail)?;
         assert!(mail.snapshot()?["partition_value"].is_null());
         assert_eq!(
             mail.archive()?.search_partition(id)?,

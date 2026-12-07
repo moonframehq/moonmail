@@ -33,7 +33,7 @@ fn add(
 }
 
 /// Poll background workers, async reader, and inspection thread, as ticks do, until `done`.
-fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
+pub(super) fn wait(mail: &mut Mail, mut done: impl FnMut(&Mail) -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done(mail)? {
         anyhow::ensure!(Instant::now() < deadline, "background work did not arrive");
@@ -70,7 +70,28 @@ fn clicks_leave_counts_correspondence_and_large_originals_to_threads() -> Result
     mail.initialize()?;
     mail.start_background();
 
+    mail.count_scope()?;
+    wait(&mut mail, |mail| {
+        Ok(mail
+            .sidebar_mailboxes()?
+            .iter()
+            .any(|folder| folder.id == inbox && folder.unread == 1)
+            && mail.counts_current())
+    })?;
+    let generation = mail.counts_generation;
     mail.select(small, true)?;
+    assert_eq!(
+        mail.counts_generation, generation,
+        "opening unread mail used the cache"
+    );
+    assert_eq!(mail.inbox_unread()?, 0);
+    assert_eq!(
+        mail.sidebar_mailboxes()?
+            .iter()
+            .find(|folder| folder.id == inbox)
+            .map(|folder| folder.unread),
+        Some(0)
+    );
     // Correspondence is read by the worker, not during the click.
     assert!(mail.related_page()?.is_none());
     wait(&mut mail, |mail| Ok(mail.related_page()?.is_some()))?;
@@ -83,6 +104,10 @@ fn clicks_leave_counts_correspondence_and_large_originals_to_threads() -> Result
     assert_eq!(mail.snapshot()?["scope_count"]["unread"], 0);
 
     mail.select(large, true)?;
+    assert_eq!(
+        mail.counts_generation, generation,
+        "reopening read mail kept the cache"
+    );
     assert!(mail.attachments.is_empty(), "files follow from the thread");
     assert_eq!(
         mail.snapshot()?["selected"]["summary"]["id"],
@@ -90,6 +115,34 @@ fn clicks_leave_counts_correspondence_and_large_originals_to_threads() -> Result
     );
     wait(&mut mail, |mail| Ok(!mail.attachments.is_empty()))?;
     assert!(serde_json::to_string(&mail.attachments)?.contains("big.txt"));
+    Ok(())
+}
+
+#[test]
+fn opening_unread_mail_removes_one_unthreaded_row_and_recounts_a_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let folder = archive.mailbox("you@example.com", "INBOX")?;
+    let first = add(&mut archive, dir.path(), folder, 1, "\r\nFirst")?;
+    add(&mut archive, dir.path(), folder, 2, "\r\nSecond")?;
+    add(&mut archive, dir.path(), folder, 3, "\r\nThird")?;
+    drop(archive);
+    let mut mail = Mail::new(dir.path().to_owned(), true);
+    mail.initialize()?;
+    while mail.index_pending()? {}
+    mail.start_background();
+    mail.query.filter = ViewFilter::Unread;
+    mail.refresh()?;
+    wait(&mut mail, |mail| Ok(mail.counts_current()))?;
+    let generation = mail.counts_generation;
+    mail.select(first, true)?;
+    assert_eq!(mail.counts_generation, generation);
+    let counts = mail.snapshot()?["scope_count"].clone();
+    assert_eq!(counts["total"], 1);
+    assert_eq!(counts["unread"], 1);
+    mail.set_search("Synthetic".to_owned(), None, true)?;
+    wait(&mut mail, |mail| Ok(mail.counts_current()))?;
+    assert_eq!(mail.snapshot()?["scope_count"]["total"], 3);
     Ok(())
 }
 

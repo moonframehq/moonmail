@@ -44,31 +44,45 @@ impl Archive {
                 scope.clauses.join(" AND ")
             )
         };
-        let unread_only = if query.unread_only {
-            "WHERE unread=1"
-        } else {
-            ""
-        };
+        // Count both figures in one pass up to the display cap. A larger
+        // scope can have unread messages beyond the first cap + 1 rows.
         let rows = if query.threaded {
-            format!(
-                "SELECT 1 FROM (SELECT MAX(unread) AS unread FROM matching GROUP BY account,thread_key) {unread_only}"
-            )
+            let filter = if query.unread_only {
+                "HAVING SUM(unread)>0"
+            } else {
+                ""
+            };
+            format!("SELECT SUM(unread) AS n FROM matching GROUP BY account,thread_key {filter}")
         } else {
-            format!("SELECT 1 FROM matching {unread_only}")
+            let filter = if query.unread_only {
+                "WHERE unread=1"
+            } else {
+                ""
+            };
+            format!("SELECT unread AS n FROM matching {filter}")
         };
-        let count = |rows: &str| -> Result<(u64, bool)> {
-            let sql = format!("WITH {matching} SELECT COUNT(*) FROM ({rows} LIMIT ?)");
-            let mut arguments = scope.arguments.clone();
-            arguments.push(Value::Integer(cap as i64 + 1));
-            let found = self
-                .connection
+        let sql =
+            format!("WITH {matching} SELECT COUNT(*),COALESCE(SUM(n),0) FROM ({rows} LIMIT ?)");
+        let mut args = scope.arguments;
+        args.push(Value::Integer(cap as i64 + 1));
+        let transaction = crate::archive::read_transaction(&self.connection)?;
+        let (found, mut unread_found) = transaction
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(&args), |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
+            })?;
+        if found > cap && unread_found <= cap {
+            let sql = format!(
+                "WITH {matching} SELECT COUNT(*) FROM (SELECT 1 FROM matching WHERE unread=1 LIMIT ?)"
+            );
+            unread_found = transaction
                 .prepare_cached(&sql)?
-                .query_row(params_from_iter(arguments), |row| row.get::<_, i64>(0))?
+                .query_row(params_from_iter(&args), |row| row.get::<_, i64>(0))?
                 as u64;
-            Ok((found.min(cap), found > cap))
-        };
-        let (total, total_more) = count(&rows)?;
-        let (unread, unread_more) = count("SELECT 1 FROM matching WHERE unread=1")?;
+        }
+        transaction.commit()?;
+        let (total, total_more) = (found.min(cap), found > cap);
+        let (unread, unread_more) = (unread_found.min(cap), unread_found > cap);
         Ok(ScopeCount {
             total,
             total_more,

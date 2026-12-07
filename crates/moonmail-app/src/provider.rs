@@ -913,6 +913,15 @@ impl Mail {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        if self.refresh_page()? {
+            return Ok(());
+        }
+        self.count_scope()
+    }
+
+    /// Refresh the current list page. Returns `true` when an async search or
+    /// saved-search change already scheduled `count_scope()`.
+    fn refresh_page(&mut self) -> Result<bool> {
         if let Some(id) = self.active_saved_search {
             let resolved = match self.archive()?.resolve_search(id) {
                 Ok(resolved) => Some(resolved),
@@ -945,7 +954,7 @@ impl Mail {
                     self.active_saved_search = Some(id);
                     self.partition_selection = partition;
                     self.partition_panel = panel;
-                    return result;
+                    return result.map(|()| true);
                 }
             }
         }
@@ -963,7 +972,8 @@ impl Mail {
             self.query.search_matches = true;
             let key = (self.search.clone(), self.saved_predicate.clone());
             if self.background.is_some() && self.prepared_search.as_ref() != Some(&key) {
-                return self.dispatch_async_search(predicate, false);
+                self.dispatch_async_search(predicate, false)?;
+                return Ok(true);
             }
             if let Some(worker) = &self.background {
                 self.search_generation = self.search_generation.wrapping_add(1);
@@ -975,11 +985,15 @@ impl Mail {
         self.page_generation = self.page_generation.wrapping_add(1);
         self.page = fetch_page(self.archive()?, &self.query, self.page_size)?;
         crate::perf::reader("refresh.page", start);
+        if self.query.search_matches && self.background.is_some() {
+            let scope = self.archive()?.count(&self.query, mailboxes::COUNT_CAP)?;
+            self.apply_search_scope(self.search_generation, scope);
+        }
         self.mark_list_dirty();
         self.expanded
             .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
         self.request_related();
-        self.count_scope()
+        Ok(false)
     }
 
     /// Re-reads the main list after a write from elsewhere (sync, Maildir,
@@ -1143,7 +1157,7 @@ impl Mail {
                             self.page = page;
                             self.mark_list_dirty();
                             self.scroll_to_edge();
-                            self.apply_search_scope(scope);
+                            self.apply_search_scope(generation, scope);
                             self.expanded
                                 .retain(|id, _| self.page.rows.iter().any(|row| row.id == *id));
                             if !self.expanded.is_empty() || self.partition_panel {
@@ -1305,19 +1319,16 @@ impl Mail {
         laps: &mut crate::perf::Laps,
     ) -> Result<()> {
         let mut was_unread = false;
-        if self.preferences.mark_read && !self.archive()?.has_pending_move(id)? {
-            was_unread = self
-                .archive()?
-                .live_summary(id)?
-                .is_some_and(|summary| summary.unread);
-            if was_unread {
-                self.write_high("select_mark_read", move |archive| {
-                    archive.set_flag(id, "seen", true)
-                })?;
-                self.flush_messages(&[id])?;
-                // Shown at once; the background recount confirms it.
-                self.counted_read(id);
-            }
+        let mut recount = false;
+        if self.preferences.mark_read
+            && self.archive()?.has_unread(id)?
+            && !self.archive()?.has_pending_move(id)?
+            && let Some(change) =
+                self.write_high("select_mark_read", move |archive| archive.mark_opened(id))?
+        {
+            was_unread = true;
+            recount = !self.counted_read(id, &change);
+            self.flush_messages(&[id])?;
         }
         laps.lap("mark read");
         if self.reader_worker.is_some() {
@@ -1379,8 +1390,20 @@ impl Mail {
                     }
                     self.anchor = Some(id);
                 }
-                if was_unread && (self.query.filter == ViewFilter::Unread || self.query.threaded) {
-                    return self.refresh();
+                let unread_list = self.query.unread_only || self.query.filter == ViewFilter::Unread;
+                if was_unread && self.query.search_matches {
+                    let predicate = match &self.saved_predicate {
+                        Some(predicate) => predicate.clone(),
+                        None => moonmail_search::parse_query(&self.search)?,
+                    };
+                    return self.dispatch_async_search(predicate, false);
+                }
+                if was_unread && (unread_list || self.query.threaded) {
+                    let counted = self.refresh_page()?;
+                    if recount && !counted {
+                        self.count_scope()?;
+                    }
+                    return Ok(());
                 }
                 if was_unread {
                     if let Some(row) = self.page.rows.iter_mut().find(|row| row.id == id) {
@@ -1388,7 +1411,10 @@ impl Mail {
                         self.mark_list_dirty();
                     }
                     self.request_related();
-                    return self.count_scope();
+                    if recount {
+                        self.count_scope()?;
+                    }
+                    return Ok(());
                 }
                 self.request_related();
                 return Ok(());
@@ -1440,7 +1466,18 @@ impl Mail {
             }
             self.anchor = Some(id);
         }
-        self.refresh()
+        if was_unread && self.query.search_matches && self.background.is_some() {
+            let predicate = match &self.saved_predicate {
+                Some(predicate) => predicate.clone(),
+                None => moonmail_search::parse_query(&self.search)?,
+            };
+            return self.dispatch_async_search(predicate, false);
+        }
+        let counted = self.refresh_page()?;
+        if recount && !counted {
+            self.count_scope()?;
+        }
+        Ok(())
     }
 
     fn clear_reader(&mut self) {

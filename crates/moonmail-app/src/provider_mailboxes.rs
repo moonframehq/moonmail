@@ -24,6 +24,8 @@ pub(super) struct Boxes {
     folders: Option<Vec<moonmail_core::Mailbox>>,
     counts_applied: u64,
     folders_applied: u64,
+    search_applied: u64,
+    ready: bool,
     smart: Vec<(i64, ScopeCount)>,
     smart_at: Option<Instant>,
     lists: Vec<MailingList>,
@@ -36,30 +38,45 @@ pub(super) struct Boxes {
     inbox_unread_counted: Option<u64>,
 }
 
+#[cfg(test)]
+impl Mail {
+    pub(super) fn counts_current(&self) -> bool {
+        self.boxes.ready
+            && self.boxes.counts_applied == self.counts_generation
+            && (!self.query.search_matches || self.boxes.search_applied == self.search_generation)
+    }
+}
+
 impl Mail {
     fn count_scope_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
-        format!(
-            "{:?}-{:?}-{}-{:?}-{}-{}-{}-{}-{:?}-{:?}",
+        // Key the reply by the inputs that determine its counts. Saved-search
+        // and partition actions prepare their resolved predicate before the UI
+        // records which saved search or bucket is open.
+        (
             self.query.mailbox,
-            self.query.account,
+            &self.query.account,
             self.query.unified_inbox,
             self.query.filter,
             self.query.threaded,
             self.query.unread_only,
-            self.query.search_matches,
-            self.search,
-            self.active_saved_search,
-            self.partition_selection,
+            &self.query.ids,
+            self.query.thread,
+            self.preferences.badges.menu_bar,
         )
-        .hash(&mut hasher);
+            .hash(&mut hasher);
+        self.query.search_matches.hash(&mut hasher);
+        if self.query.search_matches {
+            self.search.hash(&mut hasher);
+            self.saved_predicate.hash(&mut hasher);
+        }
         hasher.finish()
     }
-
     /// Recount the list scope. Called after every page refresh, so the header
     /// and the list can never describe different scopes.
     pub(super) fn count_scope(&mut self) -> Result<()> {
+        self.boxes.ready = false;
         if let Some(worker) = &self.background {
             // Counting scans the whole scope; the worker does it so a click
             // never waits. The header keeps its figures until the reply.
@@ -78,8 +95,13 @@ impl Mail {
         }
         let start = Instant::now();
         let archive = self.archive()?;
-        let scope = archive.count(&self.query, COUNT_CAP)?;
-        let all = archive.count(&MailQuery::default(), COUNT_CAP)?;
+        let all_query = MailQuery::default();
+        let all = archive.count(&all_query, COUNT_CAP)?;
+        let scope = if self.query == all_query {
+            all
+        } else {
+            archive.count(&self.query, COUNT_CAP)?
+        };
         let flagged = if self.preferences.badges.menu_bar {
             archive.count(
                 &MailQuery {
@@ -91,6 +113,7 @@ impl Mail {
         } else {
             ScopeCount::default()
         };
+        self.boxes.ready = true;
         self.boxes.scope = scope;
         self.boxes.all = all;
         self.boxes.flagged = flagged;
@@ -117,6 +140,7 @@ impl Mail {
                     != (self.boxes.scope, self.boxes.all, self.boxes.flagged)
                     || self.boxes.inbox_unread_counted != Some(counts.inbox_unread);
                 self.boxes.inbox_unread_counted = Some(counts.inbox_unread);
+                self.boxes.ready = generation == self.counts_generation;
                 self.boxes.scope = next_scope;
                 self.boxes.all = counts.all;
                 self.boxes.flagged = counts.flagged;
@@ -129,8 +153,9 @@ impl Mail {
         }
     }
 
-    pub(super) fn apply_search_scope(&mut self, scope: ScopeCount) {
+    pub(super) fn apply_search_scope(&mut self, generation: u64, scope: ScopeCount) {
         self.boxes.scope = scope;
+        self.boxes.search_applied = generation;
     }
 
     /// Take newer sidebar folder counts from the worker; folder counts do not
@@ -167,19 +192,50 @@ impl Mail {
     }
 
     /// An unread message was just read: show it in the counts at once.
-    pub(super) fn counted_read(&mut self, id: MessageId) {
+    pub(super) fn counted_read(
+        &mut self,
+        id: MessageId,
+        change: &moonmail_store::ReadChange,
+    ) -> bool {
         // Supersede any in-flight count requested before this local read so it
         // cannot briefly restore the old unread figure before the recount lands.
         self.boxes.counts_applied = self.counts_generation;
-        let decrement = |count: &mut ScopeCount| {
-            if !count.unread_more {
-                count.unread = count.unread.saturating_sub(1);
+        self.boxes.folders_applied = self.counts_generation;
+        if let Some(folders) = &mut self.boxes.folders {
+            for (id, count) in &change.folders {
+                if let Some(folder) = folders.iter_mut().find(|folder| folder.id == *id) {
+                    folder.unread = folder.unread.saturating_sub(*count);
+                }
             }
-        };
-        decrement(&mut self.boxes.all);
-        if self.page.rows.iter().any(|row| row.id == id) {
-            decrement(&mut self.boxes.scope);
         }
+        if change.inbox
+            && let Some(value) = &mut self.boxes.inbox_unread_counted
+        {
+            *value = value.saturating_sub(1);
+        }
+        let visible = self.page.rows.iter().any(|row| row.id == id);
+        let in_scope = visible && (!self.query.unified_inbox || change.inbox);
+        if change.all && !self.boxes.all.unread_more {
+            self.boxes.all.unread = self.boxes.all.unread.saturating_sub(1);
+        }
+        if in_scope && !self.boxes.scope.unread_more {
+            self.boxes.scope.unread = self.boxes.scope.unread.saturating_sub(1);
+        }
+        let unread_list = self.query.unread_only || self.query.filter == ViewFilter::Unread;
+        let removes_row =
+            unread_list && in_scope && !self.query.threaded && !self.query.search_matches;
+        if removes_row && !self.boxes.scope.total_more {
+            self.boxes.scope.total = self.boxes.scope.total.saturating_sub(1);
+        }
+        // Capped values can cross their display boundary. An unread thread
+        // can remain visible through another member; searches can change membership.
+        self.boxes.ready
+            && (self.background.is_none() || self.boxes.folders.is_some())
+            && visible
+            && !self.query.search_matches
+            && (!unread_list || (removes_row && !self.boxes.scope.total_more))
+            && !self.boxes.all.unread_more
+            && !self.boxes.scope.unread_more
     }
 
     /// The worker recorded another List-Id batch; reload an open Lists view.
@@ -795,10 +851,11 @@ mod tests {
                     unread_more: false,
                 },
                 flagged: ScopeCount::default(),
-                inbox_unread: 0,
+                inbox_unread: 1,
             }),
         ));
         assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
+        assert!(!mail.boxes.ready, "newer generation is still pending");
         // An older generation is ignored.
         assert!(!mail.apply_counts(
             4,
@@ -837,7 +894,7 @@ mod tests {
                 }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
-                inbox_unread: 0,
+                inbox_unread: 1,
             }),
         ));
         Ok(())
