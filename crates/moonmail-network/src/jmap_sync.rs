@@ -145,6 +145,7 @@ impl Client {
             Some(access) => {
                 if store.reader().mail_edits_pending(account)? {
                     self.flush_edits(access, account, store, &stop)?;
+                    self.flush_deletions(access, account, store, &stop)?;
                 }
             },
         }

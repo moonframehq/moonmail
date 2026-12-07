@@ -53,7 +53,9 @@ impl Default for Config {
             max_bytes: MAX_BYTES,
             max_message_bytes: MAX_MESSAGE,
             disable_idle: false,
-            io_timeout: Duration::from_secs(10),
+            // Match the client connection budget. On macOS the first TLS
+            // handshake can wait for the system trust service under load.
+            io_timeout: Duration::from_secs(30),
             seed_corpus: 0,
         }
     }

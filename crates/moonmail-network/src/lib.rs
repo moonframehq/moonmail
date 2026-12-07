@@ -25,6 +25,7 @@ mod imap_tls;
 mod incoming;
 pub mod jmap;
 mod jmap_endpoint;
+mod jmap_expunge;
 mod jmap_push;
 mod jmap_submission;
 mod jmap_sync;

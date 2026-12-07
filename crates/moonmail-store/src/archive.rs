@@ -8,7 +8,7 @@ use {
 };
 
 /// Current `archive.sqlite3` schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
 
 /// Result of a SQLite `PRAGMA wal_checkpoint(...)` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -240,7 +240,15 @@ impl Archive {
         if version < 26 {
             transaction.execute_batch(include_str!("msgvault.sql"))?;
         }
-        if version < 27 {
+        // Early JMAP builds used version 27 for the deletion journal before
+        // the released version 27 introduced msgvault backfill.
+        let has_jmap_expunge: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('expunge_operations') WHERE name='remote_folder')",
+            [],
+            |row| row.get(0),
+        )?;
+        let jmap_v27 = version == 27 && has_jmap_expunge;
+        if version < 27 || jmap_v27 {
             // -1: newest-first import not started; 0: complete; otherwise the
             // lowest msgvault ID mirrored. Rows mirrored oldest-first are complete.
             let has_backfill: bool = transaction.query_row(
@@ -264,9 +272,19 @@ impl Archive {
         if version < 30 {
             transaction.execute_batch(include_str!("requests.sql"))?;
         }
-        if version < 31 {
-            transaction.execute_batch("CREATE TABLE IF NOT EXISTS rule_destinations(rule_id INTEGER PRIMARY KEY REFERENCES keyword_rules(id) ON DELETE CASCADE, destination INTEGER NOT NULL REFERENCES mailboxes(id));
-                UPDATE projection SET cursor=0 WHERE name='search'; PRAGMA user_version=31;")?;
+        if version < 31 || (version == 31 && has_jmap_expunge) {
+            let has_rule_destinations: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rule_destinations')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_rule_destinations {
+                transaction.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS rule_destinations(rule_id INTEGER PRIMARY KEY REFERENCES keyword_rules(id) ON DELETE CASCADE, destination INTEGER NOT NULL REFERENCES mailboxes(id));
+                     UPDATE projection SET cursor=0 WHERE name='search';",
+                )?;
+            }
+            transaction.execute_batch("PRAGMA user_version=31;")?;
         }
         if version < 32 {
             // Idempotent: a replayed upgrade may find the column already present.
@@ -306,33 +324,35 @@ impl Archive {
                     "ALTER TABLE projection ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
-            transaction.execute_batch(
-                "DROP TRIGGER IF EXISTS draft_cleanup;
-                 DROP TRIGGER IF EXISTS draft_account_change;
-                 CREATE TABLE expunge_operations_v35 (
-                     id INTEGER PRIMARY KEY, account TEXT NOT NULL, mailbox TEXT NOT NULL,
-                     epoch INTEGER NOT NULL CHECK(epoch>0), uid INTEGER NOT NULL CHECK(uid>0),
-                     draft_id TEXT,
-                     state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','unknown','done','unsupported','stale','dismissed'))
-                 );
-                 INSERT INTO expunge_operations_v35(id,account,mailbox,epoch,uid,draft_id,state)
-                 SELECT id,account,mailbox,epoch,uid,draft_id,state FROM expunge_operations;
-                 DROP TABLE expunge_operations;
-                 ALTER TABLE expunge_operations_v35 RENAME TO expunge_operations;
-                 CREATE UNIQUE INDEX expunge_active ON expunge_operations(account,mailbox,epoch,uid) WHERE state IN ('queued','unknown');
-                 CREATE INDEX expunge_queue ON expunge_operations(account,state,id);
-                 CREATE TRIGGER draft_cleanup BEFORE DELETE ON drafts WHEN OLD.remote_uid IS NOT NULL BEGIN
-                     INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
-                     VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
-                 END;
-                 CREATE TRIGGER draft_account_change AFTER UPDATE OF account ON drafts
-                 WHEN NEW.account<>OLD.account AND OLD.remote_uid IS NOT NULL BEGIN
-                     INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
-                     VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
-                     UPDATE drafts SET remote_mailbox=NULL,remote_epoch=NULL,remote_uid=NULL,remote_synced_at=NULL,pending_remote_delete=1 WHERE id=NEW.id;
-                 END;
-                 PRAGMA user_version=35;",
-            )?;
+            if !has_jmap_expunge {
+                transaction.execute_batch(
+                    "DROP TRIGGER IF EXISTS draft_cleanup;
+                     DROP TRIGGER IF EXISTS draft_account_change;
+                     CREATE TABLE expunge_operations_v35 (
+                         id INTEGER PRIMARY KEY, account TEXT NOT NULL, mailbox TEXT NOT NULL,
+                         epoch INTEGER NOT NULL CHECK(epoch>0), uid INTEGER NOT NULL CHECK(uid>0),
+                         draft_id TEXT,
+                         state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','unknown','done','unsupported','stale','dismissed'))
+                     );
+                     INSERT INTO expunge_operations_v35(id,account,mailbox,epoch,uid,draft_id,state)
+                     SELECT id,account,mailbox,epoch,uid,draft_id,state FROM expunge_operations;
+                     DROP TABLE expunge_operations;
+                     ALTER TABLE expunge_operations_v35 RENAME TO expunge_operations;
+                     CREATE UNIQUE INDEX expunge_active ON expunge_operations(account,mailbox,epoch,uid) WHERE state IN ('queued','unknown');
+                     CREATE INDEX expunge_queue ON expunge_operations(account,state,id);
+                     CREATE TRIGGER draft_cleanup BEFORE DELETE ON drafts WHEN OLD.remote_uid IS NOT NULL BEGIN
+                         INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
+                         VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
+                     END;
+                     CREATE TRIGGER draft_account_change AFTER UPDATE OF account ON drafts
+                     WHEN NEW.account<>OLD.account AND OLD.remote_uid IS NOT NULL BEGIN
+                         INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid,draft_id)
+                         VALUES(OLD.account,OLD.remote_mailbox,OLD.remote_epoch,OLD.remote_uid,OLD.id);
+                         UPDATE drafts SET remote_mailbox=NULL,remote_epoch=NULL,remote_uid=NULL,remote_synced_at=NULL,pending_remote_delete=1 WHERE id=NEW.id;
+                     END;",
+                )?;
+            }
+            transaction.execute_batch("PRAGMA user_version=35;")?;
         }
         if version < 36 {
             let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('drafts') WHERE name='protection_json')", [], |row| row.get(0))?;
@@ -371,6 +391,15 @@ impl Archive {
         if version < 39 {
             // The read-only dry-run log.
             transaction.execute_batch(include_str!("dry_run.sql"))?;
+        }
+        if version < 40 {
+            if !has_jmap_expunge {
+                transaction.execute_batch(
+                    "ALTER TABLE expunge_operations ADD COLUMN remote_folder TEXT;
+                     ALTER TABLE expunge_operations ADD COLUMN confirmed_role TEXT;",
+                )?;
+            }
+            transaction.execute_batch(include_str!("jmap_expunge.sql"))?;
         }
         // Additive tables without a schema version of their own.
         transaction.execute_batch(include_str!("mute.sql"))?;

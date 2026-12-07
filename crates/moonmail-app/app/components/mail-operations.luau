@@ -252,9 +252,9 @@ local function collect_operations(mail)
 		if is_draft and st ~= "done" and st ~= "dismissed" then
 			table.insert(actions, { label = "I checked Drafts for this copy — retry", msg = { action = "retry_draft_upload", message_id = item.message_id }, to = "provider:mail", warn = true, disabled = mail.busy })
 		elseif item.kind == "Delete" and st == "stale" then
-			table.insert(actions, { label = "Dismiss changed UIDVALIDITY", msg = { action = "expunge_dismiss", id = item.id }, to = "provider:mail", warn = true })
+			table.insert(actions, { label = if (item.epoch or 0) == 0 then "Dismiss changed target" else "Dismiss changed UIDVALIDITY", msg = { action = "expunge_dismiss", id = item.id }, to = "provider:mail", warn = true })
 		elseif item.kind == "Delete" and (st == "unknown" or st == "unsupported") then
-			table.insert(actions, { label = "Retry verified UID", msg = { action = "expunge_retry", id = item.id }, to = "provider:mail", warn = true })
+			table.insert(actions, { label = if (item.epoch or 0) == 0 then "Retry deletion" else "Retry verified UID", msg = { action = "expunge_retry", id = item.id }, to = "provider:mail", warn = true })
 		end
 		table.insert(rows, {
 			key = "remote:" .. (item.kind or "") .. ":" .. tostring(item.id),

@@ -97,6 +97,21 @@ impl LiveAccount {
         Self::start_with_optional_writer(root, account, minutes, Some(writer), connect)
     }
 
+    /// The account worker owns discovery, push subscription and durable synchronization.
+    pub fn start_jmap_with(
+        root: PathBuf,
+        email: String,
+        minutes: u16,
+        connect: impl Fn() -> Result<crate::jmap::Client> + Send + 'static,
+    ) -> Result<Self> {
+        let manual = minutes == 0;
+        Self::spawn(minutes, manual, move |owner| {
+            owner.run_loop(manual, |failures| {
+                owner.connected_jmap_with(&root, &email, None, &connect, failures)
+            });
+        })
+    }
+
     fn start_with_optional_writer(
         root: PathBuf,
         account: Account,
@@ -104,15 +119,30 @@ impl LiveAccount {
         writer: Option<ArchiveWriterHandle>,
         connect: impl Fn(&Account) -> Result<RustImap> + Send + 'static,
     ) -> Result<Self> {
+        let manual = crate::mailbox_schedule::wait(&account, minutes).is_none();
+        Self::spawn(minutes, manual, move |owner| {
+            let mut refreshes = crate::mailbox_schedule::Refreshes::default();
+            owner.run_loop(manual, |failures| {
+                owner.connected(
+                    &root,
+                    &account,
+                    writer.clone(),
+                    &connect,
+                    failures,
+                    &mut refreshes,
+                )
+            });
+        })
+    }
+
+    fn spawn(
+        minutes: u16,
+        manual: bool,
+        run: impl FnOnce(Arc<Control>) + Send + 'static,
+    ) -> Result<Self> {
         let (events, receiver) = mpsc::channel();
         let control = Arc::new(Control {
-            command: Arc::new(AtomicU8::new(
-                if crate::mailbox_schedule::wait(&account, minutes).is_none() {
-                    NONE
-                } else {
-                    SYNC
-                },
-            )),
+            command: Arc::new(AtomicU8::new(if manual { NONE } else { SYNC })),
             minutes: AtomicU16::new(minutes),
             requested: AtomicBool::new(false),
             focused: Mutex::new(None),
@@ -122,7 +152,7 @@ impl LiveAccount {
         let owner = control.clone();
         let worker = thread::Builder::new()
             .name("moonmail-account".into())
-            .spawn(move || owner.run(&root, &account, writer, connect))?;
+            .spawn(move || run(owner))?;
         Ok(Self {
             control,
             events: receiver,
@@ -238,21 +268,14 @@ impl Control {
     fn emit(&self, status: LiveStatus) {
         let _ = self.events.send(status);
     }
-    fn run(
-        &self,
-        root: &Path,
-        account: &Account,
-        writer: Option<ArchiveWriterHandle>,
-        connect: impl Fn(&Account) -> Result<RustImap>,
-    ) {
-        if crate::mailbox_schedule::wait(account, self.minutes.load(Ordering::Acquire)).is_none() {
+    fn run_loop(&self, manual: bool, mut connected: impl FnMut(&mut u32) -> Result<()>) {
+        if manual {
             self.emit(LiveStatus::Manual);
             while self.command() == NONE {
                 thread::park();
             }
         }
         let mut failures = 0u32;
-        let mut refreshes = crate::mailbox_schedule::Refreshes::default();
         loop {
             match self.command() {
                 STOP => return,
@@ -266,14 +289,7 @@ impl Control {
                 SYNC => failures = 0,
                 _ => {},
             }
-            if let Err(error) = self.connected(
-                root,
-                account,
-                writer.clone(),
-                &connect,
-                &mut failures,
-                &mut refreshes,
-            ) {
+            if let Err(error) = connected(&mut failures) {
                 if self.command() >= PAUSE {
                     continue;
                 }
@@ -300,15 +316,24 @@ impl Control {
         }
     }
 
-    fn connected_jmap(
+    fn connected_jmap_with(
         &self,
         root: &Path,
-        account: &Account,
+        email: &str,
         writer: Option<ArchiveWriterHandle>,
+        connect: &impl Fn() -> Result<crate::jmap::Client>,
         failures: &mut u32,
     ) -> Result<()> {
-        let secret = Auth::new(Keychain).credentials_for(account)?;
-        let mut client = Arc::new(crate::jmap::Client::connect(account, &secret)?);
+        if self
+            .command
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < PAUSE).then_some(NONE)
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        let mut client = Arc::new(connect()?);
         let mut refreshed = false;
         let mut store = SyncStore::open(root, writer)?;
         let blobs = moonmail_store::FileBlobs::new(root);
@@ -325,7 +350,7 @@ impl Control {
             }
             self.emit(LiveStatus::Syncing);
             let result = client.sync_store(
-                &account.email,
+                email,
                 &mut store,
                 &blobs,
                 |_| {},
@@ -338,8 +363,7 @@ impl Control {
                 )
             {
                 watcher = None;
-                let secret = Auth::new(Keychain).credentials_for(account)?;
-                client = Arc::new(crate::jmap::Client::connect(account, &secret)?);
+                client = Arc::new(connect()?);
                 refreshed = true;
                 continue;
             }
@@ -400,7 +424,16 @@ impl Control {
         self.emit(LiveStatus::Syncing);
         let mut first = true;
         if account.transport == crate::Transport::Jmap {
-            return self.connected_jmap(root, account, writer, failures);
+            return self.connected_jmap_with(
+                root,
+                &account.email,
+                writer,
+                &|| {
+                    let secret = Auth::new(Keychain).credentials_for(account)?;
+                    crate::jmap::Client::connect(account, &secret)
+                },
+                failures,
+            );
         }
         let mut imap = connect(account)?;
         let idle = imap.has_capability("IDLE")?;

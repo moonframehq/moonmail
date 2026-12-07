@@ -1374,7 +1374,7 @@ return mod {
 			reader = ui.column { class = "form", grow = true,
 				ui.text { "Confirm permanent deletion", class = "title" },
 				ui.text { if item.message then "Permanently delete “" .. item.subject .. "” from " .. item.name .. "?" else "Permanently delete all messages from the last synced inventory of " .. item.name .. "?" },
-				ui.text { item.account .. " · This removes the server copies and cannot be undone." },
+				ui.text { item.account .. (if item.epoch == 0 then " · Messages filed elsewhere stay in those folders. Messages filed only here are deleted permanently." else " · This removes the server copies and cannot be undone.") },
 				ui.row { lbtn(layout, { label = "Cancel", variant = "ghost", compact = false, msg = "organize" }), lbtn(layout, { label = "Confirm permanent deletion", variant = "danger", icon = "trash-2", compact = false, msg = { confirm_expunge = true } }) },
 			}
 		elseif state.pane == "organize" then

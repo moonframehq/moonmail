@@ -313,9 +313,13 @@ impl Archive {
                 key: format!("delete:{id}"),
                 kind: "delete",
                 action: format!("Delete permanently from {mailbox}"),
-                command: format!(
-                    "UID STORE {uid} +FLAGS.SILENT (\\Deleted); UID EXPUNGE {uid} in {mailbox}"
-                ),
+                command: if epoch == 0 {
+                    format!("Email/set destroy in {mailbox}")
+                } else {
+                    format!(
+                        "UID STORE {uid} +FLAGS.SILENT (\\Deleted); UID EXPUNGE {uid} in {mailbox}"
+                    )
+                },
                 target: self.uid_subject(account, &mailbox, epoch, uid)?,
             });
         }
