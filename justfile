@@ -7,6 +7,16 @@ default:
 run *args:
     scripts/run-gui.sh {{args}}
 
+# A read-only build for prototyping: it syncs, but never sends, flags, moves,
+# deletes or uploads anything, never changes calendars, and keeps its own
+# archive in ~/Library/Application Support/moonmail-read-only (seeded once with
+# your account settings, never mail). See "Read-only builds" in docs/guide.md.
+run-read-only *args:
+    MOONMAIL_FEATURES=read-only scripts/run-gui.sh {{args}}
+
+build-read-only:
+    cargo build --locked -p moonmail-app --release --features read-only
+
 # `just run` with account and Keychain debug logs in target/moonmail-debug.log.
 debug *args:
     RUST_LOG=error,moonframe=info,moonmail=debug MOONMAIL_RUN_LOG=target/moonmail-debug.log scripts/run-gui.sh {{args}}
@@ -17,7 +27,9 @@ demo:
 build:
     cargo build --locked -p moonmail-app --release
 
-# Build a locally signed macOS app, optionally including a Google desktop client.
+# Build a locally signed macOS app, including the Google desktop OAuth client
+# when passed explicitly, via MOONMAIL_GOOGLE_CLIENT_JSON, or from Unix pass
+# (`moonmail/google-desktop-client`).
 # `identity` names a code-signing identity (see `security find-identity -p codesigning`).
 # The default ad-hoc signature changes with every build, and the Keychain then
 # asks before each new build reads credentials an earlier build saved.
@@ -26,16 +38,26 @@ bundle google_client="" identity="-":
     set -euo pipefail
     client={{quote(google_client)}}
     identity={{quote(identity)}}
+    tmp_client=""
+    trap '[[ -n "$tmp_client" ]] && rm -f "$tmp_client"' EXIT
     if [[ $(uname -s) != Darwin ]]; then echo "This recipe builds a macOS app" >&2; exit 1; fi
+    if [[ -z "$client" && -n "${MOONMAIL_GOOGLE_CLIENT_JSON:-}" ]]; then
+        client="$MOONMAIL_GOOGLE_CLIENT_JSON"
+    fi
+    if [[ -z "$client" ]] && command -v pass >/dev/null 2>&1 && pass show moonmail/google-desktop-client >/dev/null 2>&1; then
+        tmp_client=$(mktemp)
+        chmod 600 "$tmp_client"
+        pass show moonmail/google-desktop-client > "$tmp_client"
+        client="$tmp_client"
+    fi
     if [[ -n "$client" && ! -f "$client" ]]; then echo "Google desktop client file missing" >&2; exit 1; fi
     cargo run --locked --release -p moonmail-app -- bundle target/bundle
     app=target/bundle/Moonmail.app
+    plutil -replace NSAppleEventsUsageDescription -string "Moonmail uses SpamSieve to filter incoming mail and train on your Junk and Not Junk corrections." "$app/Contents/Info.plist"
     if [[ -n "$client" ]]; then
         install -m 0644 -- "$client" "$app/Contents/Resources/google-desktop-client.json"
     fi
-    if [[ -n "$client" || "$identity" != "-" ]]; then
-        codesign --force --deep --sign "$identity" "$app"
-    fi
+    codesign --force --deep --sign "$identity" "$app"
     codesign --verify --strict --deep "$app"
 
 check:
@@ -101,6 +123,8 @@ format-check:
 ci: format-check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace
+    cargo clippy --locked -p moonmail-app --all-targets --features read-only -- -D warnings
+    cargo test --locked -p moonmail-network -p moonmail-calendar --lib --features read-only
 
 bench *args:
     cargo bench --locked -p moonmail-bench --bench backends -- {{args}}
@@ -113,6 +137,14 @@ bench-reader:
 
 bench-check:
     cargo bench --locked -p moonmail-bench --bench backends -- --test
+
+# Loopback CalDAV fixture with two synthetic accounts and an ephemeral default port.
+test-caldav port="0":
+    python3 fixtures/caldav/server.py {{quote(port)}}
+
+# Offline Work IQ protocol and snapshot replacement tests.
+test-workiq:
+    uv run --no-project --with 'mcp>=1.25,<2' --with 'icalendar>=6,<8' --with azure-identity --with babel --with tzdata python -B scripts/test_workiq_calendar.py
 
 # Native daemon; fixed local ports unless --ephemeral-ports is supplied.
 test-maild *args:
@@ -128,6 +160,14 @@ test-mail-image:
 
 test-mail-docker: test-mail-image
     python3 scripts/test_maild_docker.py
+
+# Disposable keys only. S/MIME requires macOS and OpenSSL.
+test-crypto:
+    cargo test --locked -p moonmail-crypto
+
+# Native Apple CMS decryption in a dedicated macOS VM.
+test-smime-vm:
+    scripts/test-smime-vm.sh
 
 # Disposable Stalwart with two synthetic OAuth accounts on loopback.
 test-stalwart:

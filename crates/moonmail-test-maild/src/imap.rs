@@ -30,6 +30,7 @@ struct Session {
     account: Option<String>,
     selected: Option<String>,
     readonly: bool,
+    observed_modseq: u64,
     observed: BTreeMap<u32, BTreeSet<String>>,
 }
 
@@ -38,7 +39,7 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
     let mut session = Session::default();
     let mut malformed = 0;
     loop {
-        let command = match command(wire)? {
+        let command = match command(wire, shared.limits.max_message_bytes)? {
             Ok(command) => command,
             // A syntax error is answered, not fatal (RFC 3501 7.1.5). Bound how
             // many a single session may send.
@@ -55,10 +56,12 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
         let tag = command.tag.as_ref();
         match &command.body {
             CommandBody::Capability => {
-                wire.send(if wire.encrypted {
-                    "* CAPABILITY IMAP4rev1 UIDPLUS MOVE CONDSTORE IDLE ID NAMESPACE UNSELECT\r\n"
-                } else {
+                wire.send(if !wire.encrypted {
                     "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED ID\r\n"
+                } else if shared.disable_idle {
+                    "* CAPABILITY IMAP4rev1 UIDPLUS MOVE CONDSTORE ID NAMESPACE UNSELECT\r\n"
+                } else {
+                    "* CAPABILITY IMAP4rev1 UIDPLUS MOVE CONDSTORE IDLE ID NAMESPACE UNSELECT\r\n"
                 })?;
                 wire.send(format!("{tag} OK capabilities\r\n"))?;
             },
@@ -91,15 +94,68 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                 wire.send(format!("{tag} NO TLS and login required\r\n"))?
             },
             CommandBody::Idle if session.selected.is_some() => {
-                idle(wire, shared, &mut session, tag)?;
+                if shared.disable_idle {
+                    wire.send(format!("{tag} NO IDLE disabled\r\n"))?;
+                } else {
+                    idle(wire, shared, &mut session, tag)?;
+                }
             },
-            _ => match execute(&command, &mut session, shared) {
+            _ => match note_and_execute(&command, &mut session, shared) {
                 Ok(response) => wire.send(response)?,
                 Err(Error::Invalid(reason)) => wire.send(format!("{tag} NO {reason}\r\n"))?,
                 Err(error) => return Err(error),
             },
         }
     }
+}
+
+/// Run `command`, first noting it on the tripwire if it could change mail.
+fn note_and_execute(
+    command: &Command<'_>,
+    session: &mut Session,
+    shared: &Shared,
+) -> Result<Vec<u8>> {
+    use imap_codec::imap_types::fetch::{MacroOrMessageDataItemNames, MessageDataItemName};
+    // A body FETCH without PEEK marks the message read on the server.
+    let marks_read = matches!(
+        &command.body,
+        CommandBody::Fetch {
+            macro_or_item_names: MacroOrMessageDataItemNames::MessageDataItemNames(items),
+            ..
+        } if items.iter().any(|item| matches!(
+            item,
+            MessageDataItemName::BodyExt { peek: false, .. }
+                | MessageDataItemName::Binary { peek: false, .. }
+                | MessageDataItemName::Rfc822
+                | MessageDataItemName::Rfc822Text
+        ))
+    );
+    let name = if marks_read {
+        "FETCH (marks read)"
+    } else {
+        command.body.name()
+    };
+    if (marks_read
+        || matches!(
+            name,
+            "SELECT"
+                | "APPEND"
+                | "STORE"
+                | "COPY"
+                | "MOVE"
+                | "EXPUNGE"
+                | "CLOSE"
+                | "CREATE"
+                | "DELETE"
+                | "RENAME"
+                | "SUBSCRIBE"
+                | "UNSUBSCRIBE"
+        ))
+        && let Some(account) = &session.account
+    {
+        shared.record_change(account, name);
+    }
+    execute(command, session, shared)
 }
 
 fn idle(wire: &mut Wire, shared: &Shared, session: &mut Session, tag: &str) -> Result {
@@ -117,33 +173,44 @@ fn idle(wire: &mut Wire, shared: &Shared, session: &mut Session, tag: &str) -> R
     wire.idle_timeout(Duration::from_millis(40))?;
     let mut command = Vec::new();
     loop {
-        let current = folder_state(shared.store()?.folder(account, folder)?);
-        if current != session.observed {
-            // Descending sequence numbers stay valid as removals shift the mailbox.
-            for (index, uid) in session.observed.keys().enumerate().rev() {
-                if !current.contains_key(uid) {
-                    wire.send(format!("* {} EXPUNGE\r\n", index + 1))?;
+        let changed = {
+            let store = shared.store()?;
+            let current_folder = store.folder(account, folder)?;
+            if current_folder.highest_modseq != session.observed_modseq {
+                Some((current_folder.highest_modseq, folder_state(current_folder)))
+            } else {
+                None
+            }
+        };
+        if let Some((modseq, current)) = changed {
+            session.observed_modseq = modseq;
+            if current != session.observed {
+                // Descending sequence numbers stay valid as removals shift the mailbox.
+                for (index, uid) in session.observed.keys().enumerate().rev() {
+                    if !current.contains_key(uid) {
+                        wire.send(format!("* {} EXPUNGE\r\n", index + 1))?;
+                    }
                 }
-            }
-            if current
-                .keys()
-                .any(|uid| !session.observed.contains_key(uid))
-            {
-                wire.send(format!("* {} EXISTS\r\n", current.len()))?;
-            }
-            for (index, (uid, flags)) in current.iter().enumerate() {
-                if session.observed.get(uid).is_some_and(|old| old != flags) {
-                    let flags = flags.iter().cloned().collect::<Vec<_>>().join(" ");
-                    wire.send(format!(
-                        "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n",
-                        index + 1
-                    ))?;
+                if current
+                    .keys()
+                    .any(|uid| !session.observed.contains_key(uid))
+                {
+                    wire.send(format!("* {} EXISTS\r\n", current.len()))?;
                 }
+                for (index, (uid, flags)) in current.iter().enumerate() {
+                    if session.observed.get(uid).is_some_and(|old| old != flags) {
+                        let flags = flags.iter().cloned().collect::<Vec<_>>().join(" ");
+                        wire.send(format!(
+                            "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n",
+                            index + 1
+                        ))?;
+                    }
+                }
+                session.observed = current;
             }
-            session.observed = current;
         }
         if wire.idle_done(&mut command)? {
-            wire.idle_timeout(Duration::from_secs(10))?;
+            wire.idle_timeout(shared.io_timeout)?;
             wire.send(format!("{tag} OK idle completed\r\n"))?;
             shared.idle_done.fetch_add(1, Ordering::Release);
             return Ok(());
@@ -162,13 +229,17 @@ fn folder_state(folder: &crate::store::Folder) -> BTreeMap<u32, BTreeSet<String>
 /// The next command, or the tag of a complete but unparsable one (`*` when
 /// no tag is readable). Framing errors that prevent resynchronizing still end
 /// the session.
-fn command(wire: &mut Wire) -> Result<std::result::Result<Command<'static>, String>> {
-    let mut data = wire.line(8192)?;
+fn command(
+    wire: &mut Wire,
+    max_message_bytes: usize,
+) -> Result<std::result::Result<Command<'static>, String>> {
+    const MAX_LINE: usize = 65_536;
+    let mut data = wire.line(MAX_LINE)?;
     for _ in 0..16 {
         match CommandCodec::default().decode_static(&data) {
             Ok(([], command)) => return Ok(Ok(command)),
             Err(CommandDecodeError::LiteralFound { length, mode, .. }) => {
-                if data.len() + length as usize > crate::store::MAX_MESSAGE + 8192 {
+                if data.len() + length as usize > max_message_bytes + MAX_LINE {
                     return Err(Error::Invalid("Command too large"));
                 }
                 if mode != LiteralMode::Sync {
@@ -177,8 +248,8 @@ fn command(wire: &mut Wire) -> Result<std::result::Result<Command<'static>, Stri
                     ));
                 }
                 wire.send("+ send literal\r\n")?;
-                data.extend(wire.literal(length as usize)?);
-                data.extend(wire.line(8192)?);
+                data.extend(wire.literal(length as usize, max_message_bytes)?);
+                data.extend(wire.line(MAX_LINE)?);
             },
             _ => return Ok(Err(tag_of(&data))),
         }
@@ -387,7 +458,12 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                 "[READ-WRITE] "
             }
             .into();
-            session.observed = folder_state(selected);
+            session.observed_modseq = selected.highest_modseq;
+            session.observed = if shared.disable_idle {
+                BTreeMap::new()
+            } else {
+                folder_state(selected)
+            };
             session.selected = Some(folder);
         },
         CommandBody::Append {
@@ -464,18 +540,23 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             let indexes = selection(folder, sequence_set, *uid);
             // Render into a scratch buffer first: an unsupported section
             // returns NO before any state changes or partial output.
-            let mut rendered = Vec::new();
+            let mut rendered = Vec::with_capacity(indexes.len());
             for &index in &indexes {
                 let message = &folder.messages[index];
                 if since.is_some_and(|m| message.modseq <= m) {
                     continue;
                 }
                 let mut line = Vec::new();
-                for item in &items {
-                    crate::fetch::item(&mut line, message, item)?;
-                }
+                crate::fetch::items(&mut line, message, &items)?;
                 rendered.push((index, line));
             }
+            let emit_flags = items
+                .iter()
+                .any(|i| matches!(i, MessageDataItemName::Flags));
+            let emit_modseq = since.is_some()
+                || items
+                    .iter()
+                    .any(|i| matches!(i, MessageDataItemName::ModSeq));
             for (index, line) in rendered {
                 let message = &mut folder.messages[index];
                 if seen && message.flags.insert("\\Seen".into()) {
@@ -483,7 +564,14 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
                     message.modseq = folder.highest_modseq;
                 }
                 write!(out, "* {} FETCH (UID {}", index + 1, message.uid)?;
-                if since.is_some() {
+                if emit_flags {
+                    write!(
+                        out,
+                        " FLAGS ({})",
+                        message.flags.iter().cloned().collect::<Vec<_>>().join(" ")
+                    )?;
+                }
+                if emit_modseq {
                     write!(out, " MODSEQ ({})", message.modseq)?;
                 }
                 out.extend_from_slice(&line);
@@ -576,7 +664,13 @@ fn execute(command: &Command<'_>, session: &mut Session, shared: &Shared) -> Res
             if destination == source {
                 return Err(Error::Invalid("Destination equals source"));
             }
-            let uid = store.append(account, &destination, &message.raw, message.flags.clone())?;
+            let uid = store.append_with_date(
+                account,
+                &destination,
+                &message.raw,
+                message.flags.clone(),
+                message.internal_date.clone(),
+            )?;
             code = format!("[COPYUID {} {} {uid}] ", store.epoch, message.uid);
             if matches!(command.body, CommandBody::Move { .. }) {
                 store.remove(account, source, *index)?;

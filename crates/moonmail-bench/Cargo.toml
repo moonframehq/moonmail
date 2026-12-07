@@ -13,6 +13,7 @@ moonmail-core.workspace = true
 criterion.workspace       = true
 moonmail-mime.workspace   = true
 moonmail-search.workspace = true
+moonmail-store.workspace  = true
 tempfile.workspace        = true
 
 [[bench]]

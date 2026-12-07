@@ -8,19 +8,96 @@
 -- agent does. Every tool call is in the activity log (the list button).
 
 local agent_chat = use "agent-chat"
+local layout_button = use "layout-button"
 
 local MIN_TEXT_SIZE, DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE = 10, 16, 32
 
-local SUGGESTIONS = {
+local MAIL_SUGGESTIONS = {
 	"Summarize my unread mail",
 	"What needs a reply from me?",
 	"Reply to this message",
 	"Make a rule that tags mail like this",
 }
 
+local CALENDAR_SUGGESTIONS = {
+	"What's on my schedule?",
+	"When am I free?",
+	"Prepare me for my upcoming meetings",
+	"Find emails about my meetings",
+}
+
 -- Each field occupies one line in the hidden app-context frame.
 local function field(label, value)
 	return label .. ": " .. (string.gsub(value, "[\r\n]+", " "))
+end
+
+local function selected_calendar_event(cal, key)
+	if not cal or not key or not cal.revision then return nil end
+	local prefix = cal.revision .. "/"
+	if string.sub(key, 1, #prefix) ~= prefix then return nil end
+	local index = tonumber(string.sub(key, #prefix + 1))
+	return if index then (cal.events or {})[index] else nil
+end
+
+local function format_event(event)
+	local span = (event.start or "") .. (if event["end"] and event["end"] ~= "" then " – " .. event["end"] else "")
+	local text = `{span} {event.title or "(Untitled event)"}`
+	if event.pending then text ..= " [pending RSVP]" end
+	if event.accepted_guests and #event.accepted_guests > 0 then
+		text ..= " [accepted: " .. table.concat(event.accepted_guests, ", ") .. "]"
+	end
+	return text
+end
+
+local function calendar_view_summary(cal)
+	if not cal then return "opening calendar" end
+	local parts = { `{cal.mode or "month"} view for {cal.title or ""}` }
+	if cal.today then table.insert(parts, `today {cal.today}`) end
+	if cal.anchor then table.insert(parts, `anchor {cal.anchor}`) end
+	if cal.folder then
+		local name = if cal.selected and cal.selected.name then cal.selected.name else "Calendar folder"
+		table.insert(parts, `source {name} (read-only folder)`)
+	elseif cal.selected then
+		table.insert(parts, `calendar {cal.selected.name} ({cal.account or ""})`)
+	elseif cal.account and cal.account ~= "" then
+		table.insert(parts, `account {cal.account}`)
+	end
+	local names = {}
+	for _, c in cal.calendars or {} do
+		if c.name then table.insert(names, c.name) end
+	end
+	if #names > 1 then table.insert(parts, "available calendars: " .. table.concat(names, ", ")) end
+	return table.concat(parts, "; ")
+end
+
+local function calendar_events_summary(cal)
+	if not cal then return "none" end
+	if cal.mode == "year" then
+		local busy = {}
+		for _, month in cal.months or {} do
+			local total = 0
+			for _, week in month.weeks or {} do
+				for _, day in week do
+					if not day.outside then total += day.count or 0 end
+				end
+			end
+			if total > 0 then table.insert(busy, `{month.name} ({total})`) end
+		end
+		if #busy == 0 then return `none in {cal.title or "this year"}` end
+		return table.concat(busy, ", ") .. " (use app_state or app_action calendar_jump for event details)"
+	end
+	local events = cal.events or {}
+	if #events == 0 then return "none in this period" end
+	local items = {}
+	local limit = math.min(#events, 40)
+	for i = 1, limit do
+		table.insert(items, format_event(events[i]))
+	end
+	local summary = table.concat(items, "; ")
+	if #events > limit then
+		summary ..= `; (+{#events - limit} more, use app_state for full list)`
+	end
+	return summary
 end
 
 local function mail_view(mail)
@@ -82,13 +159,47 @@ local function current_transcript(chats, id)
 	return nil
 end
 
-local function context(mail, transcript)
+local function needs_mail_active_view(transcript)
+	if not transcript then return false end
+	local current = field("Active view", "mail")
+	for _, queued in transcript.queued or {} do
+		local prior = frame_field(queued.text, "Active view")
+		if prior and prior ~= current then return true end
+	end
+	local entries = transcript.entries or {}
+	for index = #entries, 1, -1 do
+		local entry = entries[index].kind
+		if entry.type == "user" then
+			local prior = frame_field(entry.text, "Active view")
+			if prior then return prior ~= current end
+			if string.sub(entry.text, 1, 3) == "…" then break end
+		end
+	end
+	return false
+end
+
+local function context(state, mail, cal, transcript)
+	local parts = {}
+	if state.pane == "calendars" then
+		local active = field("Active view", "calendar")
+		local view = field("Calendar view", calendar_view_summary(cal))
+		local event = selected_calendar_event(cal, state.calendar_event)
+		local chosen = field("Selected event", if event then format_event(event) else "none")
+		local events = field("Calendar events", calendar_events_summary(cal))
+		if needs_field(transcript, "Active view", active) then table.insert(parts, active) end
+		if needs_field(transcript, "Calendar view", view) then table.insert(parts, view) end
+		if needs_field(transcript, "Selected event", chosen) then table.insert(parts, chosen) end
+		if needs_field(transcript, "Calendar events", events) then table.insert(parts, events) end
+		return if #parts > 0 then table.concat(parts, "\n") else nil
+	end
+	if needs_mail_active_view(transcript) then
+		table.insert(parts, field("Active view", "mail"))
+	end
 	local selected = mail.selected and mail.selected.summary
 	local message = field("Open email", if selected
 		then `message {selected.id} “{selected.subject}” from {selected.sender} <{selected.address}>`
 		else "none")
 	local view = field("Mail view", mail_view(mail))
-	local parts = {}
 	if needs_field(transcript, "Open email", message) then table.insert(parts, message) end
 	if needs_field(transcript, "Mail view", view) then table.insert(parts, view) end
 	return if #parts > 0 then table.concat(parts, "\n") else nil
@@ -96,7 +207,7 @@ end
 
 -- A send the agent asked for: Moonmail sends only when the user presses
 -- Send, which names the digest of exactly what this card shows.
-local function approval_view(ask)
+local function approval_view(ask, layout)
 	local lines = {
 		ui.row { gap = "small", align = "center",
 			ui.icon { name = "send", size = "small", tone = "warning" },
@@ -120,10 +231,10 @@ local function approval_view(ask)
 	end
 	table.insert(lines, ui.text { (ask.body or "") .. (if ask.truncated then "\n…" else ""), class = "agent-approval-body", wrap = true, lines = 10 })
 	table.insert(lines, ui.row { gap = "small", align = "center",
-		ui.button { "Review", small = true, variant = "ghost", tooltip = "Open it in the composer", msg = { action = "draft_open", id = ask.draft }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Review", variant = "ghost", tooltip = "Open it in the composer", msg = { action = "draft_open", id = ask.draft }, to = "provider:mail" },
 		ui.spacer {},
-		ui.button { "Deny", small = true, variant = "outline", msg = { action = "agent_request", id = ask.id, decision = "deny" }, to = "provider:mail" },
-		ui.button { "Send", small = true, variant = "primary", msg = { action = "agent_request", id = ask.id, decision = "approve", digest = ask.digest, key = ask.key }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Deny", variant = "danger", msg = { action = "agent_request", id = ask.id, decision = "deny" }, to = "provider:mail" },
+		layout_button { layout = layout, compact = true, label = "Send", variant = "primary", msg = { action = "agent_request", id = ask.id, decision = "approve", digest = ask.digest, key = ask.key }, to = "provider:mail" },
 	})
 	return ui.column { class = "agent-approval", table.unpack(lines) }
 end
@@ -207,6 +318,9 @@ return mod {
 			if state.page == "prompt" then
 				return state, { { to = "provider:mail", msg = "agent_instructions" } }
 			end
+		elseif type(msg) == "table" and type(msg.shell_context) == "table" then
+			state.pane = msg.shell_context.pane
+			state.calendar_event = msg.shell_context.calendar_event
 		elseif type(msg) == "table" and type(msg.instructions) == "string" then
 			state.instructions = msg.instructions
 		elseif type(msg) == "table" and msg.msg == "chat-started" and msg.generation == state.generation then
@@ -219,9 +333,10 @@ return mod {
 
 	view = function(state, app)
 		local mail = app.mail or {}
+		local layout = (mail.preferences or {}).layout or "mail"
 		local approvals = {}
 		for _, ask in (mail.agent and mail.agent.approvals) or {} do
-			table.insert(approvals, approval_view(ask))
+			table.insert(approvals, approval_view(ask, layout))
 		end
 		local transcript = current_transcript(app.chat and app.chat.chats, state.chat)
 		local body
@@ -237,35 +352,38 @@ return mod {
 				ui.text { "The assistant's folder is not ready; see the status bar.", class = "agent-hint", wrap = true },
 			}
 		else
+			local on_calendar = state.pane == "calendars"
+			local cal = (app.calendar and app.calendar.view) or mail.calendar
 			body = agent_chat {
 				id = `mail-assistant-{state.generation}`,
 				chat = state.chat,
 				cwd = mail.agent.dir,
-				context = context(mail, transcript),
-				title = "Ask about your mail",
-				placeholder = "Ask about your mail…",
-				suggestions = SUGGESTIONS,
+				context = context(state, mail, cal, transcript),
+				title = if on_calendar then "Ask about your calendar" else "Ask about your mail",
+				placeholder = if on_calendar then "Ask about your calendar…" else "Ask about your mail…",
+				suggestions = if on_calendar then CALENDAR_SUGGESTIONS else MAIL_SUGGESTIONS,
 				started = { msg = "chat-started", generation = state.generation },
 				link = "link",
 			}
 		end
 		return ui.column { grow = true, gap = "none", class = "agent-panel",
-			ui.row { class = "agent-bar", height = 36, shrink = false, align = "center", gap = "small",
+			ui.row { class = "agent-bar", height = 38, shrink = false, align = "center", gap = "small",
 				ui.icon { name = "bot", size = "small" },
 				ui.text { if state.page == "prompt" then "Sent prompts" elseif state.page == "log" then "Agent activity" else "Assistant", weight = "semibold" },
 				ui.spacer {},
-				ui.button { "New chat", small = true, variant = "outline", tooltip = "Start a new conversation", msg = "new" },
+				layout_button { layout = layout, compact = true, label = "New chat", variant = "default", tooltip = "Start a new conversation", msg = "new" },
 			},
-			ui.row { class = "agent-bar", height = 32, shrink = false, align = "center", gap = "small",
-				not state.page and ui.button { "A−", small = true, variant = "ghost", tooltip = "Decrease conversation text size", disabled = state.text_size <= MIN_TEXT_SIZE, msg = "smaller" },
-				not state.page and ui.button { "A+", small = true, variant = "ghost", tooltip = "Increase conversation text size", disabled = state.text_size >= MAX_TEXT_SIZE, msg = "larger" },
-				ui.button {
-					if state.page == "prompt" then "Back to chat" else "Prompt",
-					small = true, variant = if state.page == "prompt" then "outline" else "ghost",
+			ui.row { class = "agent-bar", height = 34, shrink = false, align = "center", gap = "small",
+				not state.page and layout_button { layout = layout, compact = true, label = "A−", variant = "ghost", tooltip = "Decrease conversation text size", disabled = state.text_size <= MIN_TEXT_SIZE, msg = "smaller" },
+				not state.page and layout_button { layout = layout, compact = true, label = "A+", variant = "ghost", tooltip = "Increase conversation text size", disabled = state.text_size >= MAX_TEXT_SIZE, msg = "larger" },
+				layout_button {
+					layout = layout, compact = true,
+					label = if state.page == "prompt" then "Back to chat" else "Prompt",
+					variant = "ghost", on = state.page == "prompt",
 					tooltip = if state.page == "prompt" then "Back to conversation" else "Show prompts sent in this conversation",
 					msg = "prompt",
 				},
-				ui.button { icon = "list", small = true, variant = if state.page == "log" then "outline" else "ghost", tooltip = "Agent activity log", msg = "log" },
+				layout_button { layout = layout, compact = true, icon = "list", variant = "ghost", on = state.page == "log", tooltip = "Agent activity log", msg = "log" },
 			},
 			#approvals > 0 and ui.column { gap = "small", padding = "normal", shrink = false, table.unpack(approvals) },
 			ui.column { grow = true, gap = "none", style = if state.page then nil else { font_size = state.text_size }, body },

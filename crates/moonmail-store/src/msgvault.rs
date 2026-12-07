@@ -21,6 +21,7 @@ pub struct MsgvaultAccount {
 }
 
 /// What Moonmail last observed in msgvault for one mirrored message.
+#[derive(Clone)]
 pub struct MsgvaultState {
     pub message: MessageId,
     pub seen: bool,
@@ -216,6 +217,14 @@ impl Archive {
         changes: &[(&MsgvaultState, MsgvaultChange<'_>)],
     ) -> Result<()> {
         let tx = self.connection.transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM msgvault_accounts WHERE account=?1)",
+            [account],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Ok(());
+        }
         for (old, change) in changes {
             let id = old.message.0 as i64;
             let Some(mailboxes) = change.mailboxes else {

@@ -104,16 +104,34 @@ impl Archive {
         if !valid {
             return Err(Error::Invalid("Folder changed; reopen confirmation"));
         }
-        let count = transaction.execute(
+        let count = Self::queue_folder_uids(&transaction, account, mailbox, name, epoch, upper)?;
+        transaction.commit()?;
+        Ok(count)
+    }
+
+    pub(crate) fn queue_folder_uids(
+        transaction: &rusqlite::Transaction<'_>,
+        account: &str,
+        mailbox: i64,
+        name: &str,
+        epoch: u32,
+        upper: u32,
+    ) -> Result<usize> {
+        Ok(transaction.execute(
             &format!(
                 "INSERT OR IGNORE INTO expunge_operations(account,mailbox,epoch,uid)
-                 SELECT ?1,?2,?3,uid FROM deletion_inventory WHERE mailbox_id=?4 AND epoch=?3 AND uid<=?5
+                 SELECT ?1,?2,?3,d.uid FROM deletion_inventory d
+                 WHERE d.mailbox_id=?4 AND d.epoch=?3 AND d.uid<=?5
+                   AND NOT EXISTS(SELECT 1 FROM move_operations v
+                       WHERE v.source_id=?4 AND v.epoch=?3 AND v.uid=d.uid
+                         AND v.state IN ('queued','running','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM occurrences o JOIN move_operations v ON v.message_id=o.message_id
+                       WHERE o.mailbox_id=?4 AND o.epoch=?3 AND o.uid=d.uid
+                         AND v.state IN ('queued','running','unknown'))
                  UNION SELECT ?1,?2,?3,o.uid FROM occurrences o
                  WHERE o.mailbox_id=?4 AND o.epoch=?3 AND o.uid<=?5 AND NOT {MOVING}"
             ),
             params![account, name, epoch, mailbox, upper],
-        )?;
-        transaction.commit()?;
-        Ok(count)
+        )?)
     }
 }

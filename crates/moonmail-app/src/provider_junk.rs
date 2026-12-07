@@ -5,7 +5,18 @@ use super::*;
 impl Mail {
     pub(super) fn junk_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
         let archive = self.archive()?;
+        snapshot["junk_report_folders"] = json!(archive.junk_report_folders()?);
         let selected = self.selected.as_ref().map(|detail| detail.summary.id);
+        if cfg!(target_os = "macos") {
+            let settings = archive.spamsieve_settings()?;
+            snapshot["spamsieve"] = json!(settings);
+            snapshot["spamsieve_error"] = json!(self.spamsieve.error);
+            if settings.enabled
+                && let Some(id) = selected
+            {
+                snapshot["spamsieve_score"] = json!(archive.spamsieve_score(id)?);
+            }
+        }
         let account = selected.map(|id| archive.message_account(id)).transpose()?;
         snapshot["selected_muted"] = json!(
             selected
@@ -26,14 +37,32 @@ impl Mail {
 
     pub(super) fn handle_junk(&mut self, action: &str, message: &Data) -> Result<()> {
         match action {
+            "junk_report_folder" => {
+                let account = message
+                    .get("account")
+                    .and_then(Data::as_str)
+                    .context("Missing account")?
+                    .to_owned();
+                let folder = message
+                    .get("mailbox")
+                    .and_then(Data::as_i64)
+                    .context("Missing folder")?;
+                self.write_high("junk_report_folder", move |a| {
+                    a.set_junk_report_folder(&account, (folder != 0).then_some(folder))
+                })?;
+                self.status = "Report Junk destination saved".into();
+            },
             "junk_messages" | "not_junk_messages" => {
                 let ids = self.move_selection();
                 anyhow::ensure!(!ids.is_empty(), "Select a message first");
                 let junk = action == "junk_messages";
                 let (source, unified) = (self.query.mailbox, self.query.unified_inbox);
-                let outcome = self.archive_mut()?.set_junk(&ids, source, unified, junk)?;
+                let ids_for_write = ids.clone();
+                let outcome = self.write_high("set_junk", move |archive| {
+                    archive.set_junk(&ids_for_write, source, unified, junk)
+                })?;
                 self.flush_messages(&ids)?;
-                self.checked.clear();
+                self.clear_checked();
                 self.refresh()?;
                 self.reload_selected()?;
                 let label = if junk { "Junk" } else { "Not Junk" };
@@ -42,7 +71,11 @@ impl Mail {
                     (moved, 0) => format!(
                         "{} message(s) marked {label}; {moved} moved {}",
                         outcome.marked,
-                        if junk { "to Junk" } else { "to the Inbox" }
+                        if junk {
+                            "to the junk reporting folder"
+                        } else {
+                            "to the Inbox"
+                        }
                     ),
                     (moved, unmoved) => format!(
                         "{} message(s) marked {label}; {moved} moved, {unmoved} left in place (no single Junk or Inbox folder, or several source folders)",
@@ -61,7 +94,9 @@ impl Mail {
                     anyhow::ensure!(expected == id.0 as i64, "Thread selection changed");
                 }
                 let muted = action == "mute_thread";
-                let outcome = self.archive_mut()?.set_thread_muted(id, muted)?;
+                let outcome = self.write_high("set_thread_muted", move |archive| {
+                    archive.set_thread_muted(id, muted)
+                })?;
                 self.flush_messages(&[id])?;
                 self.refresh()?;
                 self.reload_selected()?;
@@ -90,7 +125,10 @@ impl Mail {
                     .get("value")
                     .and_then(Data::as_bool)
                     .context("Choose whether muted replies are archived")?;
-                self.archive()?.set_mute_archives(account, value)?;
+                let account_owned = account.to_owned();
+                self.write_high("set_mute_archives", move |archive| {
+                    archive.set_mute_archives(&account_owned, value)
+                })?;
                 self.status = if value {
                     "Muted replies that reach this account's Inbox move to its Archive".into()
                 } else {

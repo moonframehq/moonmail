@@ -10,11 +10,13 @@ pub struct MaildirAccount {
     pub device: String,
 }
 
+#[derive(Clone)]
 pub struct MaildirLocation {
     pub stem: String,
     pub fingerprint: String,
 }
 
+#[derive(Clone)]
 pub struct MaildirFile {
     pub id: i64,
     pub blob: String,

@@ -60,7 +60,15 @@ impl Mail {
         // Reconnecting keeps what Internet Accounts set without signing in again.
         if let Some(previous) = Account::load_for(&self.root, &email)? {
             account.offline = previous.offline;
+            account.read_only = previous.read_only;
             account.mailbox_schedules = previous.mailbox_schedules;
+            if message
+                .get("config")
+                .and_then(|config| config.get("address_pattern"))
+                .is_none()
+            {
+                account.address_pattern = previous.address_pattern;
+            }
             if account.provider == moonmail_network::Provider::Other
                 && account.transport == moonmail_network::Transport::Imap
             {
@@ -159,6 +167,7 @@ pub(super) fn configured(
         }
         account.name = value("name").trim().to_owned();
         account.label = value("label").trim().to_owned();
+        account.address_pattern = value("address_pattern").trim().to_owned();
     }
     account.validate()?;
     Ok(account)

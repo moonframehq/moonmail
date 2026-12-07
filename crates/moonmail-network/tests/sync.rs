@@ -1,7 +1,8 @@
 use {
     moonmail_core::{MailQuery, MailRepository},
     moonmail_network::{
-        Account, IncomingMail, RemoteFolder, RemoteMessage, RemoteSnapshot, synchronize,
+        Account, IncomingMail, RemoteChanges, RemoteFolder, RemoteMessage, RemoteSnapshot,
+        WriteAccess, synchronize,
     },
     moonmail_store::{Archive, FileBlobs},
     std::error::Error,
@@ -19,6 +20,7 @@ struct Controlled {
 
 impl IncomingMail for Controlled {
     type Error = std::io::Error;
+
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, Self::Error> {
         let folders = Fake { fail: false }.folders()?;
         if self.cancel_list {
@@ -26,6 +28,7 @@ impl IncomingMail for Controlled {
         }
         Ok(folders)
     }
+
     fn snapshot(&mut self, folder: &str) -> Result<RemoteSnapshot, Self::Error> {
         let mut snapshot = Fake { fail: false }.snapshot(folder)?;
         if self.oversized {
@@ -33,6 +36,7 @@ impl IncomingMail for Controlled {
         }
         Ok(snapshot)
     }
+
     fn fetch(&mut self, uid: u32) -> Result<Option<Vec<u8>>, Self::Error> {
         assert!(
             !self.oversized || uid != 1,
@@ -40,8 +44,17 @@ impl IncomingMail for Controlled {
         );
         Fake { fail: false }.fetch(uid)
     }
-    fn flag(&mut self, uid: u32, kind: &str, value: bool) -> Result<(), Self::Error> {
-        Fake { fail: false }.flag(uid, kind, value)
+}
+
+impl RemoteChanges for Controlled {
+    fn flag(
+        &mut self,
+        _access: &WriteAccess,
+        uid: u32,
+        kind: &str,
+        value: bool,
+    ) -> Result<(), Self::Error> {
+        Fake { fail: false }.flag(_access, uid, kind, value)
     }
 }
 
@@ -133,6 +146,7 @@ fn oversized_messages_report_incomplete_without_fetching_or_skipping_other_durab
 }
 impl IncomingMail for Fake {
     type Error = std::io::Error;
+
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, Self::Error> {
         Ok(vec![
             RemoteFolder {
@@ -149,6 +163,7 @@ impl IncomingMail for Fake {
             },
         ])
     }
+
     fn snapshot(&mut self, folder: &str) -> Result<RemoteSnapshot, Self::Error> {
         assert_ne!(folder, "Parent", "NOSELECT folders must not be selected");
         Ok(RemoteSnapshot {
@@ -166,13 +181,17 @@ impl IncomingMail for Fake {
                 .collect(),
         })
     }
+
     fn fetch(&mut self, uid: u32) -> Result<Option<Vec<u8>>, Self::Error> {
         if self.fail && uid == 1 {
             return Err(std::io::Error::other("synthetic disconnect"));
         }
         Ok(Some(format!("From: sender@example.org\r\nTo: me@example.com\r\nSubject: {uid}\r\n\r\nSynthetic body").into_bytes()))
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> Result<(), Self::Error> {
+}
+
+impl RemoteChanges for Fake {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -252,6 +271,7 @@ impl Listing {
 
 impl IncomingMail for Listing {
     type Error = std::io::Error;
+
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, Self::Error> {
         if self.fail_list {
             return Err(std::io::Error::other(
@@ -269,6 +289,7 @@ impl IncomingMail for Listing {
             })
             .collect())
     }
+
     fn snapshot(&mut self, name: &str) -> Result<RemoteSnapshot, Self::Error> {
         if self.fail_select {
             return Err(std::io::Error::other("SELECT failed"));
@@ -277,10 +298,14 @@ impl IncomingMail for Listing {
         snapshot.epoch = self.epoch;
         Ok(snapshot)
     }
+
     fn fetch(&mut self, uid: u32) -> Result<Option<Vec<u8>>, Self::Error> {
         Fake { fail: false }.fetch(uid)
     }
-    fn flag(&mut self, _: u32, _: &str, _: bool) -> Result<(), Self::Error> {
+}
+
+impl RemoteChanges for Listing {
+    fn flag(&mut self, _access: &WriteAccess, _: u32, _: &str, _: bool) -> Result<(), Self::Error> {
         self.flags_written += 1;
         Ok(())
     }

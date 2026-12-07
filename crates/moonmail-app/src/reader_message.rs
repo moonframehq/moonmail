@@ -9,10 +9,11 @@ use {
         reader_unsubscribe::{self, Unsubscribe},
     },
     anyhow::Result,
-    moonmail_core::{Attachment, MailboxAddress, MimeAttachments, MimeParser},
+    moonmail_core::{Attachment, MailboxAddress, MessageSafety, MimeAttachments, MimeParser},
     moonmail_mime::MailparseParser,
+    moonmail_network::{Account, Provider},
     serde::Serialize,
-    std::collections::HashSet,
+    std::{collections::HashSet, path::Path},
 };
 
 const MAX_ATTACHED: usize = 4;
@@ -44,7 +45,9 @@ pub struct ReaderMessage {
     pub images: EmbeddedImages,
     pub attached: Vec<AttachedMessage>,
     pub event: Option<EventSummary>,
+    pub invitation: Option<Vec<u8>>,
     pub unsubscribe: Unsubscribe,
+    pub safety: MessageSafety,
 }
 
 impl ReaderMessage {
@@ -131,10 +134,71 @@ fn attached(bytes: &[u8]) -> Result<AttachedMessage> {
     })
 }
 
+/// Derive the trusted receiving-server `authserv-id` domains for a connected
+/// account. Imported or unconfigured accounts return an empty list so sender-
+/// injected `Authentication-Results` headers are never treated as verified.
+pub fn trusted_auth_domains(root: &Path, account: &str) -> Vec<String> {
+    let Ok(Some(config)) = Account::load_for(root, account) else {
+        return Vec::new();
+    };
+    let mut domains: Vec<String> = match config.provider {
+        Provider::Fastmail => vec![
+            "messagingengine.com".into(),
+            "fastmail.com".into(),
+            "fastmail.fm".into(),
+        ],
+        Provider::Google => vec!["google.com".into(), "gmail.com".into()],
+        Provider::Microsoft => vec![
+            "protection.outlook.com".into(),
+            "outlook.com".into(),
+            "hotmail.com".into(),
+            "live.com".into(),
+            "microsoft.com".into(),
+        ],
+        Provider::Icloud => vec![
+            "icloud.com".into(),
+            "me.com".into(),
+            "mac.com".into(),
+            "apple.com".into(),
+        ],
+        Provider::Yahoo => vec!["yahoo.com".into(), "yahoodns.net".into()],
+        Provider::Aol => vec!["aol.com".into(), "yahoo.com".into(), "yahoodns.net".into()],
+        Provider::Other => Vec::new(),
+    };
+    let mut add_host = |host: &str| {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        if !domains.contains(&host) {
+            domains.push(host.clone());
+        }
+        let reg = moonmail_mime::registrable_domain(&host);
+        if !reg.is_empty() && !domains.contains(&reg) {
+            domains.push(reg);
+        }
+    };
+    if !config.imap_host.is_empty() {
+        add_host(&config.imap_host);
+    }
+    if !config.jmap_url.is_empty()
+        && let Ok(url) = url::Url::parse(&config.jmap_url)
+        && let Some(host) = url.host_str()
+    {
+        add_host(host);
+    }
+    domains
+}
+
 /// Inspect the original. `outgoing` says whether this copy lives in the user's
 /// Sent or Drafts, the only place a stored Bcc header is shown. `html_cid`
 /// says whether the HTML body references CID resources worth decoding.
-pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage> {
+pub fn read(
+    raw: &[u8],
+    outgoing: bool,
+    html_cid: bool,
+    trusted_auth: &[String],
+) -> Result<ReaderMessage> {
     let parser = MailparseParser;
     let headers = moonmail_mime::reader_headers(raw)?;
     let mut fields = Vec::new();
@@ -155,6 +219,7 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
     } else {
         EmbeddedImages::default()
     };
+    let safety = moonmail_mime::inspect_safety_with_trust(raw, trusted_auth).unwrap_or_default();
     let mut message = ReaderMessage {
         fields,
         has_files,
@@ -163,6 +228,7 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
             headers.list_unsubscribe.as_deref(),
             headers.list_unsubscribe_post.as_deref(),
         ),
+        safety,
         ..Default::default()
     };
     for item in &attachments {
@@ -183,11 +249,16 @@ pub fn read(raw: &[u8], outgoing: bool, html_cid: bool) -> Result<ReaderMessage>
             && (matches!(media.as_str(), "text/calendar" | "application/ics")
                 || item.name.to_ascii_lowercase().ends_with(".ics"))
             && item.bytes <= MAX_CALENDAR_BYTES
+            && let Ok(bytes) = parser.attachment(raw, &item.id)
         {
-            message.event = parser
-                .attachment(raw, &item.id)
-                .ok()
-                .and_then(|bytes| reader_calendar::summary(&bytes));
+            message.event = reader_calendar::summary(&bytes);
+            if message
+                .event
+                .as_ref()
+                .is_some_and(|e| e.method == "REQUEST")
+            {
+                message.invitation = Some(bytes)
+            }
         }
     }
     message.attachments = attachments;
@@ -238,7 +309,7 @@ mod tests {
 
     #[test]
     fn headers_keep_names_and_bcc_is_only_shown_for_outgoing_copies() -> Result<()> {
-        let message = read(RAW, false, false)?;
+        let message = read(RAW, false, false, &[])?;
         let labels: Vec<_> = message.fields.iter().map(|f| f.label).collect();
         assert_eq!(labels, ["To", "Cc", "Reply-To"]);
         assert_eq!(
@@ -246,7 +317,7 @@ mod tests {
             "Alice Fixture <alice@stal.test>, carol@stal.test"
         );
         assert_eq!(message.fields[1].value, "Dané <dane@stal.test>");
-        let outgoing = read(RAW, true, false)?;
+        let outgoing = read(RAW, true, false, &[])?;
         assert_eq!(outgoing.fields.last().map(|f| f.label), Some("Bcc"));
         assert!(message.has_files);
         assert_eq!(
@@ -265,6 +336,7 @@ mod tests {
             b"From: a@stal.test\r\nReply-To: A@stal.test\r\n\r\nbody",
             false,
             false,
+            &[],
         )?;
         assert!(same.fields.is_empty() && !same.has_files);
         Ok(())

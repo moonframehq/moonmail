@@ -20,6 +20,12 @@ use {
 const MIME:&[u8]=b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Synthetic JMAP\r\nMessage-ID: <jmap@example.test>\r\n\r\nTest body\r\n";
 const ACCOUNT: &str = "a@example.test";
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 struct Request {
     path: String,
     body: Vec<u8>,
@@ -187,7 +193,7 @@ fn initial_incremental_and_destroy_survive_reopen() -> Result {
         8 => delta(&r, "s1", "s2", vec![email("sent")], vec![]),
         _ => delta(&r, "s2", "s3", vec![], vec!["message"]),
     });
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     let dir = tempfile::tempdir()?;
     let blobs = FileBlobs::new(dir.path());
     let mut archive = Archive::open(dir.path())?;
@@ -259,8 +265,8 @@ fn submission_preserves_bytes_envelope_and_ambiguous_outcomes() -> Result {
                 }
             },
         });
-        let mut client = Client::discover(&url, "fixture".into())?;
-        let outcome = client.submit(ACCOUNT, &["hidden@example.test".into()], MIME);
+        let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
+        let outcome = client.submit(&write()?, ACCOUNT, &["hidden@example.test".into()], MIME);
         if uncertain {
             assert_eq!(
                 Client::failure(&outcome.unwrap_err()),
@@ -303,9 +309,9 @@ fn token_expiry_and_failed_writes_are_visible() -> Result {
             Reply(200, b"event: state\n\n".into())
         },
     });
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     assert!(matches!(
-        client.keyword("m", "a/b~", false),
+        client.keyword(&write()?, "m", "a/b~", false),
         Err(JmapError::Rejected)
     ));
     let mut s = String::new();
@@ -326,7 +332,7 @@ fn missing_blob_leaves_checkpoint_replayable() -> Result {
     });
     let dir = tempfile::tempdir()?;
     let mut archive = Archive::open(dir.path())?;
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     assert!(
         client
             .sync(
@@ -384,14 +390,14 @@ fn mailbox_and_membership_edits_validate_acknowledgements() -> Result {
         6 => method(&r, "Mailbox/set", json!({"destroyed":["folder"]})),
         _ => method(&r, "Email/set", json!({"updated":{"other":null}})),
     });
-    let client = Client::discover(&url, "fixture".into())?;
-    let id = client.create_mailbox("New", Some("p"))?;
-    client.rename_mailbox(&id, "Later", None)?;
-    client.transfer("message", Some("in"), &id)?;
-    client.destroy_email("message")?;
-    client.delete_mailbox(&id)?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
+    let id = client.create_mailbox(&write()?, "New", Some("p"))?;
+    client.rename_mailbox(&write()?, &id, "Later", None)?;
+    client.transfer(&write()?, "message", Some("in"), &id)?;
+    client.destroy_email(&write()?, "message")?;
+    client.delete_mailbox(&write()?, &id)?;
     assert!(matches!(
-        client.keyword("message", "$flagged", true),
+        client.keyword(&write()?, "message", "$flagged", true),
         Err(JmapError::Protocol)
     ));
     worker.join().unwrap();
@@ -443,7 +449,7 @@ fn expired_state_recovers_with_new_baseline() -> Result {
     archive.bind_jmap(ACCOUNT, "account")?;
     archive.jmap_folders(ACCOUNT, &[], "expired-folders")?;
     archive.checkpoint_jmap(ACCOUNT, "expired-mail", None, &[], false)?;
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     client.sync(
         ACCOUNT,
         &mut archive,
@@ -535,7 +541,7 @@ fn flag_batches_preserve_concurrent_edits_and_partial_rejections() -> Result {
         },
         _ => delta(&r, "s", "s", vec![], vec![]),
     });
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     assert!(matches!(
         client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false),
         Err(moonmail_network::Error::Jmap(JmapError::Rejected))
@@ -580,7 +586,7 @@ fn interrupted_two_blob_window_replays_from_the_durable_cursor() -> Result {
     });
     let dir = tempfile::tempdir()?;
     let blobs = FileBlobs::new(dir.path());
-    let client = Client::discover(&url, "fixture".into())?;
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     let mut archive = Archive::open(dir.path())?;
     assert!(
         client
@@ -640,17 +646,183 @@ fn sessions_without_mail_or_submission_are_explicit() -> Result {
     worker.join().unwrap();
     // A read-only mail grant still syncs, but never uploads or submits.
     let (url, worker) = server(1, |_, base, _| session_with(base, &[MAIL_CAPABILITY]));
-    let mut client = Client::discover(&url, "fixture".into())?;
+    let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
     worker.join().unwrap();
     assert!(!client.can_submit());
     assert!(matches!(
         client.check_identity(ACCOUNT),
         Err(JmapError::Unsupported(_))
     ));
-    let refused = client.submit(ACCOUNT, &["b@example.test".into()], MIME);
+    let refused = client.submit(&write()?, ACCOUNT, &["b@example.test".into()], MIME);
     assert_eq!(
         Client::failure(&refused.unwrap_err()),
         SubmissionFailure::NotSubmitted
     );
+    Ok(())
+}
+
+#[test]
+fn report_junk_delivers_to_the_fastmail_learning_mailbox_after_keyword_rejection() -> Result {
+    let (url, worker) = server(12, |n, base, r| match n {
+        0 => session(base),
+        1 => {
+            let mut boxes = folders();
+            boxes["list"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"learn","name":"Learn spam","role":null}));
+            method(&r, "Mailbox/get", boxes)
+        },
+        2 => method(&r, "Email/get", json!({"state":"s1","list":[]})),
+        3 => page(&r, 0, &["message"], vec![email("in")]),
+        4 => Reply(200, MIME.into()),
+        5 => page(&r, 1, &[], vec![]),
+        6 => delta(&r, "s1", "s1", vec![], vec![]),
+        7 | 8 => {
+            let patch = &r.json()["methodCalls"][0][1]["update"]["message"];
+            let expected = if n == 7 {
+                json!({"keywords/$junk":true})
+            } else {
+                json!({"keywords/$notjunk":null})
+            };
+            assert_eq!(patch, &expected);
+            method(
+                &r,
+                "Email/set",
+                json!({"notUpdated":{"message":{"type":"invalidProperties","properties":["keywords"]}}}),
+            )
+        },
+        9 => method(&r, "Email/get", json!({"state":"s1","list":[email("in")]})),
+        10 => {
+            assert_eq!(
+                r.json()["methodCalls"][0][1]["update"]["message"],
+                json!({"mailboxIds/in":null,"mailboxIds/learn":true})
+            );
+            method(&r, "Email/set", json!({"updated":{"message":null}}))
+        },
+        _ => delta(&r, "s1", "s2", vec![email("learn")], vec![]),
+    });
+    let client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
+    let dir = tempfile::tempdir()?;
+    let blobs = FileBlobs::new(dir.path());
+    let mut archive = Archive::open(dir.path())?;
+    client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false)?;
+    let id = archive.jmap_message(ACCOUNT, "message")?.unwrap();
+    let folder = archive.mailbox(ACCOUNT, "Learn spam")?;
+    archive.set_junk_report_folder(ACCOUNT, Some(folder))?;
+    assert_eq!(archive.set_junk(&[id], None, false, true)?.moved, 1);
+    client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false)?;
+    assert!(archive.keyword_operations(ACCOUNT, 0)?.is_empty());
+    assert!(archive.remote_image_policy(id)?.0);
+    worker.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn submission_and_identity_check_support_rfc8621_wildcard_identities() -> Result {
+    let (url, worker) = server(7, |n, base, r| match n {
+        0 => session(base),
+        1 | 2 => method(
+            &r,
+            "Identity/get",
+            json!({"list":[
+                {"id":"exact-primary","email":"fabien@pen.so"},
+                {"id":"wildcard-domain","email":"*@pen.so"}
+            ]}),
+        ),
+        3 => method(&r, "Mailbox/get", folders()),
+        4 => json(json!({"accountId":"account","blobId":"upload","size":MIME.len()})),
+        5 => method(
+            &r,
+            "Email/import",
+            json!({"created":{"message":{"id":"draft"}}}),
+        ),
+        _ => {
+            let send = &r.json()["methodCalls"][0][1]["create"]["send"];
+            assert_eq!(send["identityId"], "wildcard-domain");
+            assert_eq!(send["envelope"]["mailFrom"]["email"], "github@pen.so");
+            method(
+                &r,
+                "EmailSubmission/set",
+                json!({"created":{"send":{"id":"submission"}}}),
+            )
+        },
+    });
+    let mut client = Client::discover(&url, "fixture".into())?.with_write_access(write()?);
+    client.check_identity("github@pen.so")?;
+    client.submit(
+        &write()?,
+        "github@pen.so",
+        &["peer@example.test".into()],
+        MIME,
+    )?;
+    worker.join().unwrap();
+    Ok(())
+}
+
+/// A JMAP client without write access syncs, sends only reading methods, and
+/// keeps local flag edits queued and logged for the Dry Run screen.
+#[test]
+fn read_only_client_sends_only_reading_methods() -> Result {
+    use {
+        moonmail_mime::StalwartParser,
+        moonmail_store::{IncomingMessage, JmapFolder},
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().to_owned();
+    let blobs = FileBlobs::new(&root);
+    let mut archive = Archive::open(&root)?;
+    archive.bind_jmap(ACCOUNT, "account")?;
+    archive.jmap_folders(
+        ACCOUNT,
+        &[JmapFolder {
+            remote: "in".into(),
+            path: "Inbox".into(),
+            role: Some(MailboxRole::Inbox),
+        }],
+        "f",
+    )?;
+    archive.checkpoint_jmap(ACCOUNT, "s", None, &[], false)?;
+    let mailbox = archive.role_mailbox(ACCOUNT, MailboxRole::Inbox)?;
+    let uid = archive.jmap_uid(ACCOUNT, "one")?;
+    let id = archive.ingest(
+        &StalwartParser::default(),
+        &blobs,
+        IncomingMessage {
+            account: ACCOUNT,
+            mailbox,
+            origin: "jmap:one",
+            epoch: 0,
+            uid: Some(uid),
+            seen: false,
+            starred: false,
+            received_at: 1,
+            raw: MIME,
+        },
+    )?;
+    archive.set_flag(id, "seen", true)?;
+    let (url, worker) = server(2, move |n, base, r| {
+        if n == 0 {
+            return session(base);
+        }
+        // The tripwire: every method in the request only reads.
+        for call in r.json()["methodCalls"].as_array().unwrap() {
+            let name = call[0].as_str().unwrap();
+            assert!(
+                ["/get", "/query", "/changes", "/queryChanges"]
+                    .iter()
+                    .any(|verb| name.ends_with(verb)),
+                "read-only client sent {name}"
+            );
+        }
+        delta(&r, "s", "s", vec![], vec![])
+    });
+    let client = Client::discover(&url, "fixture".into())?;
+    client.sync(ACCOUNT, &mut archive, &blobs, |_| {}, || false)?;
+    worker.join().map_err(|_| "fixture server panicked")?;
+    assert_eq!(archive.pending_flags(ACCOUNT)?.len(), 1);
+    let logged = archive.dry_runs(10)?;
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].command, "Email/set keywords +$seen in Inbox");
     Ok(())
 }

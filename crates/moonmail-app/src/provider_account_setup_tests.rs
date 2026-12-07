@@ -1,7 +1,7 @@
 //! Add Account dialog behavior in the bundled Luau settings mod.
 use {
     super::{
-        tests::{bundled_workspace, data},
+        tests::{bundled_workspace, data, ui_workspace},
         *,
     },
     moonframe::moonframe_core::Workspace,
@@ -40,6 +40,55 @@ fn connect_an_account_opens_internet_accounts_with_add_account_started() -> Resu
 }
 
 #[test]
+fn calendar_account_setup_lives_in_internet_accounts() -> Result<()> {
+    let mut workspace = ui_workspace()?;
+    let account = "cal@example.test";
+    workspace.set_host(
+        "mail",
+        data(json!({"account_details":[
+            {"provider":"other","email":account,"offline":false}
+        ]})),
+    );
+    workspace.send("shell", "settings", "open-accounts".into());
+    workspace.send(
+        "shell",
+        "settings",
+        data(json!({
+            "calendar_endpoint":account, "value":"https://calendar.example.test/"
+        })),
+    );
+    let settings = settings_view(&workspace)?;
+    for label in [
+        "Internet Accounts",
+        "Connect Calendar…",
+        "CalDAV discovery URL",
+        "https://calendar.example.test/",
+        "provider:calendar",
+        "calendar_connect",
+    ] {
+        assert!(
+            settings.contains(label),
+            "Missing {label} in account settings"
+        );
+    }
+    workspace.set_host(
+        "calendar",
+        data(json!({"catalog":{
+            (account):[{"id":"work","name":"Engineering meetings"}]
+        }})),
+    );
+    assert!(settings_view(&workspace)?.contains("Reconnect Calendar…"));
+
+    workspace.send("shell", "shell", "calendars".into());
+    let shell = workspace.shell();
+    let tree = format!("{:?}", shell.view().context("Missing calendar view")?);
+    assert!(tree.contains("Engineering meetings"));
+    assert!(tree.contains("Account Settings…"));
+    assert!(!tree.contains("CalDAV discovery URL") && !tree.contains("calendar_connect"));
+    Ok(())
+}
+
+#[test]
 fn other_mail_account_stays_visible_below_the_provider_list() -> Result<()> {
     let (_dir, mut workspace) = workspace_with_mail()?;
     workspace.send("shell", "settings", data(json!({"page":"account"})));
@@ -69,6 +118,7 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
         json!({"account_tls":"imap","value":"starttls"}),
         json!({"account_field":"name","value":"Alice Example"}),
         json!({"account_field":"label","value":"Stalwart"}),
+        json!({"account_field":"address_pattern","value":"*@stal\\.test"}),
     ] {
         workspace.send("shell", "settings", data(message));
     }
@@ -91,8 +141,9 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
     assert_eq!(field("imap_tls"), Some("starttls"));
     assert_eq!(field("name"), Some("Alice Example"));
     assert_eq!(field("label"), Some("Stalwart"));
+    assert_eq!(field("address_pattern"), Some(r"*@stal\.test"));
 
-    // The dialog's fields become the account's From name and description.
+    // The dialog's fields become the account's From name, description and pattern.
     let account = accounts::configured(
         moonmail_network::Provider::Other,
         "alice@stal.test",
@@ -101,6 +152,7 @@ fn a_typed_port_survives_a_tls_mode_change_and_defaults_follow_it() -> Result<()
     assert_eq!(account.smtp_port, 1465);
     assert_eq!(account.name, "Alice Example");
     assert_eq!(account.label, "Stalwart");
+    assert_eq!(account.address_pattern, r"*@stal\.test");
     Ok(())
 }
 
@@ -112,7 +164,7 @@ fn account_details_and_certificate_review_render() -> Result<()> {
     let mut snapshot = mail.snapshot()?;
     let sha = moonmail_network::fingerprint(b"synthetic");
     let account = json!({"email":"alice@stal.test","provider":"other","name":"Alice Example",
-        "label":"Stalwart","offline":true,"transport":"imap",
+        "label":"Stalwart","address_pattern":"*@stal\\.test","offline":true,"transport":"imap",
         "certificate_pins":[{"host":"mail.stal.test","sha256":sha}]});
     snapshot["account_details"] = json!([account]);
     snapshot["certificate_refused"] = json!(true);
@@ -141,6 +193,8 @@ fn account_details_and_certificate_review_render() -> Result<()> {
     for expected in [
         "Stalwart",
         "Alice Example <alice@stal.test>",
+        "Address pattern",
+        r"Pattern *@stal\\.test",
         "Take Online",
         "Trusted certificate · mail.stal.test",
         "Trust This Certificate for This Account",

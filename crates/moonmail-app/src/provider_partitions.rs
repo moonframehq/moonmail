@@ -43,6 +43,7 @@ impl Mail {
             self.set_search(saved.source, Some(predicate), true)?;
             self.active_saved_search = Some(id);
             self.partition_panel = true;
+            self.ensure_prepared_search()?;
             return Ok(());
         }
         anyhow::ensure!(
@@ -51,6 +52,7 @@ impl Mail {
                 && text("key") == self.partition_key(id)?,
             "Partition source changed; reopen its groups"
         );
+        self.ensure_prepared_search()?;
         match action {
             "partition_field" => {
                 let field = if text("field") == "none" {
@@ -58,7 +60,9 @@ impl Mail {
                 } else {
                     Some(PartitionField::parse(text("field"))?)
                 };
-                self.archive()?.set_search_partition(id, field)?;
+                self.write_high("set_search_partition", move |archive| {
+                    archive.set_search_partition(id, field)
+                })?;
                 self.partition_after = None;
             },
             "partition_first" => self.partition_after = None,
@@ -104,9 +108,7 @@ impl Mail {
 mod tests {
     use super::{super::tests::data, *};
     fn check_worker_count(mail: &mut Mail) -> Result<()> {
-        perf_tests::wait(mail, |mail| {
-            Ok(mail.boxes.counts_current(mail.counts_generation))
-        })?;
+        perf_tests::wait(mail, |mail| Ok(mail.counts_current()))?;
         assert_eq!(
             mail.snapshot()?["scope_count"]["total"],
             mail.page.rows.len()
@@ -152,12 +154,15 @@ mod tests {
         mail.refresh()?;
         assert_eq!(mail.page.rows.len(), count);
         assert_eq!(mail.snapshot()?["partition_value"], value);
-        mail.archive_mut()?.save_search(
-            "All demo",
-            "is:unread",
-            &moonmail_core::MailPredicate::Unread,
-        )?;
+        mail.write_high("test_save_search", |archive| {
+            archive.save_search(
+                "All demo",
+                "is:unread",
+                &moonmail_core::MailPredicate::Unread,
+            )
+        })?;
         mail.refresh()?;
+        check_worker_count(&mut mail)?;
         assert_eq!(mail.snapshot()?["partition_value"], value);
         assert!(mail.page.rows.iter().all(|r| r.unread));
         mail.handle(data(json!({"action":"partition_open","id":id})))?;

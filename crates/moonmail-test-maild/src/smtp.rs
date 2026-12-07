@@ -2,7 +2,7 @@ use {
     crate::{
         Result,
         server::Shared,
-        store::{ACCOUNTS, MAX_MESSAGE, PASSWORD},
+        store::{ACCOUNTS, PASSWORD},
         wire::Wire,
     },
     base64::{Engine, engine::general_purpose::STANDARD},
@@ -11,6 +11,7 @@ use {
 };
 
 pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
+    let max_message = shared.limits.max_message_bytes;
     wire.send("220 localhost Moonmail test SMTP\r\n")?;
     let mut greeted = false;
     let mut account = None::<String>;
@@ -31,9 +32,9 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                 sender = None;
                 recipients.clear();
                 wire.send(if wire.encrypted {
-                    "250-localhost\r\n250-AUTH PLAIN\r\n250 SIZE 1048576\r\n"
+                    format!("250-localhost\r\n250-AUTH PLAIN\r\n250 SIZE {max_message}\r\n")
                 } else {
-                    "250-localhost\r\n250 STARTTLS\r\n"
+                    "250-localhost\r\n250 STARTTLS\r\n".to_owned()
                 })?;
             },
             Request::StartTls if !wire.encrypted && greeted && account.is_none() => {
@@ -70,6 +71,9 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                 }
             },
             Request::Mail { from } if wire.encrypted && greeted && account.is_some() => {
+                if let Some(account) = &account {
+                    shared.record_change(account, "SMTP MAIL");
+                }
                 sender = None;
                 recipients.clear();
                 if account.as_deref() == Some(from.address.as_ref()) {
@@ -91,12 +95,12 @@ pub(crate) fn serve(wire: &mut Wire, shared: &Shared) -> Result {
                 wire.send("354 End with dot\r\n")?;
                 let mut raw = Vec::new();
                 loop {
-                    let line = wire.line(MAX_MESSAGE)?;
+                    let line = wire.line(max_message)?;
                     if line == b".\r\n" {
                         break;
                     }
                     raw.extend_from_slice(line.strip_prefix(b".").unwrap_or(&line));
-                    if raw.len() > MAX_MESSAGE {
+                    if raw.len() > max_message {
                         wire.send("552 Message too large\r\n")?;
                         return Ok(());
                     }

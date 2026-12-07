@@ -391,8 +391,15 @@ impl ReaderView {
             .and_then(Data::as_i64)
             .unwrap_or_default() as u64;
         let rich = props.get("rich").and_then(Data::as_bool) == Some(true);
-        self.scroll_id = revision.wrapping_mul(2) | u64::from(rich);
-        self.document = self.slot.read(revision, rich);
+        if revision == 0 {
+            self.scroll_id = 0;
+            self.document = None;
+            return;
+        }
+        if let Some(doc) = self.slot.read(revision, rich) {
+            self.scroll_id = revision.wrapping_mul(2) | u64::from(rich);
+            self.document = Some(doc);
+        }
     }
 }
 impl HostView for ReaderView {

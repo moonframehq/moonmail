@@ -9,11 +9,19 @@ use {
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 fn peer(email: &str, token: &str) -> Result<(Account, Client)> {
     let account = Account::fastmail(&std::env::var(email)?)?;
     let token =
         SecretString::from(std::env::var(token).map_err(|_| "Missing Fastmail test token")?);
-    let client = Client::fastmail(token).map_err(|_| "Fastmail session discovery failed")?;
+    let client = Client::fastmail(token)
+        .map_err(|_| "Fastmail session discovery failed")?
+        .with_write_access(write()?);
     Ok((account, client))
 }
 #[test]
@@ -54,7 +62,7 @@ fn fastmail_round_trip() -> Result {
         Some(&rfc),
     )?;
     archive.prepare_sent_copy(outbox, false)?;
-    transmit_queued(&archive, &sender.email, outbox, &blobs, &mut a)
+    transmit_queued(&archive, &write()?, &sender.email, outbox, &blobs, &mut a)
         .map_err(|_| "Submission failed or uncertain; inspect test accounts")?;
     let end = Instant::now() + Duration::from_secs(300);
     for (client, account, role) in [

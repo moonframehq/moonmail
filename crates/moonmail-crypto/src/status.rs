@@ -1,20 +1,4 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    Smime,
-    OpenPgp,
-}
-
-impl Protocol {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Smime => "S/MIME",
-            Self::OpenPgp => "OpenPGP",
-        }
-    }
-}
+use {crate::Protocol, serde::Serialize};
 
 /// What the engine concluded about one signature, before Moonmail compares
 /// the signer with the From header.
@@ -34,6 +18,8 @@ pub enum SignatureStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Verification {
+    pub details: String,
+    pub certificate: Option<Vec<u8>>,
     pub status: SignatureStatus,
     /// Certificate subject or OpenPGP user ID, for display only.
     pub signer: String,
@@ -42,19 +28,24 @@ pub struct Verification {
 }
 
 /// The reader's verdict, including the From comparison.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    Valid,
     Invalid,
+    SignerMismatch,
     UnknownKey,
     Untrusted,
-    /// A good signature from a signer whose addresses exclude every From address.
-    SignerMismatch,
+    /// Intact and trusted, but it covers only one part of a larger message.
+    Partial,
+    Valid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SignatureReport {
+    pub protocol: Protocol,
+    pub details: String,
+    #[serde(skip)]
+    pub certificate: Option<Vec<u8>>,
     pub verdict: Verdict,
     pub signer: String,
     pub addresses: Vec<String>,
@@ -63,7 +54,7 @@ pub struct SignatureReport {
 impl SignatureReport {
     /// An invalid signature stays invalid; otherwise a signer that does not
     /// cover any From address is a mismatch, even when trusted.
-    pub fn new(verification: Verification, from: &[String]) -> Self {
+    pub fn new(verification: Verification, from: &[String], protocol: Protocol) -> Self {
         let covered = verification.addresses.iter().any(|signer| {
             from.iter()
                 .any(|address| address.trim().eq_ignore_ascii_case(signer.trim()))
@@ -77,6 +68,9 @@ impl SignatureReport {
         };
         Self {
             verdict,
+            protocol,
+            details: verification.details,
+            certificate: verification.certificate,
             signer: verification.signer,
             addresses: verification.addresses,
         }
@@ -90,6 +84,11 @@ pub struct SecurityReport {
     pub protocol: Option<Protocol>,
     pub encrypted: bool,
     pub decrypted: bool,
+    /// Scoped notices, in outer-to-inner order, before signature verdicts are aggregated.
+    pub part_labels: Vec<String>,
+    /// An encrypted part sits beside unencrypted body text, so it is not
+    /// opened: its plaintext could be hidden behind text the sender chose.
+    pub decryption_refused: bool,
     pub signature: Option<SignatureReport>,
     /// A protocol Moonmail cannot check, such as an unknown `multipart/signed`.
     pub unsupported: Option<String>,
@@ -97,11 +96,27 @@ pub struct SecurityReport {
 
 impl SecurityReport {
     pub fn is_protected(&self) -> bool {
-        self.protocol.is_some() || self.unsupported.is_some()
+        self.protocol.is_some() || self.unsupported.is_some() || !self.part_labels.is_empty()
     }
 
     /// One line for the reader notice.
     pub fn label(&self) -> String {
+        if !self.part_labels.is_empty() {
+            return self.part_labels.join(" · ");
+        }
+        self.envelope_label(true)
+    }
+
+    pub(crate) fn describe_nested(&mut self, inner: &Self) {
+        if inner.is_protected() {
+            self.part_labels = [self.envelope_label(false), inner.label()]
+                .into_iter()
+                .filter(|label| !label.is_empty())
+                .collect();
+        }
+    }
+
+    fn envelope_label(&self, show_unsigned: bool) -> String {
         if let Some(protocol) = &self.unsupported {
             return format!("Unsupported protection ({protocol}); not checked");
         }
@@ -110,7 +125,11 @@ impl SecurityReport {
         };
         let name = protocol.label();
         let mut parts = Vec::new();
-        if self.encrypted {
+        if self.decryption_refused {
+            parts.push(format!(
+                "Encrypted with {name}; not opened because the message mixes it with unencrypted text"
+            ));
+        } else if self.encrypted {
             parts.push(if self.decrypted {
                 format!("Decrypted {name} message (shown from memory only)")
             } else {
@@ -119,33 +138,53 @@ impl SecurityReport {
         }
         match &self.signature {
             Some(report) => {
+                // The verdict comes first: the signer name is chosen by the
+                // sender and the notice is truncated to one line.
                 let who = if report.signer.is_empty() {
                     String::new()
                 } else {
-                    format!(" by {}", report.signer)
+                    format!(" by {}", bounded(&report.signer))
                 };
+                let name = report.protocol.label();
                 parts.push(match report.verdict {
                     Verdict::Valid => format!("Valid {name} signature{who}"),
+                    Verdict::Partial => {
+                        format!(
+                            "Partly signed: a valid {name} signature{who} covers only this part"
+                        )
+                    },
                     Verdict::Invalid => {
-                        format!("Invalid {name} signature{who}: the message changed after signing")
+                        format!("Invalid {name} signature: the message changed after signing{who}")
                     },
                     Verdict::UnknownKey => {
                         format!("{name} signature from an unknown key; it cannot be checked")
                     },
                     Verdict::Untrusted => {
-                        format!("{name} signature{who} is intact, but the signer is not trusted")
+                        format!("Signer not trusted: {name} signature is intact{who}")
                     },
                     Verdict::SignerMismatch => format!(
-                        "{name} signature{who} does not match the sender ({})",
-                        report.addresses.join(", ")
+                        "Signer does not match the sender: {name} signature{who} ({})",
+                        bounded(&report.addresses.join(", "))
                     ),
                 });
             },
-            None if !self.encrypted || self.decrypted => {
+            None if show_unsigned && (!self.encrypted || self.decrypted) => {
                 parts.push(format!("Not signed inside the {name} envelope"))
             },
             None => {},
         }
         parts.join(" · ")
     }
+}
+
+/// Sender-chosen text in a one-line notice: no control characters, bounded.
+fn bounded(text: &str) -> String {
+    const LIMIT: usize = 64;
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= LIMIT {
+        return clean;
+    }
+    let mut short: String = clean.chars().take(LIMIT - 1).collect();
+    short.push('…');
+    short
 }

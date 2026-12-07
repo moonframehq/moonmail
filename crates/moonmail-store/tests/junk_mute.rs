@@ -293,3 +293,227 @@ fn muted_replies_can_follow_the_thread_to_the_archive_per_account() -> Result {
     assert!(seen(dir.path(), remote)?);
     Ok(())
 }
+
+#[test]
+fn spamsieve_filters_only_new_inbox_mail_and_preserves_manual_corrections() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox(ME, "INBOX")?;
+    let junk = archive.mailbox(ME, "Spam")?;
+    archive.mailbox_server_role(junk, Some(MailboxRole::Junk))?;
+    let mut settings = archive.spamsieve_settings()?;
+    assert!(!settings.enabled);
+    ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        Some(1),
+        &message("old@x", None, ME),
+    )?;
+    settings.enabled = true;
+    settings.good_below = 25;
+    archive.configure_spamsieve(settings)?;
+    ingest(
+        &mut archive,
+        dir.path(),
+        junk,
+        Some(7),
+        &message("outside@x", None, ME),
+    )?;
+    assert!(archive.next_spamsieve_job()?.is_none());
+
+    for (uid, score, keyword) in [
+        (2, 50, Some("$junk")),
+        (3, 24, Some("$notjunk")),
+        (4, 25, None),
+    ] {
+        let id = ingest(
+            &mut archive,
+            dir.path(),
+            inbox,
+            Some(uid),
+            &message(&format!("{uid}@x"), None, ME),
+        )?;
+        let job = archive
+            .next_spamsieve_job()?
+            .ok_or("expected a score request")?;
+        assert_eq!(job.training, None);
+        archive.evaluate_spamsieve(&[id], None, true)?;
+        assert_eq!(
+            archive.next_spamsieve_job()?.ok_or("lost filing")?.id,
+            job.id
+        );
+        assert!(archive.finish_spamsieve(job.id, Some(101)).is_err());
+        archive.finish_spamsieve(job.id, Some(score))?;
+        assert_eq!(archive.spamsieve_score(id)?, Some(score));
+        assert_eq!(
+            archive.message_keywords(id)?,
+            keyword.into_iter().collect::<Vec<_>>()
+        );
+        assert!(archive.next_spamsieve_job()?.is_none());
+    }
+    assert_eq!(archive.move_operations()?.len(), 1);
+    let id = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        Some(5),
+        &message("correct@x", None, ME),
+    )?;
+    let obsolete = archive.next_spamsieve_job()?.ok_or("missing job")?;
+    archive.set_junk(&[id], Some(inbox), false, false)?;
+    archive.finish_spamsieve(obsolete.id, Some(99))?;
+    assert_eq!(archive.spamsieve_score(id)?, None);
+    drop(archive);
+    let mut archive = Archive::open(dir.path())?;
+    let feedback = archive.next_spamsieve_job()?.ok_or("missing training")?;
+    assert_eq!(feedback.training, Some(false));
+    archive.finish_spamsieve(feedback.id, None)?;
+    assert_eq!(archive.message_keywords(id)?, ["$notjunk"]);
+
+    let late = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        Some(6),
+        &message("late@x", None, ME),
+    )?;
+    let obsolete = archive.next_spamsieve_job()?.ok_or("missing job")?;
+    settings.enabled = false;
+    archive.configure_spamsieve(settings)?;
+    archive.finish_spamsieve(obsolete.id, Some(100))?;
+    assert!(archive.message_keywords(late)?.is_empty());
+    assert!(archive.next_spamsieve_job()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn spamsieve_scope_changes_and_manual_rescoring() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox(ME, "INBOX")?;
+    let lists = archive.mailbox(ME, "Lists")?;
+    let mut settings = archive.spamsieve_settings()?;
+    settings.enabled = true;
+    settings.mailbox = Some(lists);
+    archive.configure_spamsieve(settings)?;
+    let inbox_id = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        Some(1),
+        &message("inbox@x", None, ME),
+    )?;
+    assert!(archive.next_spamsieve_job()?.is_none());
+    let list_id = ingest(
+        &mut archive,
+        dir.path(),
+        lists,
+        Some(2),
+        &message("lists@x", None, ME),
+    )?;
+    let old_job = archive.next_spamsieve_job()?.ok_or("missing scoped job")?;
+    settings.mailbox = None;
+    archive.configure_spamsieve(settings)?;
+    archive.finish_spamsieve(old_job.id, Some(99))?;
+    assert_eq!(archive.spamsieve_score(list_id)?, None);
+    archive.evaluate_spamsieve(&[inbox_id], None, true)?;
+    let score = archive
+        .next_spamsieve_job()?
+        .ok_or("missing score request")?;
+    assert!(score.manual);
+    archive.finish_spamsieve(score.id, Some(99))?;
+    assert!(archive.message_keywords(inbox_id)?.is_empty());
+    assert_eq!(archive.spamsieve_score(inbox_id)?, Some(99));
+    archive.evaluate_spamsieve(&[list_id], Some(lists), false)?;
+    let evaluate = archive.next_spamsieve_job()?.ok_or("missing evaluation")?;
+    archive.finish_spamsieve(evaluate.id, Some(99))?;
+    assert_eq!(archive.message_keywords(list_id)?, ["$junk"]);
+    Ok(())
+}
+
+#[test]
+fn spamsieve_trains_explicit_moves_and_ignores_copies_and_deletions() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox(ME, "INBOX")?;
+    let junk = archive.mailbox(ME, "Junk")?;
+    let trash = archive.mailbox(ME, "Trash")?;
+    archive.mailbox_server_role(junk, Some(MailboxRole::Junk))?;
+    archive.mailbox_server_role(trash, Some(MailboxRole::Trash))?;
+    let mut settings = archive.spamsieve_settings()?;
+    settings.enabled = true;
+    archive.configure_spamsieve(settings)?;
+    let id = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        None,
+        &message("move@x", None, ME),
+    )?;
+    archive.queue_copies(&[id], Some(inbox), MoveTarget::Folder(junk))?;
+    assert!(archive.next_spamsieve_job()?.is_none());
+    for (from, to, spam) in [
+        (inbox, junk, true),
+        (junk, inbox, false),
+        (inbox, junk, true),
+    ] {
+        archive.queue_moves(&[id], Some(from), MoveTarget::Folder(to))?;
+        let job = archive
+            .next_spamsieve_job()?
+            .ok_or("missing training job")?;
+        assert_eq!(job.training, Some(spam));
+        archive.finish_spamsieve(job.id, None)?;
+    }
+    archive.queue_moves(&[id], Some(junk), MoveTarget::Folder(trash))?;
+    assert!(archive.next_spamsieve_job()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn explicit_reports_use_the_account_learning_folder_and_automatic_scores_use_junk() -> Result {
+    let dir = tempfile::tempdir()?;
+    let mut archive = Archive::open(dir.path())?;
+    let inbox = archive.mailbox(ME, "Inbox")?;
+    let spam = archive.mailbox(ME, "Junk")?;
+    let learn = archive.mailbox(ME, "Train as spam")?;
+    let trash = archive.mailbox(ME, "Trash")?;
+    archive.mailbox_server_role(spam, Some(MailboxRole::Junk))?;
+    archive.mailbox_server_role(trash, Some(MailboxRole::Trash))?;
+    assert!(
+        archive
+            .set_junk_report_folder("other@example.org", Some(learn))
+            .is_err()
+    );
+    archive.set_junk_report_folder(ME, Some(learn))?;
+    let mut settings = archive.spamsieve_settings()?;
+    settings.enabled = true;
+    archive.configure_spamsieve(settings)?;
+    let reported = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        None,
+        &message("report@x", None, ME),
+    )?;
+    let filtered = ingest(
+        &mut archive,
+        dir.path(),
+        inbox,
+        Some(8),
+        &message("filter@x", None, ME),
+    )?;
+    let job = archive.next_spamsieve_job()?.ok_or("filter job")?;
+    archive.finish_spamsieve(job.id, Some(99))?;
+    assert_eq!(archive.move_operations()?[0].destination_id, spam);
+    archive.set_junk(&[reported], Some(inbox), false, true)?;
+    assert_eq!(folders(dir.path(), reported)?, [learn]);
+    assert!(archive.remote_image_policy(reported)?.0);
+    archive.set_junk(&[reported], None, false, false)?;
+    assert_eq!(folders(dir.path(), reported)?, [inbox]);
+    assert_eq!(archive.remote_image_policy(reported)?, (false, true));
+    archive.queue_moves(&[reported], Some(inbox), MoveTarget::Folder(trash))?;
+    assert!(archive.remote_image_policy(reported)?.0);
+    assert!(archive.remote_image_policy(filtered)?.0);
+    Ok(())
+}

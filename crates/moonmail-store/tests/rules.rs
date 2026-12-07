@@ -259,9 +259,24 @@ fn subject_move_runs_at_entry_and_rejects_cycles() -> Result {
     );
     let remote = ingest(&mut archive, &blobs, inbox, "remote", Some(7))?;
     assert!(archive.has_pending_move(remote)?);
+    // The queued move already shows the message filed: Inbox no longer lists
+    // it, so the preview of what Inbox holds does not either.
     let (matches, more) = archive.preview_entry_rule(inbox, Some(&invoice.predicate), 10)?;
-    assert_eq!(matches.iter().map(|m| m.id).collect::<Vec<_>>(), [remote]);
+    assert!(matches.is_empty());
     assert!(!more);
+    let filed_ids: Vec<_> = archive
+        .page(
+            &MailQuery {
+                mailbox: Some(filed),
+                ..Default::default()
+            },
+            10,
+        )?
+        .rows
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert!(filed_ids.contains(&remote) && filed_ids.contains(&local));
     assert_eq!(archive.keyword_rule_runs(None)?.len(), 2);
     Ok(())
 }

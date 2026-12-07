@@ -22,6 +22,7 @@ moonmail-store.workspace           = true
 native-tls.workspace               = true
 oauth2.workspace                   = true
 open.workspace                     = true
+regex.workspace                    = true
 reqwest.workspace                  = true
 rpassword.workspace                = true
 rustls.workspace                   = true
@@ -47,6 +48,10 @@ security-framework.workspace = true
 moonmail-crypto.workspace     = true
 moonmail-test-maild.workspace = true
 rusqlite.workspace            = true
+
+[features]
+# No account can change its server: see `WriteAccess`.
+read-only = []
 
 [lints]
 workspace = true

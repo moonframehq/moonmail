@@ -98,6 +98,8 @@ local function scrub(node)
 		copy.id = "scrambled-" .. node.id
 		copy.count = node.count
 		copy.row_height = node.row_height
+		copy.follow = node.follow
+		copy.scrollbar = node.scrollbar
 		copy.row = function(index) return scrub(node.row(index)) end
 	elseif kind == "popover" then
 		return scrub(if node.open then node.content else node[1])

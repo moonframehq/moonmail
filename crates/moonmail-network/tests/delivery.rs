@@ -1,9 +1,15 @@
 use {
     moonmail_core::BlobStore,
-    moonmail_network::{Submission, SubmissionFailure, transmit_queued},
+    moonmail_network::{Submission, SubmissionFailure, WriteAccess, transmit_queued},
     moonmail_store::{Archive, Draft, FileBlobs},
 };
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Permission to change the test server, from a writable synthetic account.
+#[allow(unused_qualifications)]
+fn write() -> moonmail_network::Result<moonmail_network::WriteAccess> {
+    moonmail_network::Account::fastmail("writer@example.org")?.write_access()
+}
 
 #[test]
 fn disconnected_outbox_account_is_rejected_before_credentials_or_submission() -> Result {
@@ -33,6 +39,7 @@ impl Submission for Fake {
     type Error = Failure;
     fn submit(
         &mut self,
+        _access: &WriteAccess,
         sender: &str,
         recipients: &[String],
         raw: &[u8],
@@ -82,17 +89,27 @@ fn explicit_retry_of_pre_submission_failure_reuses_identical_mime_and_envelope()
         failure: Some(true),
         calls: Vec::new(),
     };
-    assert!(transmit_queued(&archive, "other@example.org", id, &blobs, &mut fake).is_err());
+    assert!(
+        transmit_queued(
+            &archive,
+            &write()?,
+            "other@example.org",
+            id,
+            &blobs,
+            &mut fake
+        )
+        .is_err()
+    );
     assert!(fake.calls.is_empty());
-    assert!(transmit_queued(&archive, "me@example.org", id, &blobs, &mut fake).is_err());
+    assert!(transmit_queued(&archive, &write()?, "me@example.org", id, &blobs, &mut fake).is_err());
     assert_eq!(archive.outbox_item(id)?.state, "failed");
-    assert!(transmit_queued(&archive, "me@example.org", id, &blobs, &mut fake).is_err());
+    assert!(transmit_queued(&archive, &write()?, "me@example.org", id, &blobs, &mut fake).is_err());
     assert_eq!(fake.calls.len(), 1);
     drop(archive);
     let archive = Archive::open(dir.path())?;
     archive.retry_outbox(id)?;
     fake.failure = None;
-    transmit_queued(&archive, "me@example.org", id, &blobs, &mut fake)?;
+    transmit_queued(&archive, &write()?, "me@example.org", id, &blobs, &mut fake)?;
     assert_eq!(fake.calls[0], fake.calls[1]);
     assert_eq!(archive.outbox_item(id)?.state, "sent");
     assert!(archive.retry_outbox(id).is_err());
@@ -127,13 +144,13 @@ fn lost_acknowledgment_never_retries_and_cancel_winning_the_claim_prevents_submi
         failure: Some(false),
         calls: Vec::new(),
     };
-    assert!(transmit_queued(&archive, "me@example.org", id, &blobs, &mut fake).is_err());
+    assert!(transmit_queued(&archive, &write()?, "me@example.org", id, &blobs, &mut fake).is_err());
     assert_eq!(archive.outbox_item(id)?.state, "unknown");
     drop(archive);
     let mut archive = Archive::open(dir.path())?;
     assert!(archive.retry_outbox(id).is_err());
     assert!(archive.restore_outbox_draft(id, "replacement").is_err());
-    assert!(transmit_queued(&archive, "me@example.org", id, &blobs, &mut fake).is_err());
+    assert!(transmit_queued(&archive, &write()?, "me@example.org", id, &blobs, &mut fake).is_err());
     assert_eq!(fake.calls.len(), 1);
     let cancelled = queue(&mut archive, &blobs, "cancelled")?;
     let racing = CancelWhileReading {
@@ -141,7 +158,17 @@ fn lost_acknowledgment_never_retries_and_cancel_winning_the_claim_prevents_submi
         blobs: &blobs,
         id: cancelled,
     };
-    assert!(transmit_queued(&archive, "me@example.org", cancelled, &racing, &mut fake).is_err());
+    assert!(
+        transmit_queued(
+            &archive,
+            &write()?,
+            "me@example.org",
+            cancelled,
+            &racing,
+            &mut fake
+        )
+        .is_err()
+    );
     assert_eq!(archive.outbox_item(cancelled)?.state, "cancelled");
     assert_eq!(fake.calls.len(), 1);
     Ok(())

@@ -143,6 +143,7 @@ fn encrypted_mail_waits_for_an_explicit_decrypt() -> Result {
 /// A throwaway keychain holding the synthetic identity; never the user's.
 struct TestKeychain {
     _directory: tempfile::TempDir,
+    keychain: security_framework::os::macos::keychain::SecKeychain,
     engine: AppleSmime,
 }
 
@@ -159,6 +160,7 @@ fn test_keychain() -> Result<TestKeychain> {
     options.import(&fixture("alice.p12")?)?;
     Ok(TestKeychain {
         _directory: directory,
+        keychain: keychain.clone(),
         engine: AppleSmime::new()
             .with_keychains(vec![keychain])
             .with_anchors(vec![certificate("ca.pem")?]),
@@ -271,6 +273,21 @@ fn encrypted_outgoing_mail_is_enveloped_for_every_recipient() -> Result {
         &keys.engine,
     );
     assert!(missing.is_err_and(|error| error.to_string().contains("carol@example.test")));
+    // A certificate that matches the address but does not chain to a trusted
+    // anchor is refused rather than silently used.
+    let unanchored = AppleSmime::new().with_keychains(vec![keys.keychain.clone()]);
+    let untrusted = protect(
+        &raw,
+        "alice@example.test",
+        &alice(),
+        Protection {
+            sign: false,
+            ..protection
+        },
+        &unanchored,
+        &unanchored,
+    );
+    assert!(untrusted.is_err_and(|error| error.to_string().contains("not trusted")));
     Ok(())
 }
 

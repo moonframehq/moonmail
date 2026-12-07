@@ -84,10 +84,17 @@ fn expect(input: &[u8], tag: u8) -> Option<Element<'_>> {
 
 /// Whether `der` is a ContentInfo holding SignedData over plain `id-data`.
 pub fn is_plain_signed_data(der: &[u8]) -> bool {
-    plain_signed_data(der).is_some()
+    plain_signed_data(der, false).is_some()
 }
 
-fn plain_signed_data(der: &[u8]) -> Option<()> {
+/// Whether `der` is a detached ContentInfo holding SignedData over `id-data`
+/// with no encapsulated `eContent` field (so verification covers detached bytes
+/// and cannot trigger EnvelopedData private-key access or spoof embedded text).
+pub fn is_detached_signed_data(der: &[u8]) -> bool {
+    plain_signed_data(der, true).is_some()
+}
+
+fn plain_signed_data(der: &[u8], require_detached: bool) -> Option<()> {
     // The parse must be exact: bytes after the ContentInfo, after its [0]
     // field, or after the SignedData could hold another structure that the
     // decoder reads but this walk never saw.
@@ -103,7 +110,13 @@ fn plain_signed_data(der: &[u8]) -> Option<()> {
     let digests = expect(version.rest, SET)?;
     let encapsulated = expect(digests.rest, SEQUENCE)?;
     let inner_type = expect(encapsulated.contents, OID)?;
-    (inner_type.contents == ID_DATA).then_some(())
+    if inner_type.contents != ID_DATA {
+        return None;
+    }
+    if require_detached && !inner_type.rest.is_empty() {
+        return None;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -239,5 +252,32 @@ pub(crate) mod tests {
         assert!(!is_plain_signed_data(&info(ID_ENVELOPED_DATA)));
         // A primitive element cannot use indefinite length.
         assert!(!is_plain_signed_data(&[0x30, 0x80, 0x06, 0x80, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn detached_signed_data_rejects_enveloped_and_embedded_content() {
+        assert!(is_detached_signed_data(&signed_data(ID_DATA)));
+        assert!(!is_detached_signed_data(&signed_data(ID_ENVELOPED_DATA)));
+        // SignedData carrying embedded eContent [0] EXPLICIT OCTET STRING.
+        let encapsulated = tlv(
+            SEQUENCE,
+            &[tlv(OID, ID_DATA), tlv(EXPLICIT_0, &tlv(0x04, b"Hello"))].concat(),
+        );
+        let signed = tlv(
+            SEQUENCE,
+            &[
+                tlv(INTEGER, &[1]),
+                tlv(SET, &[]),
+                encapsulated,
+                tlv(SET, &[]),
+            ]
+            .concat(),
+        );
+        let attached = tlv(
+            SEQUENCE,
+            &[tlv(OID, ID_SIGNED_DATA), tlv(EXPLICIT_0, &signed)].concat(),
+        );
+        assert!(is_plain_signed_data(&attached));
+        assert!(!is_detached_signed_data(&attached));
     }
 }

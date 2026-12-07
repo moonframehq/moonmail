@@ -40,6 +40,8 @@ pub enum GpgError {
 pub struct Gpg {
     program: PathBuf,
     home: Option<PathBuf>,
+    retrieve: bool,
+    keys: std::collections::BTreeMap<String, String>,
 }
 
 /// Apps opened from Finder do not inherit a shell PATH, so look in the usual
@@ -57,6 +59,8 @@ impl Gpg {
         Self {
             program: program.into(),
             home: None,
+            retrieve: false,
+            keys: Default::default(),
         }
     }
 
@@ -87,12 +91,42 @@ impl Gpg {
         self
     }
 
+    pub fn with_key_lookup(mut self) -> Self {
+        self.retrieve = true;
+        self
+    }
+    pub fn with_keys(mut self, keys: std::collections::BTreeMap<String, String>) -> Self {
+        self.keys = keys;
+        self
+    }
+    fn selector(&self, address: &str) -> String {
+        self.keys
+            .get(&address.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| format!("<{address}>"))
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         if let Some(home) = &self.home {
             command.arg("--homedir").arg(home);
         }
-        command.args(["--batch", "--no-tty", "--no-auto-key-retrieve"]);
+        command.args([
+            "--batch",
+            "--no-tty",
+            if self.retrieve {
+                "--auto-key-retrieve"
+            } else {
+                "--no-auto-key-retrieve"
+            },
+            "--max-output",
+            "67108864",
+        ]);
+        if self.retrieve {
+            command.args(["--auto-key-locate", "local,wkd"]);
+        } else {
+            command.args(["--auto-key-locate", "clear,local"]);
+        }
         command
     }
 
@@ -143,49 +177,87 @@ impl Gpg {
         })
     }
 
-    /// Addresses the key's user IDs bind; see [`bound_addresses`].
-    fn addresses(&self, fingerprint: &str, valid: bool) -> Result<Vec<String>, GpgError> {
+    /// The key's user IDs that may be shown; see [`bound_user_ids`].
+    fn user_ids(&self, fingerprint: &str, valid: bool) -> Result<Vec<String>, GpgError> {
+        if fingerprint.len() < 16 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
         let mut command = self.command();
         command.args([
             "--with-colons",
             "--fixed-list-mode",
             "--list-keys",
+            "--",
             fingerprint,
         ]);
         let run = self.run(command, &[])?;
-        Ok(bound_addresses(
-            &String::from_utf8_lossy(&run.stdout),
-            valid,
-        ))
+        Ok(bound_user_ids(&String::from_utf8_lossy(&run.stdout), valid))
     }
 
     fn verification(&self, status: &[String]) -> Result<Option<Verification>, GpgError> {
         let Some(signature) = Signature::parse(status) else {
             return Ok(None);
         };
-        let addresses = match &signature.fingerprint {
+        // The name gpg prints with GOODSIG is the key's primary user ID, which
+        // the key holder chooses and nobody need have certified. Show and bind
+        // only user IDs from the listing, which for a good signature are the
+        // ones GnuPG holds valid.
+        let (signer, addresses) = match &signature.fingerprint {
             Some(fingerprint) => {
-                self.addresses(fingerprint, signature.status == SignatureStatus::Valid)?
+                let ids = self.user_ids(fingerprint, signature.status == SignatureStatus::Valid)?;
+                let addresses = ids.iter().filter_map(|id| email(id)).collect();
+                (ids.into_iter().next().unwrap_or_default(), addresses)
             },
             // Without VALIDSIG the user ID cannot be looked up, so a good
             // signature binds no address.
-            None if signature.status == SignatureStatus::Valid => Vec::new(),
-            None => email(&signature.signer).into_iter().collect(),
+            None if signature.status == SignatureStatus::Valid => (String::new(), Vec::new()),
+            None => (
+                signature.signer.clone(),
+                email(&signature.signer).into_iter().collect(),
+            ),
         };
         Ok(Some(Verification {
+            certificate: None,
+            details: status
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        keyword_of(s),
+                        "VALIDSIG"
+                            | "GOODSIG"
+                            | "BADSIG"
+                            | "ERRSIG"
+                            | "NO_PUBKEY"
+                            | "TRUST_FULLY"
+                            | "TRUST_MARGINAL"
+                            | "TRUST_UNDEFINED"
+                            | "TRUST_ULTIMATE"
+                            | "EXPKEYSIG"
+                            | "REVKEYSIG"
+                    )
+                })
+                .map(|s| {
+                    s.chars()
+                        .filter(|c| !c.is_control())
+                        .take(512)
+                        .collect::<String>()
+                })
+                .take(16)
+                .collect::<Vec<_>>()
+                .join("\n"),
             status: signature.status,
-            signer: signature.signer,
+            signer,
             addresses,
         }))
     }
 }
 
-/// Addresses of the user IDs in a `--with-colons` listing. Anyone can add a
-/// user ID to their own key, so for a good signature (`valid`) only user IDs
-/// that GnuPG's trust model holds valid count: fully (`f`), ultimately (`u`)
-/// or marginally (`m`). An untrusted signature binds nothing either way; its
+/// User IDs in a `--with-colons` listing. Anyone can add a user ID to their
+/// own key, so for a good signature (`valid`) only user IDs that GnuPG holds
+/// fully (`f`) or ultimately (`u`) valid count; marginal validity is what gpg
+/// itself warns about. An untrusted signature binds nothing either way; its
 /// claimed, unrevoked and unexpired user IDs are shown for information only.
-fn bound_addresses(listing: &str, valid: bool) -> Vec<String> {
+fn bound_user_ids(listing: &str, valid: bool) -> Vec<String> {
     listing
         .lines()
         .filter(|line| line.starts_with("uid:"))
@@ -193,7 +265,7 @@ fn bound_addresses(listing: &str, valid: bool) -> Vec<String> {
             let fields: Vec<&str> = line.split(':').collect();
             let validity = fields.get(1).copied().unwrap_or_default();
             let binds = if valid {
-                matches!(validity, "f" | "u" | "m")
+                matches!(validity, "f" | "u")
             } else {
                 !matches!(validity, "r" | "e" | "i")
             };
@@ -201,7 +273,14 @@ fn bound_addresses(listing: &str, valid: bool) -> Vec<String> {
                 .then(|| fields.get(9).map(|uid| unescape(uid)))
                 .flatten()
         })
-        .filter_map(|uid| email(&uid))
+        .collect()
+}
+
+#[cfg(test)]
+fn bound_addresses(listing: &str, valid: bool) -> Vec<String> {
+    bound_user_ids(listing, valid)
+        .iter()
+        .filter_map(|id| email(id))
         .collect()
 }
 
@@ -285,11 +364,24 @@ impl Signature {
                     SignatureStatus::Invalid
                 }),
                 "VALIDSIG" => {
-                    // The last field is the primary key fingerprint.
-                    fingerprint = line.split(' ').next_back().map(str::to_owned);
+                    // Per GnuPG doc/DETAILS: field 10 is optional primary-key-fpr,
+                    // field 1 is signing key/subkey fingerprint, field 9 is 2-char sig-class.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let candidate = fields
+                        .get(10)
+                        .or_else(|| {
+                            fields.get(9).filter(|f| {
+                                f.len() != 2 || !f.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        })
+                        .or_else(|| fields.get(1))
+                        .copied();
+                    fingerprint = candidate.filter(|fpr| !fpr.is_empty()).map(str::to_owned);
                     None
                 },
-                "TRUST_FULLY" | "TRUST_ULTIMATE" | "TRUST_MARGINAL" => {
+                // TRUST_MARGINAL is the validity gpg warns about ("not
+                // certified with sufficiently trusted signatures").
+                "TRUST_FULLY" | "TRUST_ULTIMATE" => {
                     trusted = true;
                     None
                 },
@@ -306,7 +398,7 @@ impl Signature {
                 let signer = if keyword == "ERRSIG" {
                     String::new()
                 } else {
-                    unescape(&rest)
+                    unpercent(&rest)
                 };
                 result = Some((status, signer));
             }
@@ -356,6 +448,26 @@ fn unescape(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Status lines escape `%`, CR, LF and control bytes in user text as `%XX`.
+fn unpercent(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = value.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The address in `Name <address>`, or a bare address user ID.
 fn email(uid: &str) -> Option<String> {
     let address = match (uid.rfind('<'), uid.rfind('>')) {
@@ -377,12 +489,28 @@ impl Verifier for Gpg {
         let run = self.run(command, content)?;
         if !is_detached(&run.status) {
             return Ok(Verification {
+                certificate: None,
+                details: String::new(),
                 status: SignatureStatus::Invalid,
                 signer: String::new(),
                 addresses: Vec::new(),
             });
         }
         self.verification(&run.status)?.ok_or(GpgError::NoResult)
+    }
+}
+
+impl crate::InlineVerifier for Gpg {
+    fn verify_inline(&self, payload: &[u8]) -> Result<Opened, GpgError> {
+        let mut command = self.command();
+        command.args(["--output", "-", "--verify"]);
+        let run = self.run(command, payload)?;
+        let signature = self.verification(&run.status)?.ok_or(GpgError::NoResult)?;
+        Ok(Opened {
+            signature: Some(signature),
+            content: run.stdout,
+            encrypted: false,
+        })
     }
 }
 
@@ -393,6 +521,20 @@ impl Opener for Gpg {
         let mut command = self.command();
         command.arg("--decrypt");
         let run = self.run(command, payload)?;
+        // An armored `PGP MESSAGE` may be signed without being encrypted. gpg
+        // then reports literal data and a signature, and no decryption at all.
+        if run.success
+            && !run.has("BEGIN_DECRYPTION")
+            && !run.has("DECRYPTION_OKAY")
+            && !run.has("DECRYPTION_FAILED")
+            && run.has("PLAINTEXT")
+        {
+            return Ok(Opened {
+                signature: self.verification(&run.status)?,
+                content: run.stdout,
+                encrypted: false,
+            });
+        }
         if !run.has("DECRYPTION_OKAY") || run.has("DECRYPTION_FAILED") {
             return Err(if run.has("NO_SECKEY") {
                 GpgError::NoSecretKey
@@ -421,7 +563,7 @@ impl Signer for Gpg {
                 "SHA256",
                 "--local-user",
             ])
-            .arg(format!("<{sender}>"));
+            .arg(self.selector(sender));
         let run = self.run(command, content)?;
         let created = run
             .status
@@ -455,7 +597,7 @@ impl Encryptor for Gpg {
         let mut command = self.command();
         command.args(["--armor", "--encrypt"]);
         for recipient in recipients {
-            command.arg("--recipient").arg(format!("<{recipient}>"));
+            command.arg("--recipient").arg(self.selector(recipient));
         }
         let run = self.run(command, content)?;
         if let Some(line) = run
@@ -497,6 +639,15 @@ mod tests {
         assert_eq!(parsed.and_then(|s| s.fingerprint).as_deref(), Some("FPR"));
         let trusted = lines("GOODSIG 1234 Alice <a@example.test>\nTRUST_ULTIMATE 0 pgp");
         assert!(Signature::parse(&trusted).is_some_and(|s| s.status == SignatureStatus::Valid));
+        let marginal = lines("GOODSIG 1234 Alice <a@example.test>\nTRUST_MARGINAL 0 pgp");
+        assert!(
+            Signature::parse(&marginal).is_some_and(|s| s.status == SignatureStatus::Untrusted)
+        );
+        let escaped = lines("EXPKEYSIG 1234 Bank 100%25 <a@example.test>");
+        assert_eq!(
+            Signature::parse(&escaped).map(|s| s.signer).as_deref(),
+            Some("Bank 100% <a@example.test>")
+        );
     }
 
     #[test]
@@ -538,7 +689,7 @@ mod tests {
         let listing = "pub:u:255:22:K:1::::::scESC:\nuid:u::::1::H::Alice <alice@example.test>::::::::::0:\nuid:f::::1::H::Work <work@example.test>::::::::::0:\nuid:m::::1::H::m@example.test::::::::::0:\nuid:-::::1::H::Claimed <ceo@example.test>::::::::::0:\nuid:q::::1::H::q@example.test::::::::::0:\nuid:r::::1::H::Old <old@example.test>::::::::::0:\nuid:e::::1::H::e@example.test::::::::::0:";
         assert_eq!(
             bound_addresses(listing, true),
-            ["alice@example.test", "work@example.test", "m@example.test"]
+            ["alice@example.test", "work@example.test"]
         );
         assert_eq!(
             bound_addresses(listing, false),

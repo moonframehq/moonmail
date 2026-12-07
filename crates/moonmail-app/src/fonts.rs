@@ -40,6 +40,7 @@ impl ReaderFont {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub security: crate::security_settings::SecuritySettings,
     pub interface_family: String,
     pub list_family: String,
     pub font_size: u16,
@@ -47,7 +48,11 @@ pub struct Preferences {
     pub reader: ReaderFont,
     pub reader_renderer: crate::reader_backend::Renderer,
     pub load_remote_images: bool,
+    pub trusted_remote_images: bool,
     pub threaded: bool,
+    pub sort: moonmail_core::SortField,
+    pub sort_ascending: bool,
+    pub related_ascending: bool,
     pub mark_read: bool,
     /// Zero is manual; automatic synchronization only runs while the app is open.
     pub sync_minutes: u16,
@@ -64,6 +69,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            security: Default::default(),
             interface_family: ".AppleSystemUIFont".into(),
             list_family: "JetBrains Mono".into(),
             font_size: 12,
@@ -71,7 +77,11 @@ impl Default for Preferences {
             reader: ReaderFont::default(),
             reader_renderer: Default::default(),
             load_remote_images: false,
+            trusted_remote_images: false,
             threaded: false,
+            sort: moonmail_core::SortField::Date,
+            sort_ascending: false,
+            related_ascending: false,
             mark_read: true,
             sync_minutes: 15,
             sync_paused: false,
@@ -98,6 +108,7 @@ impl Preferences {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.security.validate()?;
         self.columns.validate()?;
         if let Some(toolbar) = &self.toolbar {
             crate::toolbar::validate(toolbar)?;

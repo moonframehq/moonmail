@@ -64,10 +64,12 @@ impl Mail {
             self.keyword_after = 0;
             return Ok(());
         }
-        anyhow::ensure!(
-            self.tag_account()? == account,
-            "Tag account changed; reopen Tags"
-        );
+        if !matches!(action, "keyword_retry" | "keyword_discard") {
+            anyhow::ensure!(
+                self.tag_account()? == account,
+                "Tag account changed; reopen Tags"
+            );
+        }
         match action {
             "gmail_label_set" | "keyword_set" => {
                 let ids = self.move_selection();
@@ -80,20 +82,26 @@ impl Mail {
                     .get("value")
                     .and_then(Data::as_bool)
                     .context("Choose add or remove")?;
-                let count = if action == "gmail_label_set" {
-                    self.archive_mut()?
-                        .set_gmail_labels(&ids, text("keyword"), value)?
-                } else {
-                    self.archive_mut()?
-                        .set_keywords(&ids, text("keyword"), value)?
-                };
+                let keyword = text("keyword").to_owned();
+                let gmail = action == "gmail_label_set";
+                let count = self.write_high("set_keywords", move |archive| {
+                    if gmail {
+                        archive.set_gmail_labels(&ids, &keyword, value)
+                    } else {
+                        archive.set_keywords(&ids, &keyword, value)
+                    }
+                })?;
                 self.workers.flush(account);
                 self.refresh()?;
                 self.status = format!("Updated keywords on {count} selected message(s)");
             },
             "keyword_label" => {
-                self.archive()?
-                    .set_keyword_label(account, text("keyword"), text("label"))?;
+                let account_owned = account.to_owned();
+                let keyword = text("keyword").to_owned();
+                let label = text("label").to_owned();
+                self.write_high("set_keyword_label", move |archive| {
+                    archive.set_keyword_label(&account_owned, &keyword, &label)
+                })?;
                 self.refresh()?;
                 self.status = "Tag label saved for this account".into();
             },
@@ -130,10 +138,12 @@ impl Mail {
                     "Keyword operation changed or belongs to another account"
                 );
                 if action == "keyword_retry" {
-                    self.archive()?.retry_keyword(id)?;
+                    self.write_high("retry_keyword", move |archive| archive.retry_keyword(id))?;
                     self.workers.flush(account);
                 } else {
-                    self.archive()?.discard_keyword(id)?;
+                    self.write_high("discard_keyword", move |archive| {
+                        archive.discard_keyword(id)
+                    })?;
                 }
                 self.status = "Keyword recovery saved; Sync to refresh server state".into();
             },
@@ -185,9 +195,14 @@ mod tests {
             "UPDATE occurrences SET epoch=7,uid=1 WHERE message_id=?1",
             [ids[0].0 as i64],
         )?;
-        mail.archive_mut()?.set_keywords(&ids, "pending", true)?;
+        let ids_for_write = ids.clone();
+        mail.write_high("test_set_keywords", move |archive| {
+            archive.set_keywords(&ids_for_write, "pending", true)
+        })?;
         let op = mail.archive()?.keyword_operations(&account, 0)?[0].id;
-        mail.archive()?.block_keyword(op, "Unsupported")?;
+        mail.write_high("test_block_keyword", move |archive| {
+            archive.block_keyword(op, "Unsupported")
+        })?;
         assert!(
             mail.handle(data(
                 json!({"action":"keyword_discard","account":"other@example.org","id":op})
@@ -203,7 +218,9 @@ mod tests {
             mail.archive()?.keyword_operations(&account, 0)?[0].state,
             "queued"
         );
-        mail.archive()?.block_keyword(op, "Unsupported")?;
+        mail.write_high("test_block_keyword", move |archive| {
+            archive.block_keyword(op, "Unsupported")
+        })?;
         mail.handle(data(
             json!({"action":"keyword_discard","account":account,"id":op}),
         ))?;

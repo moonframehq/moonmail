@@ -1,7 +1,7 @@
 use {
     super::{args::Args, read::page},
     anyhow::{Context, Result, bail},
-    moonmail_core::{MailQuery, MailRepository, MailboxRole, MessageId},
+    moonmail_core::{BlobStore, MailQuery, MailRepository, MailboxRole, MessageId},
     moonmail_network::{Account, Auth, Keychain},
     moonmail_store::{Archive, Draft, FileBlobs, KeywordRule, MoveTarget},
     serde_json::{Value, json},
@@ -145,6 +145,10 @@ pub fn call(root: &Path, source: &str, name: &str, args: &Args<'_>) -> Result<(V
         "update_draft" => {
             let id = args.required("id")?;
             let mut draft = archive.draft(id)?.context("No draft with that ID")?;
+            anyhow::ensure!(
+                draft.redirect.is_none(),
+                "Redirected messages cannot be edited"
+            );
             for (key, field) in [
                 ("to", &mut draft.recipients),
                 ("cc", &mut draft.cc),
@@ -357,7 +361,28 @@ fn draft(root: &Path, archive: &Archive, args: &Args<'_>) -> Result<Draft> {
                 configured => configured.context("Connect an account first")?,
             };
             let identities = archive.identities(&account)?;
-            let identity = moonmail_network::choose_identity(&identities, &account, Some(&headers));
+            let account_config = Account::load_for(root, &account)?;
+            let identity = if let Some(account_config) = &account_config {
+                let delivered_to =
+                    if !account_config.address_pattern.is_empty() || !identities.is_empty() {
+                        archive
+                            .message_blob(id)
+                            .ok()
+                            .and_then(|blob| FileBlobs::new(root).get(&blob).ok())
+                            .map(|raw| moonmail_mime::delivered_to_addresses(&raw))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                moonmail_network::choose_identity_for_account(
+                    account_config,
+                    &identities,
+                    Some(&headers),
+                    &delivered_to,
+                )
+            } else {
+                moonmail_network::choose_identity(&identities, &account, Some(&headers))
+            };
             if forward.is_some() {
                 let mut draft = moonmail_network::compose_forward(&detail, &headers, &account)?;
                 draft.identity = identity;
@@ -369,13 +394,23 @@ fn draft(root: &Path, archive: &Archive, args: &Args<'_>) -> Result<Draft> {
                 } else {
                     moonmail_network::ReplyMode::Sender
                 };
-                let mut draft = moonmail_network::compose_reply_with_identities(
-                    &detail,
-                    headers,
-                    &account,
-                    mode,
-                    &identities,
-                )?;
+                let mut draft = if let Some(account_config) = &account_config {
+                    moonmail_network::compose_reply_for_account(
+                        &detail,
+                        headers,
+                        account_config,
+                        mode,
+                        &identities,
+                    )?
+                } else {
+                    moonmail_network::compose_reply_with_identities(
+                        &detail,
+                        headers,
+                        &account,
+                        mode,
+                        &identities,
+                    )?
+                };
                 draft.identity = identity;
                 draft
             }

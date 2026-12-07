@@ -3,6 +3,7 @@ default-members = ["crates/moonmail-app"]
 members = [
   "crates/moonmail-app",
   "crates/moonmail-bench",
+  "crates/moonmail-calendar",
   "crates/moonmail-core",
   "crates/moonmail-crypto",
   "crates/moonmail-mime",
@@ -24,7 +25,8 @@ version      = "0.1.0"
 ammonia                  = "4"
 anyhow                   = "1"
 base64                   = "0.22"
-chrono                   = { default-features = false, features = ["std"], version = "0.4" }
+chrono                   = { default-features = false, features = ["clock", "std"], version = "0.4" }
+chrono-tz                = "0.10"
 core-text                = "21"
 criterion                = "0.8"
 css-inline               = { default-features = false, version = "0.25" }
@@ -42,7 +44,8 @@ mail-parser              = { features = ["full_encoding"], version = "1.0.1" }
 mail-send                = { default-features = false, features = ["aws_lc_rs", "tls12"], version = "0.7" }
 mailparse                = "0.18"
 markdown                 = "1"
-moonframe                = { default-features = false, features = ["acp", "browser", "chat", "dock", "markdown", "status-item", "studio"], git = "https://github.com/moonframehq/moonframe", rev = "5013102745efa0d4f74626385f1d1c40399f70d9" }
+moonframe                = { default-features = false, features = ["acp", "browser", "chat", "dock", "markdown", "status-item", "studio"], git = "https://github.com/moonframehq/moonframe", rev = "599dc4ae8e3c2371f9356928abd70d0000e4e96e" }
+moonmail-calendar        = { path = "crates/moonmail-calendar" }
 moonmail-core            = { path = "crates/moonmail-core" }
 moonmail-crypto          = { path = "crates/moonmail-crypto" }
 moonmail-mime            = { path = "crates/moonmail-mime" }
@@ -55,7 +58,9 @@ oauth2                   = { default-features = false, version = "5" }
 open                     = "5"
 percent-encoding         = "2"
 rcgen                    = { default-features = false, features = ["aws_lc_rs", "pem"], version = "0.14.10" }
+regex                    = "1"
 reqwest                  = { default-features = false, features = ["blocking", "json", "rustls-tls"], version = "0.12" }
+roxmltree                = "0.21"
 rpassword                = "7"
 rusqlite                 = { features = ["bundled"], version = "0.41.0" }
 rustix                   = { features = ["fs"], version = "1" }

@@ -27,10 +27,14 @@ fn select<T: Read + Write>(
     session: &mut imap::Session<T>,
     folder: &str,
     condstore: bool,
+    examine: bool,
 ) -> crate::Result<(u32, u32, Option<u64>)> {
     let folder = crate::imap_copy::mailbox(folder)?;
     let parameter = if condstore { " (CONDSTORE)" } else { "" };
-    let data = session.run_command_and_read_response(format!("SELECT {folder}{parameter}"))?;
+    // EXAMINE opens the mailbox read-only: the server keeps \Recent and
+    // never expunges on a later selection change.
+    let verb = if examine { "EXAMINE" } else { "SELECT" };
+    let data = session.run_command_and_read_response(format!("{verb} {folder}{parameter}"))?;
     let mut remaining = data.as_slice();
     let (mut epoch, mut next, mut modseq) = (None, None, None);
     while !remaining.is_empty() {
@@ -63,6 +67,7 @@ pub(crate) fn scan<T: Read + Write, S>(
     session: &mut imap::Session<T>,
     folder: &str,
     gmail: bool,
+    examine: bool,
     mut sink: impl FnMut(u32, u32, &[RemoteMessage]) -> Result<(), S>,
 ) -> Result<(), ScanError<Error, S>> {
     changes(
@@ -71,6 +76,7 @@ pub(crate) fn scan<T: Read + Write, S>(
         false,
         false,
         gmail,
+        examine,
         None,
         |epoch, upper, batch| match batch {
             InventoryBatch::Metadata(rows) => sink(epoch, upper, rows),
@@ -80,16 +86,19 @@ pub(crate) fn scan<T: Read + Write, S>(
     Ok(())
 }
 
+// Each flag is one server capability or account mode, read once at connect.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn changes<T: Read + Write, S>(
     session: &mut imap::Session<T>,
     folder: &str,
     condstore: bool,
     qresync: bool,
     gmail: bool,
+    examine: bool,
     previous: Option<SyncCheckpoint>,
     mut sink: impl FnMut(u32, u32, InventoryBatch<'_>) -> Result<(), S>,
 ) -> Result<ScanOutcome, ScanError<Error, S>> {
-    let (epoch, upper, modseq) = select(session, folder, condstore)?;
+    let (epoch, upper, modseq) = select(session, folder, condstore, examine)?;
     let previous = previous.filter(|p| {
         p.epoch == epoch && p.upper <= upper && modseq.is_some_and(|n| n >= p.highest_modseq)
     });

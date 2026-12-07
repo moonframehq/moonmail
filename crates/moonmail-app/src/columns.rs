@@ -3,6 +3,10 @@ use {
     serde::{Deserialize, Serialize},
 };
 
+pub const MIN_COLUMN_WIDTH: u16 = 64;
+pub const MAX_COLUMN_WIDTH: u16 = 520;
+pub const MAX_FIXED_TOTAL_WIDTH: u32 = 1200;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
@@ -10,6 +14,7 @@ pub enum Field {
     Subject,
     Date,
     Recipients,
+    SpamsieveScore,
 }
 
 impl Field {
@@ -18,6 +23,7 @@ impl Field {
             "sender" => Ok(Self::Sender),
             "subject" => Ok(Self::Subject),
             "date" => Ok(Self::Date),
+            "spamsieve_score" => Ok(Self::SpamsieveScore),
             "recipients" => Ok(Self::Recipients),
             _ => bail!("Unknown message column"),
         }
@@ -32,8 +38,34 @@ pub struct Column {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Vec<Column>", into = "Vec<Column>")]
 pub struct Columns(pub Vec<Column>);
+
+impl From<Columns> for Vec<Column> {
+    fn from(columns: Columns) -> Self {
+        columns.0
+    }
+}
+
+impl TryFrom<Vec<Column>> for Columns {
+    type Error = anyhow::Error;
+    fn try_from(mut columns: Vec<Column>) -> Result<Self> {
+        if columns.len() == 4 && columns.iter().all(|col| col.field != Field::SpamsieveScore) {
+            columns.push(score_column());
+        }
+        let result = Self(columns);
+        result.validate()?;
+        Ok(result)
+    }
+}
+
+fn score_column() -> Column {
+    Column {
+        field: Field::SpamsieveScore,
+        width: 115,
+        visible: false,
+    }
+}
 
 impl Default for Columns {
     fn default() -> Self {
@@ -58,6 +90,7 @@ impl Default for Columns {
                 width: 220,
                 visible: false,
             },
+            score_column(),
         ])
     }
 }
@@ -65,8 +98,8 @@ impl Default for Columns {
 impl Columns {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.0.len() == 4,
-            "Message layout must contain all four columns"
+            self.0.len() == 5,
+            "Message layout must contain all five columns"
         );
         for (index, column) in self.0.iter().enumerate() {
             ensure!(
@@ -82,8 +115,8 @@ impl Columns {
                 );
             } else {
                 ensure!(
-                    (80..=300).contains(&column.width),
-                    "Column width must be between 80 and 300 points"
+                    (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&column.width),
+                    "Column width must be between {MIN_COLUMN_WIDTH} and {MAX_COLUMN_WIDTH} points"
                 );
             }
         }
@@ -93,8 +126,8 @@ impl Columns {
                 .filter(|column| column.visible)
                 .map(|column| u32::from(column.width))
                 .sum::<u32>()
-                <= 700,
-            "Visible fixed-width columns may use at most 700 points"
+                <= MAX_FIXED_TOTAL_WIDTH,
+            "Visible fixed-width columns may use at most {MAX_FIXED_TOTAL_WIDTH} points"
         );
         Ok(())
     }
@@ -143,14 +176,17 @@ mod tests {
         assert_eq!(columns.0[1].field, Field::Date);
         for (operation, field, width) in [
             ("toggle", "subject", None),
-            ("width", "date", Some(79)),
-            ("width", "date", Some(301)),
+            ("width", "date", Some(i64::from(MIN_COLUMN_WIDTH) - 1)),
+            ("width", "date", Some(i64::from(MAX_COLUMN_WIDTH) + 1)),
             ("width", "date", Some(-1)),
             ("width", "subject", Some(100)),
             ("toggle", "unknown", None),
         ] {
             assert!(columns.edit(operation, field, width).is_err());
         }
+        let legacy = &columns.0[..4];
+        let upgraded: Columns = serde_json::from_value(serde_json::to_value(legacy)?)?;
+        assert_eq!(upgraded, columns);
         let mut invalid = columns.clone();
         invalid.0[0] = invalid.0[1].clone();
         assert!(invalid.validate().is_err());

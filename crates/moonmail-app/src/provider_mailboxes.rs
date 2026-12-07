@@ -8,8 +8,8 @@ use {
     std::time::{Duration, Instant},
 };
 
-/// Counts stop here; the UI shows a capped figure as "10000+".
-pub(super) const COUNT_CAP: u64 = 10_000;
+/// Counts stop here; the UI shows a capped figure as "10000000+".
+pub(super) const COUNT_CAP: u64 = 10_000_000;
 /// Smart mailbox counts re-run their searches at most this often.
 const SMART_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -24,19 +24,26 @@ pub(super) struct Boxes {
     folders: Option<Vec<moonmail_core::Mailbox>>,
     counts_applied: u64,
     folders_applied: u64,
+    search_applied: u64,
     ready: bool,
-    inbox: Option<u64>,
     smart: Vec<(i64, ScopeCount)>,
     smart_at: Option<Instant>,
     lists: Vec<MailingList>,
     pub(super) styles: crate::mailbox_styles::Styles,
     badges_sent: Option<serde_json::Value>,
+    /// Unified Inbox unread count with the archive version it was read at
+    /// (`data_version` for others' writes, writer generation for ours).
+    inbox_unread: std::cell::Cell<Option<((i64, u64), u64)>>,
+    /// The worker's latest Inbox unread count; preferred over counting here.
+    inbox_unread_counted: Option<u64>,
 }
 
 #[cfg(test)]
-impl Boxes {
-    pub(super) fn counts_current(&self, generation: u64) -> bool {
-        self.ready && self.counts_applied == generation
+impl Mail {
+    pub(super) fn counts_current(&self) -> bool {
+        self.boxes.ready
+            && self.boxes.counts_applied == self.counts_generation
+            && (!self.query.search_matches || self.boxes.search_applied == self.search_generation)
     }
 }
 
@@ -66,7 +73,6 @@ impl Mail {
         }
         hasher.finish()
     }
-
     /// Recount the list scope. Called after every page refresh, so the header
     /// and the list can never describe different scopes.
     pub(super) fn count_scope(&mut self) -> Result<()> {
@@ -78,14 +84,6 @@ impl Mail {
             let request = background::CountRequest {
                 generation: self.counts_generation,
                 scope: self.count_scope_key(),
-                predicate: if self.query.search_matches {
-                    Some(match &self.saved_predicate {
-                        Some(predicate) => predicate.clone(),
-                        None => moonmail_search::parse_query(&self.search)?,
-                    })
-                } else {
-                    None
-                },
                 query: self.query.clone(),
                 flagged: self.preferences.badges.menu_bar,
             };
@@ -96,16 +94,29 @@ impl Mail {
             self.background = None;
         }
         let start = Instant::now();
-        let counts = background::count(
-            self.archive()?,
-            &self.query,
-            self.preferences.badges.menu_bar,
-        )?;
-        self.boxes.inbox = Some(counts.inbox);
+        let archive = self.archive()?;
+        let all_query = MailQuery::default();
+        let all = archive.count(&all_query, COUNT_CAP)?;
+        let scope = if self.query == all_query {
+            all
+        } else {
+            archive.count(&self.query, COUNT_CAP)?
+        };
+        let flagged = if self.preferences.badges.menu_bar {
+            archive.count(
+                &MailQuery {
+                    filter: ViewFilter::Starred,
+                    ..MailQuery::default()
+                },
+                COUNT_CAP,
+            )?
+        } else {
+            ScopeCount::default()
+        };
         self.boxes.ready = true;
-        self.boxes.scope = counts.scope;
-        self.boxes.all = counts.all;
-        self.boxes.flagged = counts.flagged;
+        self.boxes.scope = scope;
+        self.boxes.all = all;
+        self.boxes.flagged = flagged;
         crate::perf::ui("count_scope.inline", start);
         Ok(())
     }
@@ -124,12 +135,13 @@ impl Mail {
         self.boxes.counts_applied = generation;
         match result {
             Ok(counts) => {
-                let changed = (counts.scope, counts.all, counts.flagged)
-                    != (self.boxes.scope, self.boxes.all, self.boxes.flagged);
-                let changed = changed || self.boxes.inbox != Some(counts.inbox);
-                self.boxes.inbox = Some(counts.inbox);
+                let next_scope = counts.scope.unwrap_or(self.boxes.scope);
+                let changed = (next_scope, counts.all, counts.flagged)
+                    != (self.boxes.scope, self.boxes.all, self.boxes.flagged)
+                    || self.boxes.inbox_unread_counted != Some(counts.inbox_unread);
+                self.boxes.inbox_unread_counted = Some(counts.inbox_unread);
                 self.boxes.ready = generation == self.counts_generation;
-                self.boxes.scope = counts.scope;
+                self.boxes.scope = next_scope;
                 self.boxes.all = counts.all;
                 self.boxes.flagged = counts.flagged;
                 changed
@@ -139,6 +151,11 @@ impl Mail {
                 false
             },
         }
+    }
+
+    pub(super) fn apply_search_scope(&mut self, generation: u64, scope: ScopeCount) {
+        self.boxes.scope = scope;
+        self.boxes.search_applied = generation;
     }
 
     /// Take newer sidebar folder counts from the worker; folder counts do not
@@ -180,6 +197,10 @@ impl Mail {
         id: MessageId,
         change: &moonmail_store::ReadChange,
     ) -> bool {
+        // Supersede any in-flight count requested before this local read so it
+        // cannot briefly restore the old unread figure before the recount lands.
+        self.boxes.counts_applied = self.counts_generation;
+        self.boxes.folders_applied = self.counts_generation;
         if let Some(folders) = &mut self.boxes.folders {
             for (id, count) in &change.folders {
                 if let Some(folder) = folders.iter_mut().find(|folder| folder.id == *id) {
@@ -188,7 +209,7 @@ impl Mail {
             }
         }
         if change.inbox
-            && let Some(value) = &mut self.boxes.inbox
+            && let Some(value) = &mut self.boxes.inbox_unread_counted
         {
             *value = value.saturating_sub(1);
         }
@@ -209,18 +230,12 @@ impl Mail {
         // Capped values can cross their display boundary. An unread thread
         // can remain visible through another member; searches can change membership.
         self.boxes.ready
+            && (self.background.is_none() || self.boxes.folders.is_some())
             && visible
             && !self.query.search_matches
             && (!unread_list || (removes_row && !self.boxes.scope.total_more))
             && !self.boxes.all.unread_more
             && !self.boxes.scope.unread_more
-    }
-
-    pub(super) fn inbox_count(&self) -> Result<u64> {
-        match self.boxes.inbox {
-            Some(count) => Ok(count),
-            None => Ok(self.archive()?.unified_inbox_unread()?),
-        }
     }
 
     /// The worker recorded another List-Id batch; reload an open Lists view.
@@ -249,6 +264,13 @@ impl Mail {
         }
     }
 
+    /// Apply saved search counts computed on the background smart-counts thread.
+    pub(super) fn apply_smart_counts(&mut self, counts: Vec<(i64, ScopeCount)>) -> bool {
+        let changed = counts != self.boxes.smart;
+        self.boxes.smart = counts;
+        changed
+    }
+
     /// Re-run saved searches for their sidebar counts when due or forced.
     /// Returns whether a count changed. One unusable search shows no count
     /// instead of failing the others.
@@ -265,39 +287,33 @@ impl Mail {
         let (Some(archive), Some(index)) = (&mut self.archive, &self.index) else {
             return Ok(false);
         };
-        let mut counts = Vec::new();
-        for saved in archive.saved_searches()? {
-            let counted = archive
-                .resolve_search(saved.id)
-                .map_err(anyhow::Error::from)
-                .and_then(|(_, predicate)| {
-                    Ok(archive.count_predicate(index, &predicate, COUNT_CAP)?)
-                });
-            match counted {
-                Ok(count) => counts.push((saved.id, count)),
-                Err(error) => tracing::warn!(search = saved.id, %error, "smart mailbox count"),
-            }
-        }
-        let changed = counts != self.boxes.smart;
-        self.boxes.smart = counts;
-        Ok(changed)
+        let counts = background::compute_smart_counts(
+            archive,
+            index,
+            self.session_search.lock().index.as_ref(),
+        )?;
+        Ok(self.apply_smart_counts(counts))
     }
 
     /// Index List-Id for older messages, one bounded batch per call, when
     /// no query worker does it.
     pub(super) fn backfill_lists(&mut self) -> Result<bool> {
         let blobs = FileBlobs::new(&self.root);
-        let Some(archive) = &mut self.archive else {
+        let (Some(archive), Some(writer)) = (&self.archive, &self.writer_handle) else {
             return Ok(false);
         };
-        Ok(background::backfill_lists(archive, &blobs)?)
+        Ok(background::backfill_lists_via_writer(
+            archive, writer, &blobs,
+        )?)
     }
 
     pub(super) fn mailbox_tick(&mut self) -> Result<bool> {
-        // With the worker running, it backfills List-Id between queries.
-        let lists = self.background.is_none() && self.backfill_lists()?;
-        // A batch changes nothing visible unless the Lists view is open.
-        let lists = lists && self.lists_backfilled()?;
+        // With the background worker running, List-Id backfill and smart mailbox
+        // counts both run on their own dedicated threads.
+        if self.background.is_some() {
+            return Ok(false);
+        }
+        let lists = self.backfill_lists()? && self.lists_backfilled()?;
         let start = Instant::now();
         let smart = self.refresh_smart_counts(false)?;
         if smart {
@@ -306,10 +322,39 @@ impl Mail {
         Ok(smart || lists)
     }
 
+    /// Unread messages across Inboxes. The badge asks every 250 ms and each
+    /// snapshot asks too. With the worker running, its count (taken with the
+    /// list counts after every refresh) is used: during sync the archive
+    /// changes on nearly every tick, and the count takes tens of milliseconds.
+    /// Without it, the count runs again only after a write (another
+    /// connection's, by `data_version`, or ours, by writer generation).
+    pub(super) fn inbox_unread(&self) -> Result<u64> {
+        if self.background.is_some()
+            && let Some(unread) = self.boxes.inbox_unread_counted
+        {
+            return Ok(unread);
+        }
+        let archive = self.archive()?;
+        let version = (
+            archive.data_version()?,
+            self.writer_handle
+                .as_ref()
+                .map_or(0, ArchiveWriterHandle::generation),
+        );
+        if let Some((seen, unread)) = self.boxes.inbox_unread.get()
+            && seen == version
+        {
+            return Ok(unread);
+        }
+        let unread = archive.unified_inbox_unread()?;
+        self.boxes.inbox_unread.set(Some((version, unread)));
+        Ok(unread)
+    }
+
     /// Tell the shell what the Dock badge and menu bar item show, on change.
     pub(super) fn publish_badges(&mut self, host: &Handle) -> Result<()> {
         let counts = crate::unread_badges::Counts {
-            inbox_unread: self.inbox_count()?,
+            inbox_unread: self.inbox_unread()?,
             flagged: self.boxes.flagged.total,
             flagged_more: self.boxes.flagged.total_more,
         };
@@ -355,7 +400,9 @@ impl Mail {
                 let mut total = moonmail_store::MarkedRead::default();
                 let mailboxes = self.archive()?.mailboxes()?;
                 for id in folders {
-                    let marked = self.archive_mut()?.mark_mailbox_read(id)?;
+                    let marked = self.write_high("mark_mailbox_read", move |archive| {
+                        archive.mark_mailbox_read(id)
+                    })?;
                     total.marked += marked.marked;
                     total.skipped += marked.skipped;
                     if let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
@@ -396,13 +443,13 @@ impl Mail {
                         .and_then(Data::as_i64)
                         .context("Missing confirmation scope")
                 };
-                let count = self.archive_mut()?.queue_empty_mailbox(
-                    &account,
-                    number("id")?,
-                    &name,
-                    number("epoch")?.try_into()?,
-                    number("upper")?.try_into()?,
-                )?;
+                let id = number("id")?;
+                let epoch: u32 = number("epoch")?.try_into()?;
+                let upper: u32 = number("upper")?.try_into()?;
+                let account_for_write = account.clone();
+                let count = self.write_high("queue_empty_mailbox", move |archive| {
+                    archive.queue_empty_mailbox(&account_for_write, id, &name, epoch, upper)
+                })?;
                 self.workers.flush(&account);
                 self.status = format!("{count} permanent deletions queued for Sync");
             },
@@ -441,12 +488,15 @@ impl Mail {
         Ok(())
     }
 
-    pub(super) fn mailbox_snapshot(&self, snapshot: &mut serde_json::Value) -> Result<()> {
+    pub(super) fn mailbox_snapshot(
+        &self,
+        snapshot: &mut serde_json::Value,
+        mailboxes: &[moonmail_core::Mailbox],
+        searches: &[moonmail_store::SavedSearch],
+    ) -> Result<()> {
         let mut laps = crate::perf::Laps::new("mailbox_snapshot");
         snapshot["scope_count"] = json!(self.boxes.scope);
         snapshot["all_count"] = json!(self.boxes.all);
-        let searches = self.archive()?.saved_searches()?;
-        laps.lap("saved searches");
         snapshot["smart_mailboxes"] = json!(
             searches
                 .iter()
@@ -476,10 +526,7 @@ impl Mail {
         let mut empty = serde_json::Value::Null;
         if let Some(id) = self.query.mailbox
             && !self.demo
-            && let Some(folder) = self
-                .sidebar_mailboxes()?
-                .into_iter()
-                .find(|folder| folder.id == id)
+            && let Some(folder) = mailboxes.iter().find(|folder| folder.id == id)
             && folder.account != "local"
             && folder.epoch > 0
             && folder.selectable
@@ -541,7 +588,7 @@ mod tests {
         }
         let stray = add(&mut archive, dir.path(), other, 100, "")?;
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(json!({"action":"folder","id":inbox})))?;
@@ -596,7 +643,7 @@ mod tests {
             add(&mut archive, dir.path(), inbox, n, list)?;
         }
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(
@@ -646,7 +693,7 @@ mod tests {
             )?;
         }
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         while mail.index_pending()? {}
         mail.handle(data(
@@ -781,7 +828,7 @@ mod tests {
         let folder = archive.mailbox("you@example.com", "cardinalmercier")?;
         add(&mut archive, dir.path(), inbox, 1, "")?;
         drop(archive);
-        let mut mail = Mail::new(dir.path().to_owned(), true);
+        let mut mail = Mail::new(dir.path().to_owned(), true).with_page_size(75);
         mail.initialize()?;
         mail.handle(data(json!({"action":"folder","id":folder})))?;
         let folder_scope = mail.count_scope_key();
@@ -791,13 +838,12 @@ mod tests {
             5,
             folder_scope,
             Ok(background::Counts {
-                inbox: 1,
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 42,
                     total_more: false,
                     unread: 3,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount {
                     total: 43,
                     total_more: false,
@@ -805,6 +851,7 @@ mod tests {
                     unread_more: false,
                 },
                 flagged: ScopeCount::default(),
+                inbox_unread: 1,
             }),
         ));
         assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
@@ -814,15 +861,15 @@ mod tests {
             4,
             folder_scope,
             Ok(background::Counts {
-                inbox: 0,
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 1,
                     total_more: false,
                     unread: 0,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
+                inbox_unread: 0,
             }),
         ));
         assert_eq!(mail.snapshot()?["scope_count"]["total"], 42);
@@ -839,15 +886,15 @@ mod tests {
             11,
             folder_scope,
             Ok(background::Counts {
-                inbox: 1,
-                scope: ScopeCount {
+                scope: Some(ScopeCount {
                     total: 99,
                     total_more: false,
                     unread: 9,
                     unread_more: false,
-                },
+                }),
                 all: ScopeCount::default(),
                 flagged: ScopeCount::default(),
+                inbox_unread: 1,
             }),
         ));
         Ok(())

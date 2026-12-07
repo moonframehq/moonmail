@@ -17,6 +17,18 @@ impl Archive {
             .optional()?)
     }
 
+    /// The ID of an active, selectable, sync-enabled mailbox, without creating it.
+    pub fn mailbox_sync_target(&self, account: &str, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM mailboxes WHERE account=?1 AND name=?2 AND active=1 AND selectable=1 AND sync_enabled=1",
+                params![account, name],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn mailbox_server_role(&self, id: i64, role: Option<MailboxRole>) -> Result<()> {
         self.connection.execute(
             "UPDATE mailboxes SET server_role=?2 WHERE id=?1",

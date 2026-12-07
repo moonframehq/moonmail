@@ -27,14 +27,23 @@ impl Archive {
         let Some(scope) = self.scope(query)? else {
             return Ok(ScopeCount::default());
         };
-        let cap = cap.clamp(1, 1_000_000);
-        let matching = format!(
-            "{}matching AS (SELECT m.id,m.account,{} AS thread_key,{} AS unread FROM messages m WHERE {})",
-            scope.prefix,
-            crate::thread_graph::KEY,
-            scope.unread_flag,
-            scope.clauses.join(" AND ")
-        );
+        let cap = cap.clamp(1, 10_000_000);
+        let matching = if query.threaded {
+            format!(
+                "{}matching AS (SELECT m.id,m.account,{} AS thread_key,{} AS unread FROM messages m WHERE {})",
+                scope.prefix,
+                crate::thread_graph::KEY,
+                scope.unread_flag,
+                scope.clauses.join(" AND ")
+            )
+        } else {
+            format!(
+                "{}matching AS (SELECT {} AS unread FROM messages m WHERE {})",
+                scope.prefix,
+                scope.unread_flag,
+                scope.clauses.join(" AND ")
+            )
+        };
         // Count both figures in one pass up to the display cap. A larger
         // scope can have unread messages beyond the first cap + 1 rows.
         let rows = if query.threaded {
@@ -91,6 +100,16 @@ impl Archive {
         predicate: &MailPredicate,
         cap: u64,
     ) -> std::result::Result<ScopeCount, SearchError<I::Error>> {
+        self.count_predicate_with_session(index, None, predicate, cap)
+    }
+
+    pub fn count_predicate_with_session<I: SearchIndex>(
+        &mut self,
+        index: &I,
+        session: Option<&I>,
+        predicate: &MailPredicate,
+        cap: u64,
+    ) -> std::result::Result<ScopeCount, SearchError<I::Error>> {
         let compiled = crate::predicates::compile(predicate)?;
         let Some(mut scope) = self.scope(&MailQuery::default())? else {
             return Ok(ScopeCount::default());
@@ -106,26 +125,31 @@ impl Archive {
         let mut failure = None;
         {
             let mut insert = transaction
-                .prepare_cached("INSERT INTO count_terms VALUES (?1,?2)")
+                .prepare_cached("INSERT OR IGNORE INTO count_terms VALUES (?1,?2)")
                 .map_err(Error::from)?;
-            index
-                .visit_terms(&compiled.terms, |term, id| {
-                    let result = i64::try_from(id.0)
-                        .map_err(|_| Error::Invalid("Invalid search ID"))
-                        .and_then(|id| {
-                            insert
-                                .execute(params![term as i64, id])
-                                .map_err(Error::from)
-                        });
-                    match result {
-                        Ok(_) => true,
-                        Err(error) => {
-                            failure = Some(error);
-                            false
-                        },
-                    }
-                })
-                .map_err(SearchError::Index)?;
+            for index in std::iter::once(index).chain(session) {
+                index
+                    .visit_terms(&compiled.terms, |term, id| {
+                        let result = i64::try_from(id.0)
+                            .map_err(|_| Error::Invalid("Invalid search ID"))
+                            .and_then(|id| {
+                                insert
+                                    .execute(params![term as i64, id])
+                                    .map_err(Error::from)
+                            });
+                        match result {
+                            Ok(_) => true,
+                            Err(error) => {
+                                failure = Some(error);
+                                false
+                            },
+                        }
+                    })
+                    .map_err(SearchError::Index)?;
+                if failure.is_some() {
+                    break;
+                }
+            }
         }
         if let Some(error) = failure {
             return Err(error.into());
@@ -137,7 +161,7 @@ impl Archive {
                 .replace("FROM search_terms", "FROM count_terms")
         ));
         scope.arguments.extend(compiled.arguments);
-        let cap = cap.clamp(1, 1_000_000);
+        let cap = cap.clamp(1, 10_000_000);
         let sql = format!(
             "WITH {}matching AS (SELECT {} AS unread FROM messages m WHERE {})
              SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM matching LIMIT ?)),

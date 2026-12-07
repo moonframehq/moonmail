@@ -71,7 +71,7 @@ Development builds on a branch also show Moonframe’s checkout label below the 
 
 The MailMate-style layout has a full-height mailbox sidebar, a dense message table
 across the top, **Correspondence below-left**, and the message reader below-right.
-Choose **View → Message List on Top** or **Message List on Left** to set the reading direction independently of the toolbar and sidebar preset. **Settings → Appearance → Message list position** has the same choices. **Preset** restores the preset’s default. Moonmail remembers the choice when reopened.
+Use the **Left / Top layout switcher** in the toolbar, press **⇧⌘L**, or choose **View → Message List on Left** / **Message List on Top** to switch between the vertical list beside the reader (Mail.app style) and the horizontal table above the reader (MailMate style) independently of the toolbar and sidebar preset. **Settings → Appearance → Message list layout** (and **Reading & Lists**) have the same choices, with an option to follow the window layout’s default. Moonmail remembers the choice when reopened.
 Drag the dividers to resize the panes. Tables use compact, striped rows; the reader
 has a small From/Subject/Date/To header and follows the system light/dark appearance.
 Select a related message without losing the original correspondence anchor.
@@ -195,6 +195,18 @@ dispatch. A crash or lost reply after dispatch becomes **unknown** and is never
 automatically retried: sync, inspect both folders, then dismiss the record.
 Existing read/star intent is applied before moving; new flag edits wait until the
 move finishes or is cancelled. Local demo/import moves apply immediately.
+
+**Undo** in **Mail operations** reverses a move or a Trash, one at a time or
+checked in bulk. A queued move is cancelled, so nothing reaches the server. A
+finished move queues the reverse move, and the message lists in its old folder
+at once. The server gives the moved copy a new UID; Undo moves back exactly
+that copy, using the UID the server reported for the move, or the one copy
+there with identical bytes when the server reported none. It waits until sync
+has seen the copy (run Sync and Undo again) and refuses when several identical
+copies leave it ambiguous. Undoing the queued reverse move makes the original undoable again.
+Copies, failed and uncertain moves have no Undo: the source is intact, or the
+outcome needs checking first. Local moves apply at once and keep no record, and
+the history holds the latest 100 transfers.
 
 **Copy here** and **Message → Copy to Mailbox…** use the same account/source checks and
 durable journal, retaining the source. Standalone COPY works without UIDPLUS;
@@ -370,8 +382,77 @@ of up to 8 MiB each are shown, and each remains available as an `.eml` file.
 A calendar invitation (`text/calendar`, for example METHOD:REQUEST) shows a card
 above the body with the title, time, organizer and location of the first event.
 Times are shown as written in the invitation (UTC, the named TZID, or "floating
-time"). Moonmail does not convert time zones. Accept/Decline replies (iMIP REPLY)
-are not implemented: reply from your calendar app.
+time"). For a single-event request addressed to the receiving account, **Email
+acceptance** sends an iMIP REPLY to the displayed organizer through the mail
+outbox. This replies by email. To update an invitation already present on your
+calendar, accept it in Calendars.
+
+### Calendars
+
+Open **Settings → Internet Accounts**. Add the account if needed, then choose
+**Connect Calendar…** under its address. Connected accounts show **Reconnect Calendar…**.
+
+| Account | Calendar sign-in |
+| --- | --- |
+| Fastmail | Enter a Fastmail app password with calendar access. |
+| iCloud, including me.com | Enter an Apple app-specific password for the account. |
+| Google | Enable Google Calendar API on the desktop OAuth client's project. Sign in with the account's primary address and grant calendar list and event access. |
+
+For an Other mail account, enter its HTTPS CalDAV discovery URL before choosing **Connect Calendar…**. The local fixture also accepts loopback HTTP.
+
+Mail sign-in alone does not connect a calendar. Calendar credentials live separately in Keychain. Open **Calendar sources** to
+choose a calendar under its account or switch to the local folder. **Day**, **Week**, **Month** and
+**Year** follow the selected date. Weeks begin on Monday. Select a day for its
+hourly grid, a month heading in Year for its month grid, or an event for details.
+The arrows move one period and **Today** returns to the current date. Timed
+events use the computer's local time. All-day dates retain their original dates.
+
+Moonmail reopens the last selected calendar for this archive. While Calendars is
+open, it checks the selected remote calendar about once a minute for new events,
+invitations, and responses, including while mail is syncing. **Refresh** checks
+immediately. Use **+** to schedule a timed event with one guest
+(enter both times in UTC). Open a pending event and choose **Accept invitation**
+to update your attendee status. CalDAV acceptance supports individual events
+addressed to the account. Email acceptance also requires the attendee to match
+the receiving account. Aliases, declines and tentative replies are unsupported.
+
+#### Work IQ and local iCalendar folders
+
+Open **Calendar sources → Choose .ics folder…**. Moonmail remembers the folder
+for this archive and reads all top-level UTF-8 `.ics` files together. The
+default is the `Calendars` subfolder of the archive. The folder works offline
+and refreshes about once a minute while active, or immediately with **Refresh**.
+A parser or I/O error leaves the last displayed calendar available. Write
+complete files under temporary names and rename them into place. Multiple
+VEVENTs and already-expanded occurrences are supported. Exporters must expand
+recurrence rules before writing. Limits are 10,000 files, 32 MiB per folder and
+10,000 displayed events per period. Folder calendars are read-only.
+For folder and CalDAV events, Moonmail accepts UTC, floating times, and IANA
+time zone names such as `America/New_York`. Export events with custom time
+zones in UTC. Moonmail reports an unsupported time zone during refresh.
+
+The optional Work IQ helper runs on the computer that has Microsoft 365 access.
+Give it a private folder accessible to Moonmail, either directly or through
+your organization's approved file sync. Register a public client application
+in your Microsoft Entra tenant, enable public client flows for device sign-in,
+and have the administrator grant the delegated `WorkIQ.Read` permission. The
+tenant must enable Work IQ and permit calendar reads. [Microsoft permissions reference](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/permissions)
+
+From the repository, with `uv` installed, run:
+
+```sh
+uv run scripts/workiq_calendar.py "$HOME/Calendars/Work" \
+  --tenant YOUR_TENANT_ID --client-id YOUR_PUBLIC_CLIENT_ID --interval 300
+```
+
+Complete the device sign-in on the work computer. The helper reads your
+primary Microsoft 365 calendar through Work IQ's structured `calendarView`.
+Each successful run atomically replaces `workiq.ics`, including updates and
+removals. Other files in the folder are preserved. It exports 90 days of
+history and 365 days ahead by default. Change these with `--past-days` and
+`--future-days`, or omit `--interval` for a single export. A running helper
+can refresh its sign-in in memory. Restarting it requires signing in again.
+[Work IQ tool reference](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/tool-reference)
 
 When you open a message from a search, words from the plain and `body:` search
 terms are highlighted in the body. The highlight is a case-insensitive word match
@@ -424,6 +505,7 @@ shortcut, and the shortcut works wherever the item does.
 | File | New Message | ⌘N |
 | Edit | Undo, Redo, Cut, Copy, Paste, Select All | ⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌘A |
 | Edit | Find… (the search field) | ⌘F |
+| Edit | Select All Messages (the list clicked last) | ⌘A |
 | View | MailMate, Mail.app and Moonmail layouts | ⌘1, ⌘2, ⌘3 |
 | View | Toggle Sidebar, Toggle Assistant | ⌥⌘S, ⌘J |
 | View | Actual Size, Zoom In, Zoom Out | ⌘0, ⌘=, ⌘- |
@@ -434,8 +516,9 @@ shortcut, and the shortcut works wherever the item does.
 | Message | Forward | ⇧⌘F |
 | Message | Move to Mailbox…, Copy to Mailbox… | ⇧⌘M, ⌥⌘M |
 | Message | Archive, Mark as Unread | ⇧⌘A, ⇧⌘U |
+| Message | Move to Trash | ⌫ |
 | Message | Next/Previous Message, Unread, Thread | ⌘↓/↑, ⌥⌘↓/↑, ⇧⌘↓/↑ |
-| Message | Mark as Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
+| Message | Report Junk, Mark as Not Junk | ⇧⌘J, ⌥⇧⌘J |
 | Message | Mute Thread | ⌃⌘M |
 | Window | Minimize | ⌘M |
 
@@ -443,7 +526,19 @@ shortcut, and the shortcut works wherever the item does.
 each composer). **Help** opens this guide and the issue tracker in the browser.
 
 Edit's items act on the focused text field, or on the message text when the
-reader has focus. **Settings…** sits in File because Moonframe owns the
+reader has focus.
+
+With no text field focused, ⌘A selects every message in the list you clicked
+last: the main list, or **Correspondence** / **Reply Thread**. Shift-click
+selects a contiguous range of rows from the anchor row, and ⌘-click adds or
+removes individual rows. All selected rows are highlighted in both lists; a
+plain click on a row clears the multi-selection. ⌫ (Message → Move to Trash)
+then trashes the selected messages, or the open message when only one is
+selected. Select All checks at most 500 messages; repeat it for more. Trash
+is queued in batches of 100. A message that cannot move alone, such as one
+stored in two folders or one with a pending move, is skipped and counted in the
+status line while the others move. Other bulk actions (flags, junk, export)
+still take at most 100 checked messages. **Settings…** sits in File because Moonframe owns the
 application menu. Moonframe's developer tools (View → Components…, Reload
 Modules, Undo Last Change, Inspect Element, Developer Tools, Slow Animations)
 are hidden in a bundled app: turn on **Moonmail → Developer Mode** to show
@@ -452,19 +547,49 @@ and `--release` or `--dev` overrides the choice for one run.
 
 ### Junk, muting, history, and the toolbar
 
-**Message → Mark as Junk** (⇧⌘J) acts on the checked messages, or the selected one.
-It adds the IMAP keyword `$Junk`, removes `$NotJunk`, and moves the message to its
-account's Junk folder. **Mark as Not Junk (Move Out of Junk)** (⌥⇧⌘J) does the
-opposite. A message in Junk moves back to the Inbox. A message elsewhere only
-changes keywords. Keyword edits and moves use the same durable queues as Tags,
-Archive, and Trash. They upload on the next Sync, and failures appear in
-**Mail operations**. The message stays where it is in three cases: the account
-has no single Junk folder (set one in **Move & Folders**), or no single Inbox, or
-a cross-folder view finds the message in several folders and none is the Inbox.
-The status line reports how many messages moved. Moonmail sets the keywords a
-server-side junk filter can learn from, but has no junk classifier of its own.
-A server that refuses custom keywords blocks the keyword edit, and the move
-waits until you retry or discard it in **Tags & keywords**.
+Click **Report Junk** beside **Archive**, or use **Message → Report Junk**
+(⇧⌘J), to report the checked messages or the selected message. Moonmail queues
+the report immediately and syncs it to each message’s account. A customized
+toolbar can add **Report Junk** through **Customize Toolbar**.
+
+The default destination is the account’s Junk mailbox. Gmail identifies its
+Spam mailbox over IMAP even when its name is localized. For Fastmail, enable
+spam learning on a folder in Fastmail and select that folder under **Settings →
+Junk Mail → Report Junk destination**. The same setting works for other IMAP
+and JMAP accounts. How a provider uses a report for training depends on its
+server settings. [Fastmail’s spam learning instructions](https://www.fastmail.help/hc/en-us/articles/1500000278142-Improving-spam-protection)
+
+Moonmail sets `$Junk`, clears `$NotJunk`, and files the message. A server
+that rejects the junk keywords can still accept the folder move. Without
+a usable destination, Moonmail applies the keywords and reports that it left
+the message in place. For ambiguous source folders, open the message in its
+source mailbox and report it there. **Mark as Not Junk** (⌥⇧⌘J) reverses the
+keywords and moves a message from Junk or the reporting folder into Inbox.
+Pending and failed server operations appear in **Mail operations**.
+
+On macOS, install SpamSieve and enable **Settings → Junk Mail → Use SpamSieve**.
+Allow Moonmail to control SpamSieve when macOS asks. **Filter new mail in**
+defaults to all Inboxes. You can select a physical mailbox or a saved smart
+mailbox, including one that searches message text. Newly synchronized messages
+are eligible during initial sync and later syncs. Existing mail can be checked
+with **Message → Evaluate with SpamSieve**. A score of 50 or higher files mail
+in Junk. The per-account reporting destination is for explicit reports.
+
+The reader shows the latest score. Enable **SpamSieve Score** under **Settings →
+Reading & Lists** to see it beside each message. **Recompute SpamSieve Score**
+refreshes a score without starting a new filing operation. A filing already
+in progress completes normally.
+
+**Train on corrections** sends explicit Junk and Not Junk commands to SpamSieve.
+Moving mail into Junk also trains it as spam. Moving mail out trains it as good,
+except when moving it to Trash. **Mark as Not Junk below** optionally applies
+the server keyword to low scores. Under **Settings → Reading & Lists**, **Load images
+for Not Junk messages** allows automatic remote images in trusted messages.
+Junk, Trash and the spam-learning folder block remote images, including manual
+loads. Both score-based trust and automatic loading of trusted images default
+to off. If filtering pauses, fix the reported error in **Settings → Junk Mail**
+and click **Retry**. Queued work survives restarts. Disabling SpamSieve clears
+its queue.
 
 **Message → Mute Thread** (⌃⌘M) mutes the selected message's whole thread in its
 account and marks its unread messages read. New replies to a muted message
@@ -511,6 +636,8 @@ gpg-agent: Moonmail holds no key material.
 shows one of these results:
 
 - **Valid**: the bytes match and the signer is trusted.
+- **Partly signed**: a valid signature covers one MIME part, but the message
+  has other text or attachments the signature does not cover.
 - **Invalid**: the message changed after signing, or the key was revoked.
 - **Unknown key**: no certificate or public key is available, so the
   signature cannot be checked.
@@ -518,64 +645,112 @@ shows one of these results:
   to a trusted authority, or the key is not certified in GnuPG.
 - **Signer mismatch**: the signature is good, but the certificate or key binds
   none of the From addresses. For OpenPGP, only user IDs that GnuPG holds
-  valid (fully, marginally or ultimately) bind an address: a user ID anyone
-  added to their own key without certification does not.
+  fully or ultimately valid bind an address or name the signer: a user ID
+  anyone added to their own key without certification does not, even when it
+  is the key's primary user ID. Marginal validity counts as not trusted.
 
-Checks run on a worker thread. The stored original is never changed. An LF-only
-archive copy is checked with CRLF line endings restored. Moonmail looks only at
-the outer envelope, so a signed part nested inside `multipart/mixed` (for
-example, after a mailing list footer) shows no status. Inline (non-MIME) PGP is
-not recognized. An OpenPGP signature part that carries its own signed text (an
-attached rather than detached signature) is **Invalid**, because it does not
-cover the part you read.
+The notice names the result before the signer, and shortens long signer names,
+so a sender-chosen name cannot push the warning out of view.
 
-**Decrypting.** Encrypted mail shows **Encrypted with S/MIME** or **Encrypted
-with OpenPGP** and a **Decrypt** button (also **Message → Decrypt Message**). Nothing is decrypted until you click
-it. gpg or the keychain may then ask for your passphrase. Whether an S/MIME
-message is encrypted comes from its CMS structure, not the sender's
-`smime-type` label. Only a signature over plain data opens without
-**Decrypt**: a message labelled signed-data that is really encrypted, a
-signature wrapped around an encrypted layer, or data Moonmail cannot parse
-exactly all wait for **Decrypt**. A signature inside
-the encrypted part is checked too. The decrypted text and HTML stay in memory.
-They are never written to the archive, the search index, a blob, or a reader
-file: decrypted messages always use the native in-memory reader, even when
-WebKit is the chosen renderer. Moonmail has no setting to save decrypted
-content. Search, list previews, and replies still see only the stored
-encrypted body. Selecting another message discards the decrypted copy. An
-S/MIME message without a matching identity in your default keychain list, or
-with damaged data, reports both possibilities, because the Security framework
-returns one error code for both.
+Selecting a signed message verifies it on a worker. **Show details** displays
+the S/MIME signer, issuer, validity dates, serial number, certificate chain
+and SHA-256 fingerprint, or the GnuPG signature and
+trust records. S/MIME requires Apple's email certificate policy and a matching
+From address, and checks revocation by OCSP when the certificate names a
+responder (an unreachable responder does not fail the check). **Save certificate** adds a verified sender's public certificate
+to Keychain. For an unknown OpenPGP signing key, **Look up key** retries using
+your GnuPG configuration. GnuPG still evaluates the retrieved key's trust.
+Moonmail never fetches a signing key on its own: the request can tell the
+sender's key server or domain that you opened the message.
 
-**Sending.** In the composer footer, the **No security** button cycles through
-S/MIME and OpenPGP. Choosing a protocol turns on **Sign**. **Encrypt**
-encrypts to every To and Cc recipient and to you, so the Sent copy stays
-readable. Encrypted mail cannot have Bcc recipients: every recipient gets the
-same encrypted part, and it names each recipient's key ID (OpenPGP) or
-certificate (S/MIME), which would reveal them. GnuPG can hide key IDs but the
-Security framework cannot, so Moonmail refuses the send instead and asks you
-to send Bcc recipients a separate message.
-Signing and encryption happen on a worker thread before the message is frozen
-into the Outbox. Delivery and the Sent copy use exactly those protected bytes.
-A missing signing identity, a missing recipient certificate or key, or an
-untrusted OpenPGP recipient key fails the send, and nothing is queued. Moonmail
-never silently sends without protection. Sign-and-encrypt nests: the
-`multipart/signed` entity is encrypted. From, To, Cc, Subject, Date, and
-Message-ID stay outside the protection and are visible to servers.
+The reader handles detached and opaque S/MIME signatures, OpenPGP/MIME,
+and whole-body ASCII-armored encrypted or clear-signed PGP in a text/plain
+part. Under multipart/mixed the notice identifies the MIME part a signature
+covers and the result is at best **Partly signed**. A mailing-list footer
+remains outside that signature. Attached messages and files are separate from
+the displayed body. An encrypted part is opened only when it is the message's
+only body: beside other text it is reported but not decrypted, because a
+sender could otherwise have you decrypt, and quote in a reply, ciphertext
+hidden behind text they wrote. A message with several Content-Type header
+fields that describe its structure is not checked, since parsers disagree
+about which one applies.
 
-Current limits:
+**Show signed messages as signed** (Settings → Reading & Lists, on by default)
+displays a `multipart/signed` message from exactly the entity its signature
+covers, in the native reader. The stored body is shown briefly while the
+signature is checked. Turned off, signed mail uses your chosen renderer and
+stored body, so text outside the signature, or text another MIME parser reads
+differently, could appear beside a valid result. A signed-only message armored as `PGP MESSAGE` asks
+for **Decrypt** like an encrypted one, then shows as signed.
 
-- The security choice lasts for the app session. Reopening a draft after a
-  restart, or editing a queued message from the Outbox, clears it.
-- S/MIME trust uses the basic X.509 policy (chain, dates, key usage) and the
-  sender-address check above, not Apple's S/MIME policy. S/MIME encryption
-  uses the Security framework's default content cipher.
-- Recipient certificates must already be in your keychain. Moonmail does not
-  collect them from signed mail it receives.
-- OpenPGP uses your GnuPG trust model. Moonmail never looks keys up on a
-  keyserver (`--no-auto-key-retrieve`).
-- Messages must be 7-bit clean to be signed. Moonmail's own composer always
-  produces 7-bit MIME.
+**Decrypting and replying.** Click **Decrypt** or choose **Message → Decrypt
+Message**. GnuPG or Keychain may prompt for access. Moonmail displays the
+recovered body in the native reader and verifies signatures inside it. The
+original bytes stay in the archive. **Include in search** makes the first
+65,536 characters of that body searchable for this session. Moonmail remembers
+the selected message IDs on disk. The in-memory index holds the 128 most
+recently included messages and closes at app exit. After restarting, choose
+**Settings → Reading & Lists → Unlock search** to reopen those originals and
+rebuild the index in RAM. A message that can no longer be decrypted is
+skipped and stays in the list. **Clear list** removes the selection.
+
+Reply, Reply All, and Reply to List on an opened encrypted message create an
+encrypted reply. Its saved draft carries a reference to the original ciphertext.
+At queue time Moonmail opens that original, appends the quoted text, then
+encrypts the outgoing message. The composer shows that quoted text, from
+memory only, below the body; after a restart, decrypt the original again to
+see it. Keychain or GnuPG can prompt again after a restart. **Remove encrypted
+quote** drops the reference and allows you to disable encryption. Drafts with
+encrypted quote references, and drafts marked **Encrypt** (by you or by a
+rule), stay local and are not uploaded to the server's Drafts folder.
+
+**Sending.** Choose **S/MIME** or **OpenPGP** in the composer footer, then
+select **Sign**, **Encrypt**, or both. Sign-and-encrypt signs the MIME entity
+before encrypting it. The subject and routing headers remain visible. To and
+Cc recipients share one encrypted delivery. Each hidden Bcc recipient receives
+a separate encrypted delivery with the visible To/Cc headers and a distinct
+Message-ID. The sender can decrypt every copy. All copies enter the Outbox
+in one transaction once all keys are usable. Each copy has its own delivery,
+retry and cancellation state. Editing a copy restores only its intended
+envelope recipients. A transport failure leaves later copies queued.
+
+An explicit draft choice survives restart and Outbox editing. Older saved
+drafts use your current defaults. When restoring an older encrypted Outbox
+message without saved choices, Moonmail selects signing and encryption because
+the outer envelope hides whether the original was signed.
+
+**Security defaults.** In the Moonmail data directory, the `security` object
+in `preferences.json` configures ordered rules and identity mappings. Restart
+Moonmail after editing the file. The first matching rule selects the protocol,
+signing and encryption. Sender and recipient conditions both apply when
+present. Recipient matching includes To, Cc and Bcc. Patterns accept a mailbox,
+`*@domain`, or `*`. Changing a draft's controls overrides its rule.
+
+```json
+{
+  "security": {
+    "rules": [
+      {"sender": "alice@example.org", "recipient": "*@example.net", "protocol": "openpgp", "sign": true, "encrypt": true}
+    ],
+    "pgp_keys": {"alice@example.org": "0123456789ABCDEF0123456789ABCDEF01234567"},
+    "smime_serials": {"alice@example.org": "01234567"},
+    "verified_rendering": true,
+    "collect_certificates": false,
+    "lookup_keys": false
+  }
+}
+```
+
+Replace example identifiers with your full GnuPG fingerprint or certificate
+serial number in hexadecimal. Use lowercase addresses for map keys. Enabling
+`collect_certificates` saves verified signers' public certificates to Keychain.
+Enabling `lookup_keys` permits WKD recipient-key discovery when sending.
+Signing keys are fetched only with **Look up key**, which works with both
+options off. An S/MIME recipient certificate must pass the email certificate
+policy for that address (trusted chain, unexpired, unrevoked); a certificate
+that merely carries the address is refused. Moonmail's
+composer produces 7-bit MIME for signing. S/MIME uses the Security framework's
+default content cipher.
 
 ## Connect email accounts
 
@@ -601,6 +776,51 @@ offline demo never connects.
 **Take Offline** pauses all network work for one account and is saved with it:
 no sync, IDLE, polling or sending (Send leaves the message queued in Outbox) until
 **Take Online**. Its local mail, drafts and search stay available.
+
+**Make Read-Only** keeps an account syncing but stops Moonmail from changing its
+server: no sending, no read, flag, tag or label changes, no moves, copies or
+permanent deletions, no folder edits, no draft or Sent uploads, no calendar
+invitations or replies, and no one-click unsubscribe. IMAP folders
+are opened with `EXAMINE` and JMAP sessions only read. What you do meanwhile
+stays queued (in Mail Operations and the Outbox) and goes out after **Allow
+Changes**; when changes are waiting, Moonmail first says how many the next Sync
+will send and asks you to confirm. Messages in the Outbox are not sent then;
+send them from the Outbox when you are ready. The **Dry Run** screen in the activity bar lists each held-back change
+with the command the server would have received, such as
+`UID MOVE 12 "Archive" from INBOX`; it appears while an account is read-only or
+its log has entries, and **Clear log** empties it.
+
+The rule is enforced by the type system: every server write (the
+`RemoteChanges` trait, JMAP `change` and `upload`, `Submission`, the calendar's
+`invite` and `accept`, and one-click unsubscribe) takes a `WriteAccess`, which
+only `Account::write_access` creates and which a read-only account never gets.
+The raw IMAP connection and JMAP HTTP sender are private to their adapters, so
+no other code can send a command around the token. Connections for a read-only
+account also refuse writes at run time and open IMAP folders with `EXAMINE`.
+The test mail server keeps a tripwire of every command that could change mail;
+the read-only tests, including one running the background sync worker, check
+it stays empty.
+
+#### Read-only builds
+
+`just run-read-only` (or `just build-read-only` for a release binary) builds
+Moonmail with the `read-only` Cargo feature, for prototyping against real
+accounts without risk:
+
+- Every account is read-only whatever its setting. `WriteAccess` becomes a type
+  with no values, so the compiler proves no mail server write can run.
+- Calendar invitations and one-click unsubscribe take the same `WriteAccess`,
+  so they cannot run either. Mail to send stays in the Outbox.
+- The build keeps its own archive in
+  `~/Library/Application Support/moonmail-read-only`. On first launch it copies
+  `account.json` and `preferences.json` from the normal archive (never mail) and
+  then syncs from the servers; credentials come from the Keychain as usual.
+  Changes queued while prototyping therefore never reach the normal archive,
+  where a normal build would send them. Delete that folder to start over.
+  Setting `MOONMAIL_DATA_DIR` overrides it; do not point a read-only build at
+  the normal archive.
+- The status bar says "Read-only build", the **Dry Run** screen is always in the
+  activity bar, and **Make Read-Only** is unavailable in Settings.
 
 Outgoing Message-IDs use the sending address's domain
 (`<random-uuid@example.org>`); an alias uses its own domain.
@@ -883,8 +1103,9 @@ DMARC are the account's own, and bounces come back to it. Recipients' servers
 may still judge the original From's DMARC policy, so some redirects of mail
 from strict domains can be refused or filed as junk. The original's
 Return-Path and Delivered-To trace headers are dropped (a kept Delivered-To
-can look like a mail loop), and line endings become CRLF. Redirect drafts
-stay local and are not uploaded to the server's Drafts folder. Because a
+can look like a mail loop), and line endings become CRLF. Redirect drafts,
+and drafts that will be encrypted, stay local and are not uploaded to the
+server's Drafts folder. Because a
 redirect keeps the original Message-ID, its Outbox entry does not track a
 sent copy by that ID.
 
@@ -1366,8 +1587,10 @@ live views; original bytes remain in the archive.
   Both backends sanitize HTML with Ammonia. WebKit also enforces a restrictive CSP. Scripts, forms, navigation,
   and external stylesheets are blocked. Remote images are off by default.
   **Load images** allows downloads for the selected email until you leave it.
-  **Settings → Reading & Lists → Automatically load remote images** applies to each
-  email you open. Fetching an image can reveal your IP address and read time to the sender.
+  In **Settings → Reading & Lists**, choose automatic loading for eligible mail or
+  only for messages marked Not Junk. Messages marked Junk, in Junk or Trash, or in
+  the reporting folder always block remote images. Fetching an image can reveal
+  your IP address and read time to the sender.
   Both renderers receive locally decoded PNGs. Downloads use public HTTP(S) image
   sources on standard ports, omit cookies and referrers, and skip private networks.
   Moonmail checks the first 512 KiB of HTML for up to 16 distinct image sources.

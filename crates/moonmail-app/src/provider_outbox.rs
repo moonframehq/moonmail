@@ -184,22 +184,52 @@ impl Mail {
         match action {
             "outbox_select" => self.select_outbox(id)?,
             "outbox_verify" => {
-                self.launch(move |root, _| Ok(moonmail_network::repair_sent_copy(&root, id)?))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    Ok(moonmail_network::repair_sent_copy_with_writer(
+                        &root, id, writer,
+                    )?)
+                })?;
             },
             "outbox_sent" => {
                 let item = self.archive()?.outbox_item(id)?;
-                self.archive_mut()?.reconcile_sent(&item.account)?;
+                let account = item.account;
+                self.write_high("reconcile_sent", move |archive| {
+                    archive.reconcile_sent(&account)
+                })?;
                 let message = self.archive()?.outbox_item(id)?.sent_message.context("No unique matching copy in the synced Sent folder; Sync and check the folder role")?;
                 self.select(message, true)?;
             },
             "outbox_cancel" => {
-                self.archive()?.cancel_outbox(id)?;
+                self.write_high("cancel_outbox", move |archive| archive.cancel_outbox(id))?;
                 self.status = "Outbox message cancelled before submission".into();
             },
             "outbox_edit" => {
-                let draft = self
-                    .archive_mut()?
-                    .restore_outbox_draft(id, &uuid::Uuid::new_v4().to_string())?;
+                let draft_id = uuid::Uuid::new_v4().to_string();
+                let blob = self.archive()?.outbox_item(id)?.blob;
+                let original = FileBlobs::new(&self.root).get(&blob)?;
+                let legacy = match moonmail_crypto::structure::envelope(&original)? {
+                    moonmail_crypto::structure::Envelope::Signed { protocol, .. } => {
+                        Some(moonmail_core::Protection {
+                            protocol: Some(protocol),
+                            sign: true,
+                            encrypt: false,
+                        })
+                    },
+                    moonmail_crypto::structure::Envelope::Opaque {
+                        protocol,
+                        encrypted,
+                        ..
+                    } => Some(moonmail_core::Protection {
+                        protocol: Some(protocol),
+                        sign: true,
+                        encrypt: encrypted,
+                    }),
+                    _ => None,
+                };
+                let draft = self.write_high("restore_outbox_draft", move |archive| {
+                    archive.restore_outbox_with_protection(id, &draft_id, legacy)
+                })?;
                 self.draft = Some(draft);
                 self.draft_before = None;
                 self.status = "Returned to drafts; original outbox entry cancelled".into();
@@ -213,8 +243,13 @@ impl Mail {
                 let account = self.archive()?.outbox_item(id)?.account;
                 Account::load_for(&self.root, &account)?
                     .context("Connect the message's original account before retrying")?;
-                self.archive()?.retry_outbox(id)?;
-                self.launch(move |root, _| Ok(moonmail_network::send_queued(&root, id)?))?;
+                self.write_high("retry_outbox", move |archive| archive.retry_outbox(id))?;
+                let writer = self.writer_handle()?;
+                self.launch(move |root, _| {
+                    Ok(moonmail_network::send_queued_with_writer(
+                        &root, id, writer,
+                    )?)
+                })?;
             },
             _ => {},
         }

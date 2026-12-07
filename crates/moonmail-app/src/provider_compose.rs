@@ -58,7 +58,7 @@ impl Mail {
     /// The draft for Reply to List, Forward as Attachment or Redirect of the
     /// selected message, from the account that received it.
     pub(super) fn message_mode_draft(&self, action: &str) -> Result<Draft> {
-        let detail = self.selected.as_ref().context("Select a message first")?;
+        let detail = self.loaded_selected().context("Select a message first")?;
         let id = detail.summary.id;
         let archive = self.archive()?;
         let original = archive.message_account(id)?;
@@ -75,24 +75,27 @@ impl Mail {
             &moonmail_mime::StalwartParser::default(),
             &FileBlobs::new(&self.root),
         )?;
-        let identity = moonmail_network::choose_identity(
-            &archive.identities(&account)?,
+        let identity = self.choose_reply_identity(
             &account,
+            &archive.identities(&account)?,
             Some(&headers),
-        );
+            None,
+            Some(&raw),
+        )?;
         let mut draft = match action {
             "reply_list" => {
                 let list = moonmail_mime::list_post_address(&raw)
                     .context("This message has no List-Post address to reply to")?;
-                moonmail_network::compose_list_reply(detail, headers, &account, &list)?
+                moonmail_network::compose_list_reply(&detail, headers, &account, &list)?
             },
             "forward_attachment" => {
                 anyhow::ensure!(
                     raw.len() as u64 <= moonmail_store::MAX_ATTACHMENT_BYTES,
                     "This message is over 25 MiB; use Message → Forward Text Only instead"
                 );
-                let mut draft = moonmail_network::compose_forward_as_attachment(detail, &account)?;
+                let mut draft = moonmail_network::compose_forward_as_attachment(&detail, &account)?;
                 draft.attachments.push(moonmail_store::DraftAttachment {
+                    calendar_reply: false,
                     id: uuid::Uuid::new_v4().to_string(),
                     name: moonmail_network::attached_message_name(&detail.summary.subject),
                     blob: FileBlobs::attachments(&self.root).put(&raw)?,

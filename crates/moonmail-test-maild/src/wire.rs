@@ -96,8 +96,8 @@ impl Wire {
         }
     }
 
-    pub fn literal(&mut self, length: usize) -> Result<Vec<u8>> {
-        if length > crate::store::MAX_MESSAGE {
+    pub fn literal(&mut self, length: usize, max_bytes: usize) -> Result<Vec<u8>> {
+        if length > max_bytes {
             return Err(Error::Invalid("Oversized literal"));
         }
         let mut bytes = vec![0; length];

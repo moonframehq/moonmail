@@ -50,10 +50,20 @@ pub struct Account {
     /// The account's description in the sidebar and Settings; empty shows the address.
     #[serde(default)]
     pub label: String,
+    /// Optional pattern matching additional addresses received by this account
+    /// (e.g. `*@example.com` or `.*@example\.com`). Empty disables pattern matching.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address_pattern: String,
     /// An offline account keeps its local mail but starts no network work:
     /// no sync, no IDLE, no sending.
     #[serde(default)]
     pub offline: bool,
+    /// A read-only account downloads mail but never changes the server: no
+    /// sending, no flag, keyword or label changes, no moves or deletions, no
+    /// folder edits, and no draft or Sent uploads. Changes made in Moonmail
+    /// stay queued and go out once the account is writable again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Automatic refresh per mailbox name, in minutes; 0 refreshes it only on
     /// an explicit Sync. Mailboxes not listed follow the account-wide interval.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -194,7 +204,9 @@ impl Account {
             jmap_username: String::new(),
             name: String::new(),
             label: String::new(),
+            address_pattern: String::new(),
             offline: false,
+            read_only: false,
             mailbox_schedules: BTreeMap::new(),
             certificate_pins: Vec::new(),
         })
@@ -276,12 +288,25 @@ impl Account {
                 {
                     return Err(Error::Invalid("Invalid JMAP username"));
                 }
-                Ok(())
+                self.validate_common()
             },
             _ => Err(Error::Invalid(
                 "JMAP is available for Fastmail and Other Mail Account",
             )),
         }
+    }
+
+    fn validate_common(&self) -> Result<()> {
+        for text in [&self.name, &self.label] {
+            if text.chars().count() > 128 || text.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "Names and descriptions are at most 128 characters on one line",
+                ));
+            }
+        }
+        crate::address_pattern::validate(&self.address_pattern)?;
+        crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
+        crate::certificate_trust::validate_pins(self)
     }
 
     fn validate_servers(&self) -> Result<()> {
@@ -292,15 +317,7 @@ impl Account {
                 ));
             }
         }
-        for text in [&self.name, &self.label] {
-            if text.chars().count() > 128 || text.chars().any(char::is_control) {
-                return Err(Error::Invalid(
-                    "Names and descriptions are at most 128 characters on one line",
-                ));
-            }
-        }
-        crate::mailbox_schedule::validate(&self.mailbox_schedules)?;
-        crate::certificate_trust::validate_pins(self)?;
+        self.validate_common()?;
         if self.imap_port == 0 || self.smtp_port == 0 {
             return Err(Error::Invalid("Server ports must be between 1 and 65535"));
         }
@@ -325,7 +342,7 @@ impl Account {
 
     fn check_transport_change(&self, root: &Path, previous: &Self) -> Result<()> {
         if previous.transport != self.transport && root.join("archive.sqlite3").exists() {
-            let archive = moonmail_store::Archive::open(root)?;
+            let archive = moonmail_store::Archive::open_read_only(root)?;
             if archive.mail_edits_pending(&self.email)?
                 || !archive.pending_sent_copies(&self.email)?.is_empty()
             {
