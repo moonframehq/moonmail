@@ -32,6 +32,10 @@ return style {
 		live = { light = "#229650", dark = "#3fd179" },
 	},
 	rules = {
+		[".application-bar"] = { background = "#1c1c22", color = "#d8dee9", border = "bottom", border_color = "#2b2933", padding = { 0, 6 } },
+		[".menu-window-control"] = { radius = 14, color = "#d8dee9" },
+		[".menu-window-control:hover"] = { background = "#2b2933" },
+
 		-- Twelve compact Moonframe month grids share the year view.
 		[".month-grid"] = { gap = 1 },
 		[".month-grid-week"] = { gap = 1 },

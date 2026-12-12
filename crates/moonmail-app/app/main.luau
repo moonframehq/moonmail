@@ -1,4 +1,3 @@
-local title_bar = use "title-bar"
 local scramble_view = use "scramble-view"
 local layout_button = use "layout-button"
 
@@ -835,6 +834,26 @@ local function app_menus(menus)
 		if next(keys) then shortcuts[menu.title] = keys end
 	end
 	return menus
+end
+
+local function linux_menu_bar(window)
+	local function control(icon, label, command)
+		return ui.row { class = "menu-window-control", width = 28, height = 28,
+			align = "center", justify = "center", tooltip = label, command = command,
+			ui.icon { name = icon },
+		}
+	end
+	return ui.row { class = "application-bar", height = 34, shrink = false, align = "center", drag = true,
+		ui.row { grow = true, height = 32,
+			ui.view { name = "application-menu", id = "application-menu", props = shortcuts },
+		},
+		if window.titlebar == "hidden" then ui.row { style = { gap = 4 }, shrink = false,
+			control("window-minimize", "Minimize", "minimize"),
+			if window.maximized then control("window-restore", "Restore", "maximize")
+			else control("window-maximize", "Maximize", "maximize"),
+			control("window-close", "Close", "close-window"),
+		} else nil,
+	}
 end
 
 return mod {
@@ -1906,13 +1925,6 @@ return mod {
 		end
 		local content = scramble_view { tree = window, enabled = mail.scrambled }
 		if not linux then return content end
-		return ui.column { grow = true, gap = "none",
-			title_bar { window = app.window, inset = 6,
-				ui.row { grow = true, height = 38,
-					ui.view { name = "application-menu", id = "application-menu", props = shortcuts },
-				},
-			},
-			content,
-		}
+		return ui.column { grow = true, gap = "none", linux_menu_bar(app.window), content }
 	end,
 }

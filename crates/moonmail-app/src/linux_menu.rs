@@ -1,37 +1,119 @@
 //! Present Moonframe's installed application menus in the Linux title bar.
-use {
-    moonframe::{
-        Data, HostView,
-        gpui_kit::{
-            base::actions::{SelectLeft, SelectRight},
-            component::{
-                kbd::Kbd,
-                menu::{PopupMenu, PopupMenuItem},
-            },
-            prelude::*,
-            *,
-        },
-    },
-    std::rc::Rc,
-};
+mod panel;
+
+use moonframe::{Data, HostView, gpui_kit::*};
 
 pub struct Bar {
-    shortcuts: Rc<Data>,
+    shortcuts: Data,
     headings: Vec<SharedString>,
     open: Option<OpenMenu>,
+    focus: FocusHandle,
     _keys: Subscription,
 }
 
 struct OpenMenu {
-    index: usize,
-    popup: Entity<PopupMenu>,
-    focus: Option<FocusHandle>,
-    _dismiss: Subscription,
+    heading: usize,
+    panels: Vec<Page>,
+    // Hover previews a child while arrow keys still navigate the parent.
+    active: usize,
+    return_focus: Option<FocusHandle>,
+}
+
+impl OpenMenu {
+    fn new(heading: usize, menu: OwnedMenu, return_focus: Option<FocusHandle>) -> Self {
+        Self {
+            heading,
+            panels: vec![Page::new(menu)],
+            active: 0,
+            return_focus,
+        }
+    }
+
+    fn select(&mut self, depth: usize, index: usize, enter: bool) {
+        let Some(page) = self.panels.get_mut(depth) else {
+            return;
+        };
+        let Some(item) = page.menu.items.get(index) else {
+            return;
+        };
+        self.active = depth;
+        page.selected = enabled(item).then_some(index);
+        let child = match item {
+            OwnedMenuItem::Submenu(menu) if !menu.disabled => Some(menu.clone()),
+            _ => None,
+        };
+        self.panels.truncate(depth + 1);
+        if let Some(child) = child {
+            let mut panel = Page::new(child);
+            if enter {
+                self.active += 1;
+            } else {
+                panel.selected = None;
+            }
+            self.panels.push(panel);
+        }
+    }
+
+    fn step(&mut self, key: &str) {
+        self.panels.truncate(self.active + 1);
+        self.panels[self.active].step(key);
+    }
+
+    fn back(&mut self) {
+        if self.panels.len() > 1 {
+            self.panels.pop();
+            self.active = self.panels.len() - 1;
+        }
+    }
+}
+
+struct Page {
+    menu: OwnedMenu,
+    selected: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+fn enabled(item: &OwnedMenuItem) -> bool {
+    match item {
+        OwnedMenuItem::Action { disabled, .. } => !disabled,
+        OwnedMenuItem::Submenu(menu) => !menu.disabled,
+        _ => false,
+    }
+}
+
+impl Page {
+    fn new(menu: OwnedMenu) -> Self {
+        Self {
+            selected: menu.items.iter().position(enabled),
+            menu,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn step(&mut self, key: &str) {
+        let items = &self.menu.items;
+        let mut indices = (0..items.len()).filter(|&i| enabled(&items[i]));
+        self.selected = match (key, self.selected) {
+            ("down", Some(current)) => indices
+                .clone()
+                .find(|&i| i > current)
+                .or_else(|| indices.next()),
+            ("up", Some(current)) => indices
+                .clone()
+                .rfind(|&i| i < current)
+                .or_else(|| indices.next_back()),
+            ("end" | "up", _) => indices.next_back(),
+            _ => indices.next(),
+        };
+        if let Some(index) = self.selected {
+            self.scroll.scroll_to_item(index);
+        }
+    }
 }
 
 impl HostView for Bar {
     fn set_props(&mut self, props: &Data, cx: &mut Context<Self>) {
-        self.shortcuts = Rc::new(props.clone());
+        self.shortcuts = props.clone();
         self.headings = headings(cx);
     }
 }
@@ -53,16 +135,21 @@ impl Bar {
     pub fn new(props: &Data, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = window.window_handle();
         let view = cx.weak_entity();
+        let focus = cx.focus_handle();
+        let menu_focus = focus.clone();
+        // Handle navigation before the shell's own bindings (including Escape).
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() == owner
-                && event.keystroke.key == "f10"
-                && event.keystroke.modifiers == Modifiers::default()
+            if window.window_handle() != owner || event.keystroke.modifiers != Modifiers::default()
             {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            if key == "f10" || menu_focus.is_focused(window) {
                 let _ = view.update(cx, |bar, cx| {
-                    if bar.open.is_some() {
-                        bar.close(window, cx);
-                    } else {
+                    if key == "f10" && bar.open.is_none() {
                         bar.show(0, window, cx);
+                    } else {
+                        bar.key_down(key, window, cx);
                     }
                     cx.stop_propagation();
                 });
@@ -75,28 +162,39 @@ impl Bar {
         })
         .detach();
         cx.observe_window_bounds(window, Self::close).detach();
+        cx.on_blur(&focus, window, |bar, _, cx| {
+            if bar.open.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
-            shortcuts: Rc::new(props.clone()),
+            shortcuts: props.clone(),
             headings: headings(cx),
             open: None,
+            focus,
             _keys: keys,
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.open.take() {
-            if let Some(focus) = open.focus {
+            if let Some(focus) = open.return_focus {
                 focus.focus(window, cx);
+            } else {
+                window.blur(cx);
             }
             cx.notify();
         }
     }
 
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // Re-read check marks and action availability when opening. Edit targets
-        // the original field even after moving between menus.
         let Some(menus) = cx.get_menus() else { return };
-        let menu = if compact(window) {
+        let return_focus = self
+            .open
+            .as_ref()
+            .map_or_else(|| window.focused(cx), |open| open.return_focus.clone());
+        let mut root = if compact(window) {
             OwnedMenu {
                 name: "Menu".into(),
                 disabled: false,
@@ -107,165 +205,187 @@ impl Bar {
         } else {
             return;
         };
-        let focus = self
-            .open
-            .as_ref()
-            .map_or_else(|| window.focused(cx), |open| open.focus.clone());
-        let popup = PopupMenu::build(window, cx, |mut popup, window, cx| {
-            if let Some(handle) = &focus {
-                popup = popup.action_context(handle.clone());
-            }
-            populate(popup, menu, &self.shortcuts, focus.as_ref(), window, cx)
-        });
-        let dismiss = cx.subscribe(&popup, |bar, _, _: &DismissEvent, cx| {
-            bar.open = None;
-            cx.notify();
-        });
-        popup.focus_handle(cx).focus(window, cx);
-        self.open = Some(OpenMenu {
-            index,
-            popup,
-            focus,
-            _dismiss: dismiss,
-        });
+        // Check Edit against the field that owned focus before opening the bar.
+        validate(&mut root, return_focus.as_ref(), window, cx);
+        self.open = Some(OpenMenu::new(index, root, return_focus));
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
-    fn step(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = &self.open
-            && !compact(window)
-            && !self.headings.is_empty()
-        {
-            let n = self.headings.len();
-            self.show((open.index + if right { 1 } else { n - 1 }) % n, window, cx);
+    fn choose(&mut self, depth: usize, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else { return };
+        let Some(item) = open
+            .panels
+            .get(depth)
+            .and_then(|page| page.menu.items.get(index))
+            .filter(|item| enabled(item))
+        else {
+            return;
+        };
+        match item {
+            OwnedMenuItem::Submenu(_) => {
+                open.select(depth, index, true);
+                cx.notify();
+            },
+            OwnedMenuItem::Action { action, .. } => {
+                let action = action.boxed_clone();
+                self.close(window, cx);
+                window.dispatch_action(action, cx);
+            },
+            _ => {},
+        }
+    }
+
+    fn key_down(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else { return };
+        let depth = open.active;
+        let page = &open.panels[depth];
+        let selected = page.selected;
+        match key {
+            "left" | "escape" if open.panels.len() > 1 => {
+                open.back();
+                cx.notify();
+            },
+            "escape" | "f10" => self.close(window, cx),
+            key @ ("up" | "down" | "home" | "end") => {
+                open.step(key);
+                cx.notify();
+            },
+            "right"
+                if let Some(index) = selected
+                    && matches!(page.menu.items[index], OwnedMenuItem::Submenu(_)) =>
+            {
+                self.choose(depth, index, window, cx);
+            },
+            key @ ("left" | "right") if !compact(window) && !self.headings.is_empty() => {
+                let count = self.headings.len();
+                let delta = if key == "left" { count - 1 } else { 1 };
+                let next = (open.heading + delta) % count;
+                self.show(next, window, cx);
+            },
+            "enter" | "space" if let Some(index) = selected => {
+                self.choose(depth, index, window, cx)
+            },
+            _ => {},
         }
     }
 }
 
-fn menu_item(name: String, shortcut: Option<&Data>) -> PopupMenuItem {
-    let Some(key) = shortcut
-        .and_then(Data::as_str)
-        .and_then(|key| Keystroke::parse_with_os(key, OperatingSystem::Linux).ok())
-    else {
-        return PopupMenuItem::new(name);
-    };
-    let label = SharedString::from(name);
-    let hint = SharedString::from(Kbd::format(&key));
-    PopupMenuItem::element(move |_, _| {
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_between()
-            .gap_6()
-            .child(label.clone())
-            .child(div().opacity(0.7).text_xs().child(hint.clone()))
-    })
-}
-
-fn populate(
-    mut popup: PopupMenu,
-    menu: OwnedMenu,
-    shortcuts: &Rc<Data>,
-    focus: Option<&FocusHandle>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    let keys = shortcuts.get(&menu.name);
-    for item in menu.items {
-        popup = match item {
-            OwnedMenuItem::Separator => popup.separator(),
+fn validate(menu: &mut OwnedMenu, focus: Option<&FocusHandle>, window: &Window, cx: &mut App) {
+    for item in &mut menu.items {
+        match item {
             OwnedMenuItem::Action {
-                name,
-                action,
-                checked,
-                disabled,
-                ..
+                action, disabled, ..
             } => {
-                let available = focus
+                *disabled |= !focus
                     .is_some_and(|handle| window.is_action_available_in(action.as_ref(), handle))
-                    || cx.is_action_available(action.as_ref());
-                let shortcut = keys.and_then(|keys| keys.get(&name));
-                popup.item(
-                    menu_item(name, shortcut)
-                        .action(action)
-                        .checked(checked)
-                        .disabled(disabled || !available),
-                )
+                    && !cx.is_action_available(action.as_ref());
             },
-            OwnedMenuItem::Submenu(menu) => {
-                let focus = focus.cloned();
-                let shortcuts = Rc::clone(shortcuts);
-                popup.submenu(menu.name.clone(), window, cx, move |popup, window, cx| {
-                    populate(popup, menu.clone(), &shortcuts, focus.as_ref(), window, cx)
-                })
-            },
-            OwnedMenuItem::SystemMenu(_) => continue,
-        };
+            OwnedMenuItem::Submenu(child) => validate(child, focus, window, cx),
+            _ => {},
+        }
     }
-    popup
-        .scrollable(true)
-        .max_h((window.viewport_size().height - px(60.)).max(px(40.)))
 }
 
-impl Render for Bar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let single = [SharedString::from("Menu")];
-        let headings = if compact(window) {
-            &single[..]
-        } else {
-            &self.headings
-        };
-        let theme = base::Theme::global(cx);
-        let hover = theme.tokens.colors.foreground.opacity(0.08);
-        let active = theme.tokens.colors.foreground.opacity(0.15);
-        div()
-            .id("application-menu")
-            .role(Role::MenuBar)
-            .flex()
-            .size_full()
-            .items_center()
-            .on_action(cx.listener(|bar, _: &SelectLeft, window, cx| bar.step(false, window, cx)))
-            .on_action(cx.listener(|bar, _: &SelectRight, window, cx| bar.step(true, window, cx)))
-            .children(headings.iter().enumerate().map(|(index, name)| {
-                let open = self.open.as_ref().filter(|open| open.index == index);
-                div()
-                    .id(index)
-                    .role(Role::MenuItem)
-                    .aria_label(name.clone())
-                    .aria_expanded(open.is_some())
-                    .relative()
-                    .flex_none()
-                    .text_size(px(13.))
-                    .px(px(9.))
-                    .py(px(4.))
-                    .rounded_md()
-                    .hover(move |style| style.bg(hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |bar, _, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            if bar.open.as_ref().is_some_and(|open| open.index == index) {
-                                bar.close(window, cx);
-                            } else {
-                                bar.show(index, window, cx);
-                            }
-                        }),
-                    )
-                    .on_hover(cx.listener(move |bar, hovered, window, cx| {
-                        if *hovered && bar.open.as_ref().is_some_and(|open| open.index != index) {
-                            bar.show(index, window, cx);
-                        }
-                    }))
-                    .child(name.clone())
-                    .when_some(open, |button, open| {
-                        button.bg(active).child(deferred(
-                            anchored()
-                                .snap_to_window_with_margin(px(6.))
-                                .child(div().top(px(5.)).child(open.popup.clone())),
-                        ))
-                    })
-            }))
+#[cfg(test)]
+mod tests {
+    use {
+        super::{OpenMenu, OwnedMenu, OwnedMenuItem, Page},
+        moonframe::gpui_kit::NoAction,
+    };
+
+    fn command(disabled: bool) -> OwnedMenuItem {
+        OwnedMenuItem::Action {
+            name: "Command".into(),
+            action: Box::new(NoAction),
+            checked: false,
+            disabled,
+            os_action: None,
+        }
+    }
+
+    fn menu(items: Vec<OwnedMenuItem>) -> OwnedMenu {
+        OwnedMenu {
+            name: "Menu".into(),
+            disabled: false,
+            items,
+        }
+    }
+
+    #[test]
+    fn navigation_skips_disabled_items_and_separators_in_both_directions() {
+        let mut page = Page::new(menu(vec![
+            command(true),
+            command(false),
+            OwnedMenuItem::Separator,
+            OwnedMenuItem::Submenu(menu(vec![command(false)])),
+            command(true),
+        ]));
+        assert_eq!(page.selected, Some(1));
+        for (key, expected) in [
+            ("up", 3),
+            ("down", 1),
+            ("end", 3),
+            ("home", 1),
+            ("down", 3),
+            ("up", 1),
+        ] {
+            page.step(key);
+            assert_eq!(page.selected, Some(expected));
+        }
+    }
+
+    #[test]
+    fn hovering_previews_siblings_without_moving_keyboard_focus() {
+        let mut open = OpenMenu::new(
+            0,
+            menu(vec![
+                OwnedMenuItem::Submenu(menu(vec![command(true), command(false)])),
+                OwnedMenuItem::Submenu(menu(vec![command(false)])),
+                command(false),
+            ]),
+            None,
+        );
+        open.select(0, 0, false);
+        assert_eq!(open.panels.len(), 2);
+        assert_eq!(open.active, 0);
+        assert_eq!(open.panels[0].selected, Some(0));
+        assert_eq!(open.panels[1].selected, None);
+
+        open.select(0, 1, false);
+        assert_eq!(open.panels.len(), 2);
+        assert_eq!(open.panels[1].menu.items.len(), 1);
+        open.step("down");
+        assert_eq!(open.panels.len(), 1);
+        assert_eq!(open.panels[0].selected, Some(2));
+    }
+
+    #[test]
+    fn entering_and_leaving_nested_menus_preserves_the_path() {
+        let nested = menu(vec![command(true), command(false)]);
+        let parent = menu(vec![command(false), OwnedMenuItem::Submenu(nested)]);
+        let mut open = OpenMenu::new(0, menu(vec![OwnedMenuItem::Submenu(parent)]), None);
+        open.select(0, 0, true);
+        open.select(1, 1, true);
+        assert_eq!(open.panels.len(), 3);
+        assert_eq!(open.active, 2);
+        assert_eq!(open.panels[2].selected, Some(1));
+        open.back();
+        assert_eq!(open.active, 1);
+        assert_eq!(open.panels[1].selected, Some(1));
+        open.back();
+        assert_eq!(open.panels.len(), 1);
+        assert_eq!(open.panels[0].selected, Some(0));
+    }
+
+    #[test]
+    fn no_selection_in_empty_or_unavailable_menu() {
+        for items in [vec![], vec![command(true), OwnedMenuItem::Separator]] {
+            let mut page = Page::new(menu(items));
+            for key in ["down", "up", "home", "end"] {
+                page.step(key);
+                assert_eq!(page.selected, None);
+            }
+        }
     }
 }

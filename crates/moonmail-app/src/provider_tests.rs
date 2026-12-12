@@ -56,7 +56,7 @@ pub(super) fn ui_workspace() -> Result<Workspace> {
 
 #[test]
 fn linux_title_bar_shares_shell_menu_shortcuts_and_stays_out_of_macos() -> Result<()> {
-    use moonframe::moonframe_core::{Node, Platform, WindowState};
+    use moonframe::moonframe_core::{Node, Platform, Titlebar, WindowState};
 
     fn menu_props(node: &Node) -> Option<&Data> {
         match node {
@@ -66,13 +66,33 @@ fn linux_title_bar_shares_shell_menu_shortcuts_and_stays_out_of_macos() -> Resul
         }
     }
 
+    fn has_icon(node: &Node, name: &str) -> bool {
+        match node {
+            Node::Icon(icon) => icon.name.name() == name,
+            Node::Stack(stack) => stack.children.iter().any(|child| has_icon(child, name)),
+            _ => false,
+        }
+    }
+
     let mut workspace = ui_workspace()?;
-    for platform in [Platform::Macos, Platform::Linux] {
+    for (platform, titlebar, maximized) in [
+        (Platform::Macos, Titlebar::Hidden, false),
+        (Platform::Linux, Titlebar::System, false),
+        (Platform::Linux, Titlebar::Hidden, false),
+        (Platform::Linux, Titlebar::Hidden, true),
+    ] {
         workspace.set_window(WindowState {
             platform,
+            titlebar,
+            maximized,
             ..WindowState::default()
         });
         let tree = workspace.shell().view().context("No shell view")?;
+        let controls = platform == Platform::Linux && titlebar == Titlebar::Hidden;
+        assert_eq!(has_icon(tree, "window-close"), controls);
+        assert_eq!(has_icon(tree, "window-minimize"), controls);
+        assert_eq!(has_icon(tree, "window-maximize"), controls && !maximized);
+        assert_eq!(has_icon(tree, "window-restore"), controls && maximized);
         let props = menu_props(tree);
         if platform == Platform::Macos {
             assert!(props.is_none());
