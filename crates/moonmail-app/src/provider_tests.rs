@@ -55,6 +55,49 @@ pub(super) fn ui_workspace() -> Result<Workspace> {
 }
 
 #[test]
+fn linux_title_bar_shares_shell_menu_shortcuts_and_stays_out_of_macos() -> Result<()> {
+    use moonframe::moonframe_core::{Node, Platform, WindowState};
+
+    fn menu_props(node: &Node) -> Option<&Data> {
+        match node {
+            Node::View(view) if view.name == "application-menu" => Some(&view.props),
+            Node::Stack(stack) => stack.children.iter().find_map(menu_props),
+            _ => None,
+        }
+    }
+
+    let mut workspace = ui_workspace()?;
+    for platform in [Platform::Macos, Platform::Linux] {
+        workspace.set_window(WindowState {
+            platform,
+            ..WindowState::default()
+        });
+        let tree = workspace.shell().view().context("No shell view")?;
+        let props = menu_props(tree);
+        if platform == Platform::Macos {
+            assert!(props.is_none());
+            continue;
+        }
+        let props = props.context("Missing Linux application menu")?;
+        assert_eq!(
+            props
+                .get("File")
+                .and_then(|items| items.get("New Message"))
+                .and_then(Data::as_str),
+            Some("secondary-n")
+        );
+        assert_eq!(
+            props
+                .get("View")
+                .and_then(|items| items.get("Toggle Sidebar"))
+                .and_then(Data::as_str),
+            Some("secondary-alt-s")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn assistant_sends_only_changed_mail_context() -> Result<()> {
     let mut workspace = ui_workspace()?;
     let mut mail = json!({

@@ -11,6 +11,8 @@ mod fonts;
 mod forward;
 mod history;
 mod layout;
+#[cfg(target_os = "linux")]
+mod linux_menu;
 mod list_source;
 mod live_maildir;
 mod local;
@@ -213,6 +215,10 @@ fn run() -> Result<ExitCode> {
     let sync_for_mail = sync.clone();
     let calendar = provider::CalendarSlot::new(root.clone(), demo);
     let mail_calendar = calendar.clone();
+    #[cfg(target_os = "linux")]
+    let app = app.view("application-menu", |init, window, cx| {
+        linux_menu::Bar::new(init.props(), window, cx)
+    });
     let (app, windows) = composer_windows::Windows::install(app)?;
     Ok(app
         .view("mail-reader", move |init, _, _| {

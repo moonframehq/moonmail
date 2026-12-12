@@ -1,3 +1,4 @@
+local title_bar = use "title-bar"
 local scramble_view = use "scramble-view"
 local layout_button = use "layout-button"
 
@@ -822,13 +823,27 @@ local COMPOSE_FROM_MESSAGE = { reply = true, reply_all = true, reply_list = true
 local GUIDE = "https://github.com/moonframehq/moonmail/blob/main/docs/guide.md"
 local HELP_LINKS = { ["help-guide"] = GUIDE, ["help-shortcuts"] = GUIDE .. "#keyboard-shortcuts", ["help-issue"] = "https://github.com/moonframehq/moonmail/issues" }
 
+-- Moonframe binds shell shortcuts separately from click actions. Give the
+-- Linux bar their labels from the same declarations, without binding again.
+local shortcuts = {}
+local function app_menus(menus)
+	for _, menu in menus do
+		local keys = {}
+		for _, item in menu.items do
+			if type(item) == "table" and item.shortcut then keys[item.label] = item.shortcut end
+		end
+		if next(keys) then shortcuts[menu.title] = keys end
+	end
+	return menus
+end
+
 return mod {
 	window = { size = { width = 1500, height = 940 }, titlebar = "hidden", traffic_lights = { x = 20, y = 20 } },
 	about = { version = "0.1", description = "Local-first mail, with Correspondence." },
 	-- MailMate's order: File, Edit, View, Mailbox, Message, Window, Help.
 	-- Moonframe adds the standard Edit items and its View items; macOS lists
 	-- the open windows in Window.
-	menus = {
+	menus = app_menus {
 		{ title = "File", items = {
 			{ label = "New Message", msg = "compose", shortcut = "secondary-n" },
 			{ label = "Drafts", msg = "drafts" },
@@ -1742,10 +1757,11 @@ return mod {
 			end
 			return circle_btn(icon, tip, msg, nil, false, on)
 		end
+		local linux = app.window and app.window.platform == "linux"
 		local cal_toolbar_class = if layout == "mailmate" then "toolbar-mailmate" elseif layout == "moonmail" then "toolbar-moonmail" else "toolbar-mail"
 		local calendar_toolbar = if showing_calendar then
 			ui.row { height = if layout == "mailmate" then 46 else 52, shrink = false, align = "center", drag = true, class = cal_toolbar_class,
-				if layout ~= "moonmail" or state.sidebar_hidden then ui.row { width = 76, shrink = false } else nil,
+				if not linux and (layout ~= "moonmail" or state.sidebar_hidden) then ui.row { width = 76, shrink = false } else nil,
 				if state.sidebar_hidden and layout ~= "mailmate" then cal_tool_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar") else nil,
 				cal_tool_btn("panel-left", "Calendar sources", "calendar-sources", state.calendar_sources),
 				if cal and cal.selected and not cal.folder then cal_tool_btn("plus", "New invitation", { calendar_compose = cal.invitation_id, day = cal.anchor }) else nil,
@@ -1774,7 +1790,7 @@ return mod {
 		elseif layout == "mailmate" then
 			window = ui.column { grow = true, gap = "none",
 				calendar_toolbar or ui.row { class = "toolbar-mailmate", height = 46, shrink = false, align = "center", drag = true,
-					ui.row { width = 76, shrink = false },
+					if not linux then ui.row { width = 76, shrink = false } else nil,
 					flat_tool("panel-left", "Toggle sidebar · ⌥⌘S", "toggle-sidebar", nil, false, not state.sidebar_hidden, "muted-foreground"),
 					mail_toolbar { mail = mail, sync = sync, layout = "mailmate", selected = selected, no_action = no_action, no_bulk = no_bulk, outgoing = outgoing, sync_hovered = state.sync_hovered == true },
 					ui.spacer {},
@@ -1814,7 +1830,7 @@ return mod {
 				ui.hsplit { id = "moonmail-layout-v1", divider = false,
 					ui.pane { size = 232, min = 190, max = 340, fixed = true, visible = not state.sidebar_hidden, class = "sidebar-moonmail mail-pane-right",
 						ui.column { grow = true, gap = "none",
-							ui.row { height = 48, shrink = false, align = "center", drag = true, style = { padding = { 0, 2, 0, 74 } },
+							ui.row { height = 48, shrink = false, align = "center", drag = true, style = { padding = { 0, 2, 0, if linux then 2 else 74 } },
 								ui.spacer {},
 								sq_btn("panel-left", "Toggle sidebar · ⌥⌘S", "toggle-sidebar", nil, false, false, "muted-foreground"),
 							},
@@ -1828,7 +1844,7 @@ return mod {
 					ui.pane { min = 600,
 						ui.column { grow = true, gap = "none",
 							calendar_toolbar or ui.row { class = "toolbar-moonmail", height = 52, shrink = false, align = "center", drag = true,
-								if state.sidebar_hidden then ui.row { width = 72, shrink = false } else nil,
+								if state.sidebar_hidden and not linux then ui.row { width = 72, shrink = false } else nil,
 								if state.sidebar_hidden then sq_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar", nil, false, false, "muted-foreground") else nil,
 								ui.row { shrink = false, align = "center", msg = if outgoing then "outbox" else "mail", ui.text { title, style = { font_size = 15, weight = "bold" } } },
 								ui.text { count_summary, class = "mailbox-pill-badge" },
@@ -1854,7 +1870,7 @@ return mod {
 					ui.pane { size = 272, min = 220, max = 380, fixed = true, visible = not state.sidebar_hidden, class = "mail-pane-right",
 						ui.column { grow = true, style = { background = "settings-sidebar" }, gap = "none",
 							ui.row { height = 52, shrink = false, align = "center", drag = true, class = "sidebar-mail-head",
-								ui.row { width = 76, shrink = false },
+								if not linux then ui.row { width = 76, shrink = false } else nil,
 								ui.spacer {},
 								circle_btn("panel-left", "Hide sidebar · ⌥⌘S", "toggle-sidebar"),
 							},
@@ -1867,7 +1883,7 @@ return mod {
 					ui.pane { min = 600,
 						ui.column { grow = true, gap = "none",
 							ui.row { class = "toolbar-mail", height = 52, shrink = false, align = "center", drag = true,
-								if state.sidebar_hidden then ui.row { width = 76, shrink = false } else nil,
+								if state.sidebar_hidden and not linux then ui.row { width = 76, shrink = false } else nil,
 								if state.sidebar_hidden then circle_btn("panel-left", "Show sidebar · ⌥⌘S", "toggle-sidebar") else nil,
 								ui.column { gap = "none", shrink = false, msg = if outgoing then "outbox" else "mail",
 									ui.text { title, style = { font_size = 14, weight = "semibold" } },
@@ -1888,6 +1904,15 @@ return mod {
 				status_bar,
 			}
 		end
-		return scramble_view { tree = window, enabled = mail.scrambled }
+		local content = scramble_view { tree = window, enabled = mail.scrambled }
+		if not linux then return content end
+		return ui.column { grow = true, gap = "none",
+			title_bar { window = app.window, inset = 6,
+				ui.row { grow = true, height = 38,
+					ui.view { name = "application-menu", id = "application-menu", props = shortcuts },
+				},
+			},
+			content,
+		}
 	end,
 }
