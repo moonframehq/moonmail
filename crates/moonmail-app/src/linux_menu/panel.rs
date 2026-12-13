@@ -7,10 +7,6 @@ use {
     },
 };
 
-const SURFACE: u32 = 0x1c1c22;
-const TEXT: u32 = 0xd8dee9;
-const ACTIVE: u32 = 0x2b2933;
-const MUTED: u32 = 0x948fa3;
 const EDGE: Pixels = px(8.);
 const ROW_HEIGHT: Pixels = px(27.);
 const COMPACT_WIDTH: Pixels = px(132.);
@@ -50,6 +46,7 @@ impl Bar {
         &self,
         open: &OpenMenu,
         depth: usize,
+        colors: &base::ColorTokens,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -79,7 +76,7 @@ impl Bar {
                             .h(px(1.))
                             .my(px(4.))
                             .mx(EDGE)
-                            .bg(rgb(ACTIVE)),
+                            .bg(colors.border),
                     );
                     continue;
                 },
@@ -127,10 +124,10 @@ impl Bar {
                 .min_h(ROW_HEIGHT)
                 .rounded(EDGE)
                 .when(page.selected == Some(index), |row| {
-                    row.bg(rgb(ACTIVE)).when(depth == open.active, |row| row.aria_active_descendant())
+                    row.bg(colors.muted).when(depth == open.active, |row| row.aria_active_descendant())
                 })
                 .when(disabled, |row| {
-                    row.text_color(rgb(MUTED))
+                    row.text_color(colors.muted_foreground)
                         .a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
                 })
                 .on_hover(cx.listener(move |bar, hovered, window, cx| {
@@ -155,7 +152,7 @@ impl Bar {
                 .child(div().flex_1().min_w_0().whitespace_normal().child(name))
                 // Keep room for the label in especially narrow flyouts.
                 .when(width >= px(210.) || matches!(item, OwnedMenuItem::Submenu(_)), |row| {
-                    row.child(div().flex_none().text_color(rgb(MUTED)).child(detail))
+                    row.child(div().flex_none().text_color(colors.muted_foreground).child(detail))
                 })
                 .when(expanded, |row| {
                     // Attach to the full panel width so GPUI can flip to the left
@@ -168,7 +165,7 @@ impl Bar {
                                 .attach(target, Anchor::TopRight)
                                 .offset(point(-px(1.), -INSET))
                                 .snap_to_window_with_margin(EDGE)
-                                .child(self.panel(open, depth + 1, window, cx))
+                                .child(self.panel(open, depth + 1, colors, window, cx))
                         )
                     ).with_priority(depth + 2))
                 });
@@ -185,12 +182,12 @@ impl Bar {
             .flex_col()
             .overflow_hidden()
             .p(px(5.))
-            .bg(rgb(SURFACE))
-            .text_color(rgb(TEXT))
+            .bg(colors.background)
+            .text_color(colors.foreground)
             .text_size(px(12.))
             .line_height(px(17.))
             .border_1()
-            .border_color(rgb(ACTIVE))
+            .border_color(colors.border)
             .rounded(px(12.))
             .shadow_lg()
             .occlude()
@@ -207,6 +204,7 @@ impl Bar {
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = base::Theme::global(cx).tokens.colors;
         let single = [SharedString::from("Menu")];
         let headings = if compact(window) {
             &single[..]
@@ -223,7 +221,7 @@ impl Render for Bar {
             .items_center()
             .font_family("DejaVu Sans")
             .text_size(px(12.))
-            .text_color(rgb(TEXT))
+            .text_color(colors.foreground)
             .line_height(px(17.))
             .when(self.open.is_some(), |bar| {
                 bar.on_mouse_down(
@@ -269,7 +267,7 @@ impl Render for Bar {
                     .h_full()
                     .rounded(EDGE)
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(ACTIVE)))
+                    .hover(|style| style.bg(colors.muted))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |bar, _, window, cx| {
@@ -290,13 +288,13 @@ impl Render for Bar {
                     }))
                     .child(div().px(px(10.)).child(name.clone()))
                     .when_some(open, |button, open| {
-                        button.bg(rgb(ACTIVE)).child(
+                        button.bg(colors.muted).child(
                             deferred(
                                 div().absolute().top_full().left_0().child(
                                     anchored()
                                         .offset(point(px(0.), px(2.)))
                                         .snap_to_window_with_margin(EDGE)
-                                        .child(self.panel(open, 0, window, cx)),
+                                        .child(self.panel(open, 0, &colors, window, cx)),
                                 ),
                             )
                             .with_priority(1),
